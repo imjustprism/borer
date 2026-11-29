@@ -53,13 +53,16 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 /// a Mach-O image lossily: each keeps what it can read and drops what it
 /// cannot, so the code is available to analyze even when the headers lie,
 /// and what the strict parse said is kept for the summary to show.
-/// A PE's import directory is never parsed here: goblin maps each entry by
-/// scanning every section row, so borer walks it itself
-/// ([`pe_symbols`](super::pe::pe_symbols)).
+/// A PE's import and export directories are never parsed here: goblin maps
+/// each entry by scanning every section row, so borer reads them itself
+/// ([`pe_symbols`](super::pe::pe_symbols)). The export entry, zeroed for the
+/// parse, goes back into the parsed header in either parse.
 ///
 /// # Arguments
 ///
 /// * `bytes` - The file image.
+/// * `hidden` - The export directory entry
+///   [`disarm_exports`](super::pe::disarm_exports) zeroed, if any.
 ///
 /// # Returns
 ///
@@ -71,19 +74,26 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 ///
 /// When a file whose magic names a format fails both parses, with what
 /// each said.
-pub(super) fn parse_object(bytes: &[u8]) -> anyhow::Result<(goblin::Object<'_>, Option<String>)> {
+pub(super) fn parse_object(
+    bytes: &[u8],
+    hidden: Option<super::pe::Disarmed>,
+) -> anyhow::Result<(goblin::Object<'_>, Option<String>)> {
     use goblin::pe::options::{ParseMode, ParseOptions};
     if bytes.first_chunk::<2>() == Some(b"MZ") {
         let strict = ParseOptions::default().with_parse_imports(false);
-        return match caught(|| goblin::pe::PE::parse_with_opts(bytes, &strict))? {
-            Ok(pe) => Ok((goblin::Object::PE(pe), None)),
+        let (mut pe, why) = match caught(|| goblin::pe::PE::parse_with_opts(bytes, &strict))? {
+            Ok(pe) => (pe, None),
             Err(strict_err) => {
                 let permissive = strict.with_parse_mode(ParseMode::Permissive);
                 let pe = caught(|| goblin::pe::PE::parse_with_opts(bytes, &permissive))?
                     .map_err(|permissive| anyhow!("{strict_err}; permissive: {permissive}"))?;
-                Ok((goblin::Object::PE(pe), Some(strict_err.to_string())))
+                (pe, Some(strict_err.to_string()))
             }
         };
+        if let Some(d) = hidden {
+            super::pe::give_back_exports(&mut pe, d);
+        }
+        return Ok((goblin::Object::PE(pe), why));
     }
     let strict_err = match caught(|| goblin::Object::parse(bytes))? {
         Ok(obj) => return Ok((obj, None)),

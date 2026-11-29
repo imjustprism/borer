@@ -1,4 +1,4 @@
-//! PE import and delay-load tables load in bounded time and memory.
+//! PE import, delay-load and export tables load in bounded time and memory.
 //!
 //! The loader walks each table itself, a descriptor and an entry at a time
 //! against one limit, mapping every address through one sorted index of the
@@ -13,8 +13,8 @@ use borer_engine::text::OUTSIDE_MAX;
 
 use super::discover::{behind_empty_rows, load_within_the_bound};
 use super::{
-    CODE, DATA, IMAGE_BASE, IMPORT_DIR, Sec, descriptor, load, measured, pe, put32, put64, serial,
-    text,
+    CODE, DATA, EXPORT_DIR, IMAGE_BASE, IMPORT_DIR, Sec, descriptor, export_directory, load,
+    measured, pe, put16, put32, put64, serial, text,
 };
 
 /// Where the data of [`behind_empty_rows`] maps.
@@ -29,8 +29,14 @@ const BIG: u32 = 0x3000;
 /// The delay-load directory's slot.
 const DELAY_DIR: usize = 13;
 
+/// The debug directory's slot.
+const DEBUG_DIR: usize = 6;
+
 /// Descriptors in the tables of empty ones.
 const DESCRIPTORS: usize = 200_000;
+
+/// Exports in the table behind every row.
+const EXPORTS: usize = 65_536;
 
 /// Entries that name one mebibyte-long name.
 const LONG_NAMED: usize = 60_000;
@@ -114,6 +120,43 @@ fn many_empty_delay_descriptors_behind_many_rows_are_refused_within_the_bound() 
     assert!(named[0].contains("65537"), "{named:?}");
 }
 
+/// An export table of [`EXPORTS`] names behind every row a header can count
+/// loads within the bound, every export read.
+///
+/// A debug directory no row maps fails the strict parse after the exports,
+/// so the parser read them twice, each name and address by a scan of every
+/// row.
+#[test]
+fn many_exports_behind_many_rows_load_within_the_bound() {
+    let _serial = serial();
+    let (functions, pointers, ordinals, names) = (0x40, 0x4_0040, 0x8_0040, 0xa_0040);
+    let code = names + EXPORTS * 7;
+    let mut data = vec![0u8; code + 2 * EXPORTS];
+    let rva = |off: usize| AT + u32::try_from(off).expect("fits");
+    put32(&mut data, 16, 1);
+    let count = u32::try_from(EXPORTS).expect("fits");
+    put32(&mut data, 20, count);
+    put32(&mut data, 24, count);
+    put32(&mut data, 28, rva(functions));
+    put32(&mut data, 32, rva(pointers));
+    put32(&mut data, 36, rva(ordinals));
+    for k in 0..EXPORTS {
+        put32(&mut data, functions + 4 * k, rva(code + 2 * k));
+        put32(&mut data, pointers + 4 * k, rva(names + 7 * k));
+        put16(&mut data, ordinals + 2 * k, u16::try_from(k).expect("fits"));
+        data[names + 7 * k..names + 7 * k + 6].copy_from_slice(format!("e{k:05}").as_bytes());
+    }
+    let p = load_within_the_bound(pe(
+        &behind_empty_rows(data),
+        &[(EXPORT_DIR, AT, 40), (DEBUG_DIR, 0x7fff_0000, 28)],
+    ));
+    assert_eq!(p.headers.implausible_exports, None);
+    let exports = of_kind(&p, SymbolKind::Export);
+    assert_eq!(exports.len(), EXPORTS);
+    assert_eq!(exports[0], ("e00000".to_owned(), va(0x11_2040)));
+    assert_eq!(exports[EXPORTS - 1], ("e65535".to_owned(), va(0x13_203e)));
+}
+
 /// Returns `.text`, a `.rdata` whose row states 0x10 of its 0x200 bytes,
 /// holding `rdata`, and a `.big` of `big`.
 fn in_the_slack(rdata: Vec<u8>, big: Vec<u8>) -> Vec<Sec> {
@@ -124,6 +167,36 @@ fn in_the_slack(rdata: Vec<u8>, big: Vec<u8>) -> Vec<Sec> {
         short,
         Sec::sound(".big", BIG, big, DATA),
     ]
+}
+
+/// An export directory in its section's alignment slack, past the raw size
+/// the row states but within the bytes the loader reads, is refused when it
+/// claims more entries than an ordinal reaches.
+///
+/// The guard mapped only inside the raw size, the parser to the alignment:
+/// a million entries went through, tables reserved for each.
+#[test]
+fn an_export_directory_in_its_sections_alignment_slack_is_refused() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x200];
+    put32(&mut rdata, 0x100 + 20, 0x10_0000);
+    put32(&mut rdata, 0x100 + 24, 0x10_0000);
+    for field in [28, 32, 36] {
+        put32(&mut rdata, 0x100 + field, BIG);
+    }
+    let bytes = pe(
+        &in_the_slack(rdata, vec![0u8; 2 << 20]),
+        &[(EXPORT_DIR, RDATA + 0x100, 40)],
+    );
+    let (original, len) = (bytes.clone(), bytes.len());
+    let (p, extra) = measured(|| load(bytes));
+    assert_eq!(p.headers.implausible_exports, Some(0x10_0000));
+    assert_eq!(of_kind(&p, SymbolKind::Export), []);
+    assert!(
+        extra < len,
+        "a {len}-byte file held {extra} bytes beyond it"
+    );
+    assert!(p.bytes == original, "the file was not put back");
 }
 
 /// An import directory in its section's alignment slack is refused when its
@@ -207,4 +280,57 @@ fn import_names_running_a_mebibyte_load_within_the_bound() {
     assert_eq!(imports.len(), LONG_NAMED);
     let shown = format!("X.dll!{}...", "A".repeat(OUTSIDE_MAX - 6));
     assert_eq!(imports[0], (shown, va(RDATA + 0x100)));
+}
+
+/// [`LONG_NAMED`] export names pointing at one mebibyte-long name load
+/// within the bound, each name read as its head.
+#[test]
+fn export_names_running_a_mebibyte_load_within_the_bound() {
+    let _serial = serial();
+    let (pointers, ordinals, name) = (0x100, 0x4_0000, 0x6_0000);
+    let mut rdata = long_name(name, false);
+    put32(&mut rdata, 16, 1);
+    put32(&mut rdata, 20, 1);
+    put32(&mut rdata, 24, u32::try_from(LONG_NAMED).expect("fits"));
+    let rva = |off: usize| RDATA + u32::try_from(off).expect("fits");
+    put32(&mut rdata, 28, RDATA + 0x40);
+    put32(&mut rdata, 32, rva(pointers));
+    put32(&mut rdata, 36, rva(ordinals));
+    put32(&mut rdata, 0x40, 0x1000);
+    for k in 0..LONG_NAMED {
+        put32(&mut rdata, pointers + 4 * k, rva(name));
+    }
+    let p = load_within_the_bound(pe(&with_rdata(rdata), &[(EXPORT_DIR, RDATA, 40)]));
+    let exports = of_kind(&p, SymbolKind::Export);
+    assert_eq!(exports.len(), LONG_NAMED);
+    let shown = format!("{}...", "A".repeat(OUTSIDE_MAX));
+    assert_eq!(exports[0], (shown, va(0x1000)));
+}
+
+/// A sound export directory hidden from the parser is read, listed among
+/// the directories, and the file given back as it was.
+///
+/// Its checksum is the one summed over the file as it is: an independent sum
+/// of its words gives `0x1_0428`.
+#[test]
+fn a_hidden_export_directory_is_listed_and_given_back() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    export_directory(&mut rdata, 0, RDATA, 1, 1);
+    let bytes = pe(&with_rdata(rdata), &[(EXPORT_DIR, RDATA, 0x100)]);
+    let original = bytes.clone();
+    let p = load(bytes);
+    assert_eq!(
+        of_kind(&p, SymbolKind::Export),
+        [("Exp".to_owned(), va(0x1000))]
+    );
+    let summary = p.summary();
+    assert!(
+        summary
+            .lines()
+            .any(|l| l.starts_with("dirs:") && l.split(' ').any(|d| d == "export")),
+        "{summary}"
+    );
+    assert!(p.bytes == original, "the file was not put back");
+    assert_eq!(p.headers.checksum, Some((0, 0x1_0428)));
 }

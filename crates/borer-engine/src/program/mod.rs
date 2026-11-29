@@ -1066,7 +1066,7 @@ impl Program {
         }
         let disarmed = disarm_exports(&mut bytes);
         let (patches, mut lenient) = loosen_pe(&mut bytes);
-        let (obj, strict) = parse_object(&bytes).map_err(|e| {
+        let (obj, strict) = parse_object(&bytes, disarmed).map_err(|e| {
             match magic_name(&bytes) {
                 Some(kind) => anyhow!(
                     "the file starts like {kind} but its headers do not parse, even leniently: it is truncated or damaged ({} bytes; {e})",
@@ -1219,6 +1219,7 @@ impl Program {
                 headers.delay_imports = tables.delay_slots;
                 headers.import_names = name_imports(&mut symbols, &tables.marks);
                 headers.implausible_imports = tables.refused_imports;
+                headers.implausible_exports = tables.refused_exports;
                 lenient.extend(tables.notes);
                 pdb_record = pe
                     .debug_data
@@ -1417,7 +1418,6 @@ impl Program {
         headers.lenient = lenient.into_iter().chain(debug.note()).collect();
         headers.dropped_sections = fit.dropped;
         headers.truncated = fit.cut;
-        headers.implausible_exports = disarmed.map(|d| d.count);
         let mut named = debug.subprograms;
         phases.mark("load dwarf");
         let pdb = if apply_pdb {

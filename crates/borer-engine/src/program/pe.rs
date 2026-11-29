@@ -2,8 +2,6 @@
 //! imports and exports, the ARM64 exception data, and the loosening of a
 //! header damaged on purpose.
 
-use std::collections::BTreeSet;
-
 use super::{Symbol, SymbolKind, caught};
 use crate::headers::{ImportName, ImportOrigins, OrdinalName};
 use crate::num::{from_usize, u16_le, u32_le};
@@ -109,6 +107,9 @@ impl Patch {
 /// Puts back what [`loosen_pe`] and [`disarm_exports`] changed and refreshes
 /// `checksum` when header bytes were temporarily rewritten during the parse.
 ///
+/// When only the export entry was, its words are added back to the sum
+/// ([`checksum_with`]); else the restored file is summed again.
+///
 /// # Arguments
 ///
 /// * `bytes` - The whole file.
@@ -131,12 +132,40 @@ pub(super) fn restore(
             slot.copy_from_slice(&p.saved);
         }
     }
-    if (!patches.is_empty() || disarmed.is_some())
-        && let Some((_, computed)) = checksum
-        && let Some(sig) = pe_signature(bytes)
-    {
-        *computed = crate::headers::pe_checksum(bytes, sig.saturating_add(88));
+    let Some((_, computed)) = checksum else {
+        return;
+    };
+    match disarmed {
+        Some(d) if patches.is_empty() && d.at % 2 == 0 => {
+            *computed = checksum_with(*computed, bytes.len(), &d.saved);
+        }
+        None if patches.is_empty() => {}
+        _ => {
+            if let Some(sig) = pe_signature(bytes) {
+                *computed = crate::headers::pe_checksum(bytes, sig.saturating_add(88));
+            }
+        }
     }
+}
+
+/// Returns `checksum`, the PE checksum of a file of `len` bytes taken while
+/// some word-aligned bytes of it were zero, as taken over the file holding
+/// `saved` there.
+///
+/// The checksum is the ones'-complement sum of the file's 16-bit words,
+/// folded to 16 bits, plus its length ([`crate::headers::pe_checksum`]). That
+/// sum does not depend on the order of its words: it is zero when every word
+/// is, else the one value in `1..=0xffff` congruent to their sum modulo
+/// `0xffff`. So the words put back join the sum taken without them, and the
+/// file is not summed a second time.
+fn checksum_with(checksum: u32, len: usize, saved: &[u8]) -> u32 {
+    let len = u32::try_from(len).unwrap_or(u32::MAX);
+    let mut sum = checksum.wrapping_sub(len) & 0xffff;
+    for word in saved.chunks(2) {
+        sum += u32::from(u16_le(word, 0).unwrap_or(0));
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum.wrapping_add(len)
 }
 
 /// Most descriptors and entries an import or delay-load table may name
@@ -206,49 +235,6 @@ pub(crate) fn directory_entry(bytes: &[u8], index: usize) -> Option<(usize, bool
     Some((count_at + 4 + index * DIRECTORY_ENTRY, plus))
 }
 
-/// A row of the section table as the file states it, before any sanity check.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RawSection {
-    /// Where the section maps, relative to the image base.
-    pub(super) rva: u64,
-    /// Where its bytes sit in the file.
-    pub(super) file_off: u64,
-    /// How many of its bytes the file holds.
-    pub(super) file_size: u64,
-}
-
-/// Reads the section table rows a PE's headers state.
-///
-/// # Arguments
-///
-/// * `bytes` - The whole file.
-///
-/// # Returns
-///
-/// The rows the file holds, in table order, or `None` for a file without a
-/// PE header. A row whose bytes lie outside the file is kept with no file
-/// size, so nothing maps into it.
-pub(super) fn raw_sections(bytes: &[u8]) -> Option<Vec<RawSection>> {
-    let pe = pe_signature(bytes)?;
-    let count = usize::from(u16_le(bytes, pe + 6)?);
-    let table = pe + 24 + usize::from(u16_le(bytes, pe + 20)?);
-    let rows = count.min(bytes.len().saturating_sub(table) / SECTION_ROW);
-    let file_len = from_usize(bytes.len());
-    (0..rows)
-        .map(|i| {
-            let row = table + i * SECTION_ROW;
-            let file_off = u64::from(u32_le(bytes, row + 20)?);
-            let file_size =
-                u64::from(u32_le(bytes, row + 16)?).min(file_len.saturating_sub(file_off));
-            Some(RawSection {
-                rva: u64::from(u32_le(bytes, row + 12)?),
-                file_off,
-                file_size,
-            })
-        })
-        .collect()
-}
-
 /// Tells whether a PE's section table is sound enough to trust a row the
 /// end of the file cuts short.
 ///
@@ -301,23 +287,6 @@ pub(super) fn sound_section_table(
         && rows
             .windows(2)
             .all(|w| extent(&w[0]) <= u64::from(w[1].virtual_address))
-}
-
-/// Maps an RVA to the file offset of its byte.
-///
-/// # Arguments
-///
-/// * `sections` - The section table rows.
-/// * `rva` - An address relative to the image base.
-///
-/// # Returns
-///
-/// The offset, or `None` when no row's file bytes cover `rva`.
-fn file_offset(sections: &[RawSection], rva: u64) -> Option<usize> {
-    sections.iter().find_map(|s| {
-        let delta = rva.checked_sub(s.rva)?;
-        (delta < s.file_size).then(|| usize::try_from(s.file_off + delta).ok())?
-    })
 }
 
 /// Returns the virtual address an RVA names in an image at its preferred
@@ -893,45 +862,99 @@ pub(super) struct ImportMarks {
     made_module: Vec<usize>,
 }
 
-/// The exports a PE names by ordinal alone, which the parser leaves out.
+/// Reads a PE's export directory into `symbols`: the named exports in
+/// name-table order, then those reached by ordinal alone in ordinal order.
 ///
-/// The parser reads the exports through the name table, so an
-/// address-table entry no name points at, a `NONAME` export reached only
-/// by its ordinal, was never listed: a DLL exporting by ordinal showed no
-/// exports at all. Each such entry is an export named `Ordinal_<n>` with
-/// `n` its ordinal (the address-table index plus the ordinal base), a
-/// forwarder when its address holds the forwarding text. Empty slots
-/// (address zero) are not exports.
+/// The directory's three tables are each mapped once through `layout` and
+/// read from there, as many entries as the directory counts or the file
+/// holds. A named export's address comes from the address table at its
+/// ordinal-table index, and one whose index or address is missing is skipped;
+/// its name is read as its head and taken through the budget, `sub_<rva>`
+/// when it maps nowhere. An address-table entry no name points at, a
+/// `NONAME` export, is `Ordinal_<n>` with `n` its ordinal (the index plus the
+/// ordinal base); an empty one (address zero) is no export. An address inside
+/// the directory's own range is a forwarder's text.
 ///
 /// # Arguments
 ///
-/// * `pe` - The parsed image.
+/// * `pe` - The parsed image, whose header states the directory.
+/// * `bytes` - The file.
+/// * `layout` - The sections the addresses map through.
+/// * `names` - The load's name budget.
+/// * `symbols` - The symbol table, appended to.
 ///
 /// # Returns
 ///
-/// The ordinal-only exports, in ordinal order.
-fn ordinal_exports(pe: &goblin::pe::PE<'_>) -> Vec<Symbol> {
-    use goblin::pe::export::ExportAddressTableEntry::{ExportRVA, ForwarderRVA};
-    let Some(data) = &pe.export_data else {
-        return Vec::new();
+/// The larger of the directory's two counts when it passes [`EXPORTS_MAX`]
+/// and the table is refused, else `None`.
+fn read_exports(
+    pe: &goblin::pe::PE<'_>,
+    bytes: &[u8],
+    layout: &Layout<'_>,
+    names: &mut crate::text::Names,
+    symbols: &mut Vec<Symbol>,
+) -> Option<u32> {
+    let dir = pe
+        .header
+        .optional_header
+        .and_then(|o| o.data_directories.get_export_table().copied())?;
+    let at = layout.map(dir.virtual_address)?.off;
+    let head = bytes.get(at..at.checked_add(40)?)?;
+    let field = |k: usize| u32_le(head, k).unwrap_or(0);
+    let (functions, count) = (field(20), field(24));
+    let most = functions.max(count);
+    if most > EXPORTS_MAX {
+        return Some(most);
+    }
+    let table = |rva: u32, len: u32, width: usize| {
+        let start = layout.map(rva).map(|m| m.off);
+        move |i: usize| -> Option<u32> {
+            if i >= usize::try_from(len).ok()? {
+                return None;
+            }
+            let at = start?.checked_add(i.checked_mul(width)?)?;
+            crate::num::word_le(bytes, at, width).map(crate::num::lo32)
+        }
     };
-    let named: BTreeSet<u16> = data.export_ordinal_table.iter().copied().collect();
-    let base = u64::from(data.export_directory_table.ordinal_base);
-    (0u16..=u16::MAX)
-        .zip(&data.export_address_table)
-        .filter(|(index, _)| !named.contains(index))
-        .filter_map(|(index, entry)| {
-            let (rva, kind) = match *entry {
-                ExportRVA(rva) => (rva, SymbolKind::Export),
-                ForwarderRVA(rva) => (rva, SymbolKind::Forwarder),
-            };
-            (rva != 0).then(|| Symbol {
-                name: format!("Ordinal_{}", base + u64::from(index)),
-                addr: pe.image_base.wrapping_add(u64::from(rva)),
-                kind,
-            })
-        })
-        .collect()
+    let (address, name, ordinal) = (
+        table(field(28), functions, 4),
+        table(field(32), count, 4),
+        table(field(36), count, 2),
+    );
+    let end = u64::from(dir.virtual_address) + u64::from(dir.size);
+    let symbol = |rva: u32, name: String| Symbol {
+        name,
+        addr: pe.image_base.wrapping_add(u64::from(rva)),
+        kind: if (u64::from(dir.virtual_address)..end).contains(&u64::from(rva)) {
+            SymbolKind::Forwarder
+        } else {
+            SymbolKind::Export
+        },
+    };
+    let mut named = vec![false; usize::try_from(functions).unwrap_or(0)];
+    for o in (0usize..).map_while(&ordinal) {
+        if let Some(seen) = usize::try_from(o).ok().and_then(|i| named.get_mut(i)) {
+            *seen = true;
+        }
+    }
+    for (k, ptr) in (0usize..).map_while(|k| Some((k, name(k)?))) {
+        let index = ordinal(k).and_then(|o| usize::try_from(o).ok());
+        let Some(rva) = index.and_then(&address) else {
+            continue;
+        };
+        let text = layout
+            .map(ptr)
+            .map(|m| c_name(bytes, m.off).unwrap_or_default());
+        let text = text.map_or_else(|| format!("sub_{rva:x}"), |t| names.take(&t));
+        symbols.push(symbol(rva, text));
+    }
+    let base = u64::from(field(16));
+    for (index, _) in named.iter().enumerate().filter(|(_, seen)| !**seen) {
+        if let Some(rva) = address(index).filter(|&rva| rva != 0) {
+            symbols.push(symbol(rva, format!("Ordinal_{}", base + from_usize(index))));
+        }
+    }
+    None
 }
 
 /// What [`pe_symbols`] read beside the symbols.
@@ -944,6 +967,9 @@ pub(super) struct PeTables {
     /// The count of descriptors and entries the import table reached when it
     /// was refused.
     pub(super) refused_imports: Option<u64>,
+    /// The larger of the export directory's two counts when it passes
+    /// [`EXPORTS_MAX`] and the table was refused.
+    pub(super) refused_exports: Option<u32>,
     /// The modules of the import descriptors read, sorted, each once, as the
     /// file spells them: the empty string for one whose name is empty or
     /// reads nowhere.
@@ -959,6 +985,7 @@ pub(super) struct PeTables {
 /// The import and delay-load tables are walked through one sorted index of
 /// `sections` ([`Layout`]) against their limit ([`ImportWalk`]); a table past
 /// it is refused whole, and a refused import table skips the delay-load one.
+/// The export table is read through the same index ([`read_exports`]).
 ///
 /// # Arguments
 ///
@@ -989,21 +1016,7 @@ pub(super) fn pe_symbols(
         &mut tables,
         &mut damage,
     );
-    for exp in &pe.exports {
-        let name = exp
-            .name
-            .map_or_else(|| format!("sub_{:x}", exp.rva), |n| names.take(n));
-        symbols.push(Symbol {
-            name,
-            addr: pe.image_base.wrapping_add(from_usize(exp.rva)),
-            kind: if exp.reexport.is_some() {
-                SymbolKind::Forwarder
-            } else {
-                SymbolKind::Export
-            },
-        });
-    }
-    symbols.extend(ordinal_exports(pe));
+    tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols);
     if tables.refused_imports.is_none() {
         let first = symbols.len();
         let delay = walk(Imports::Delay);
@@ -1033,22 +1046,19 @@ pub(super) struct Disarmed {
     pub(super) at: usize,
     /// What the entry held.
     pub(super) saved: [u8; DIRECTORY_ENTRY],
-    /// The larger of the counts that condemned it.
-    pub(super) count: u32,
 }
 
-/// Zeroes the export directory entry of a PE whose export table claims more
-/// entries than an ordinal can reach, so the parser skips the table.
+/// Zeroes the export directory entry of a PE that states one, so the parser
+/// skips the table.
 ///
-/// The parser sizes the name, ordinal and address tables by the counts the
-/// export directory states, each up to the file's own length, and reads
-/// the entries one by one until one fails: thirty times the file in
-/// transient memory for a directory that lands on garbage. An export is
-/// reached by a sixteen-bit ordinal, so a count past [`EXPORTS_MAX`] is a
-/// damaged header and the table it describes is not read. The entry goes
-/// back once the parse is done ([`Disarmed`]); the computed checksum in
-/// [`Headers`](crate::headers::Headers) is taken over the zeroed bytes meanwhile, and the directory
-/// list it renders lacks `export`.
+/// The parser walks the export table inside its parse, mapping each name and
+/// address by scanning every section row and reading each name to its NUL,
+/// and no option turns that off; borer reads the table itself
+/// ([`pe_symbols`]). The parsed header gets the entry back right after the
+/// parse ([`give_back_exports`]), so it states what the file states, and the
+/// bytes once the load is done ([`restore`]); the computed checksum in
+/// [`Headers`](crate::headers::Headers) is taken over the zeroed bytes
+/// meanwhile.
 ///
 /// # Arguments
 ///
@@ -1056,18 +1066,41 @@ pub(super) struct Disarmed {
 ///
 /// # Returns
 ///
-/// What was zeroed, or `None` when the table is plausible or absent.
+/// What was zeroed, or `None` when the file states no export directory.
 pub(super) fn disarm_exports(bytes: &mut [u8]) -> Option<Disarmed> {
     let (at, _) = directory_entry(bytes, 0)?;
-    let table = file_offset(&raw_sections(bytes)?, u64::from(u32_le(bytes, at)?))?;
-    let count = u32_le(bytes, table + 20)?.max(u32_le(bytes, table + 24)?);
-    if count <= EXPORTS_MAX {
+    let slot = bytes.get_mut(at..at.checked_add(DIRECTORY_ENTRY)?)?;
+    let saved: [u8; DIRECTORY_ENTRY] = slot.try_into().ok()?;
+    if saved == [0; DIRECTORY_ENTRY] {
         return None;
     }
-    let slot = bytes.get_mut(at..at + DIRECTORY_ENTRY)?;
-    let saved: [u8; DIRECTORY_ENTRY] = slot.try_into().ok()?;
     slot.fill(0);
-    Some(Disarmed { at, saved, count })
+    Some(Disarmed { at, saved })
+}
+
+/// Puts the export directory entry [`disarm_exports`] zeroed back into the
+/// parsed header, as the parser itself records an entry: the offset just past
+/// it, and what it states.
+///
+/// # Arguments
+///
+/// * `pe` - The parsed image.
+/// * `d` - The entry zeroed.
+pub(super) fn give_back_exports(pe: &mut goblin::pe::PE<'_>, d: Disarmed) {
+    let (Some(virtual_address), Some(size)) = (u32_le(&d.saved, 0), u32_le(&d.saved, 4)) else {
+        return;
+    };
+    if let Some(o) = pe.header.optional_header.as_mut()
+        && let Some(slot) = o.data_directories.data_directories.first_mut()
+    {
+        *slot = Some((
+            d.at.saturating_add(DIRECTORY_ENTRY),
+            goblin::pe::data_directories::DataDirectory {
+                virtual_address,
+                size,
+            },
+        ));
+    }
 }
 
 /// `(start, end)` virtual addresses of the code extents an unwind table
@@ -1257,8 +1290,8 @@ struct Mapped {
     va: u64,
 }
 
-/// How the Windows loader places an image's unwind data in its file: borer's sections, one
-/// sorted index of them, and the alignment a section's raw size rounds up to.
+/// How the Windows loader places an image's data in its file: borer's sections, one sorted
+/// index of them, and the alignment a section's raw size rounds up to.
 struct Layout<'s> {
     /// borer's sections of the image, in declaration order.
     sections: &'s [super::Section],
