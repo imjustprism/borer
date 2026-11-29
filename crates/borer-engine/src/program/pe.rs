@@ -845,41 +845,68 @@ pub(super) fn arm64_pdata(
 /// Returns what an x64 image's exception directory states: its functions,
 /// the handlers they register, and the chunks whose unwind info is chained.
 ///
+/// The entries are read from where borer's sections place the directory, as
+/// many as the stated size holds up to the end of the file, and every unwind
+/// address is mapped through one sorted index of those sections ([`Layout`]),
+/// so an entry costs a binary search, not a scan of the section table.
+///
 /// # Arguments
 ///
 /// * `pe` - The parsed image; no exception directory states nothing.
 /// * `bytes` - The file goblin parsed.
 /// * `base` - The image base the addresses are relative to.
-/// * `data_va` - Maps a file offset to its virtual address, 0 when unmapped.
+/// * `sections` - borer's sections of the image, in declaration order.
 ///
 /// # Returns
 ///
 /// `(functions, handlers, chunks)`: `(start, end)` virtual addresses, the
-/// chunks sorted. Reading the directory can panic in goblin on a damaged
-/// file, so the caller runs this under [`caught`].
+/// chunks sorted. goblin parses each unwind info, so the caller runs this
+/// under [`caught`].
 pub(super) fn x64_pdata(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
     base: u64,
-    data_va: &dyn Fn(u64) -> u64,
+    sections: &[super::Section],
 ) -> (Extents, Vec<crate::headers::ExceptionHandler>, Extents) {
     use goblin::pe::exception::UnwindHandler::{ExceptionHandler, TerminationHandler};
+    use goblin::pe::exception::UnwindInfo;
     let (mut functions, mut handlers, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
-    let Some(ex) = &pe.exception_data else {
-        return (functions, handlers, chunks);
-    };
-    let dir = pe
+    let Some(table) = pe
         .header
         .optional_header
-        .and_then(|o| Directory::of(&o, &pe.sections));
-    for rf in ex.functions().flatten() {
+        .and_then(|o| o.data_directories.get_exception_table().copied())
+    else {
+        return (functions, handlers, chunks);
+    };
+    let layout = Layout::new(pe, bytes, base, sections);
+    let Some(dir) = layout
+        .map(table.virtual_address)
+        .zip(usize::try_from(table.size).ok())
+        .map(|(at, len)| Directory {
+            rva: table.virtual_address,
+            off: at.off,
+            len,
+        })
+    else {
+        return (functions, handlers, chunks);
+    };
+    for k in 0..dir.len / RUNTIME_FUNCTION_LEN {
+        let Some(rf) = k
+            .checked_mul(RUNTIME_FUNCTION_LEN)
+            .and_then(|rel| dir.at(bytes, rel))
+        else {
+            break;
+        };
         let Some(extent) = rva_to_va(base, rf.begin_address)
             .zip(rva_to_va(base, rf.end_address))
             .filter(|(start, end)| start < end)
         else {
             continue;
         };
-        let Some(u) = unwind_info(ex, bytes, rf, dir, &pe.sections) else {
+        let Some((u, at)) = unwind_rva(bytes, rf, dir)
+            .and_then(|rva| layout.map(rva))
+            .and_then(|at| Some((UnwindInfo::parse(bytes, at.off).ok()?, at)))
+        else {
             functions.push(extent);
             continue;
         };
@@ -893,13 +920,15 @@ pub(super) fn x64_pdata(
             continue;
         };
         let off = (data.as_ptr() as usize).wrapping_sub(bytes.as_ptr() as usize);
-        if off < bytes.len()
+        if let Some(data) = off
+            .checked_sub(at.off)
+            .and_then(|rel| at.va.checked_add(from_usize(rel)))
             && let Some(handler) = rva_to_va(base, handler)
         {
             handlers.push(crate::headers::ExceptionHandler {
                 function: extent.0,
                 handler,
-                data: data_va(from_usize(off)),
+                data,
             });
         }
     }
@@ -910,8 +939,91 @@ pub(super) fn x64_pdata(
 /// Bytes of one x64 `RUNTIME_FUNCTION` entry.
 const RUNTIME_FUNCTION_LEN: usize = 12;
 
-/// The most unwind-info indirections [`unwind_info`] follows; the linker writes one at most.
+/// The most unwind-info indirections [`unwind_rva`] follows; the linker writes one at most.
 const UNWIND_HOPS_MAX: usize = 8;
+
+/// The most bytes, a page, a section's raw size rounds up to for the Windows loader.
+const PAGE: u64 = 0x1000;
+
+/// Where an address of the image lies in the file.
+#[derive(Clone, Copy)]
+struct Mapped {
+    /// Its file offset.
+    off: usize,
+    /// The virtual address.
+    va: u64,
+}
+
+/// How the Windows loader places an image's unwind data in its file: borer's sections, one
+/// sorted index of them, and the alignment a section's raw size rounds up to.
+struct Layout<'s> {
+    /// borer's sections of the image, in declaration order.
+    sections: &'s [super::Section],
+    /// The rows of `sections`, built from them ([`super::Program::index_sections`]).
+    index: Vec<super::SectionRow>,
+    /// The image base the addresses are relative to.
+    base: u64,
+    /// The bytes a section's raw size rounds up to: the file alignment, at most a [`PAGE`],
+    /// `1` when the header's is not a power of two.
+    unit: u64,
+    /// The file's length in bytes.
+    file_len: u64,
+}
+
+impl<'s> Layout<'s> {
+    /// Returns the layout of `pe`'s sections in `bytes`, their index built once.
+    ///
+    /// # Arguments
+    ///
+    /// * `pe` - The parsed image, whose header states the file alignment.
+    /// * `bytes` - The file goblin parsed.
+    /// * `base` - The image base the addresses are relative to.
+    /// * `sections` - borer's sections of the image, in declaration order.
+    fn new(
+        pe: &goblin::pe::PE<'_>,
+        bytes: &[u8],
+        base: u64,
+        sections: &'s [super::Section],
+    ) -> Self {
+        let unit = pe
+            .header
+            .optional_header
+            .map(|o| u64::from(o.windows_fields.file_alignment))
+            .filter(|align| align.is_power_of_two())
+            .map_or(1, |align| align.min(PAGE));
+        Self {
+            sections,
+            index: super::Program::index_sections(sections),
+            base,
+            unit,
+            file_len: from_usize(bytes.len()),
+        }
+    }
+
+    /// Returns where the address `rva`, relative to the image base, lies in the file.
+    ///
+    /// Past a section's raw size the loader reads on to the file alignment, so this does too,
+    /// where [`super::Program::va_to_offset`] stops at the raw size.
+    ///
+    /// # Returns
+    ///
+    /// `None` when no file-backed section holds the address, it lies past the section's raw
+    /// size rounded up to [`Layout::unit`], or past the end of the file.
+    fn map(&self, rva: u32) -> Option<Mapped> {
+        let va = rva_to_va(self.base, rva)?;
+        let s = super::section_in(self.sections, &self.index, va)?;
+        let rel = va.checked_sub(s.va.0)?;
+        let off = s.file_off.0.checked_add(rel)?;
+        let read = s.file_size.checked_next_multiple_of(self.unit)?;
+        if rel >= read || off >= self.file_len {
+            return None;
+        }
+        Some(Mapped {
+            off: usize::try_from(off).ok()?,
+            va,
+        })
+    }
+}
 
 /// An x64 image's exception directory, where an indirect unwind address must land.
 #[derive(Clone, Copy)]
@@ -925,27 +1037,17 @@ struct Directory {
 }
 
 impl Directory {
-    /// Returns the exception directory the optional header names, mapped to its file offset.
+    /// Returns the entry `rel` bytes into the directory, read from `bytes`.
     ///
     /// # Returns
     ///
-    /// `None` when the header names none or its address maps to no file offset.
-    fn of(
-        opt: &goblin::pe::optional_header::OptionalHeader,
-        sections: &[goblin::pe::section_table::SectionTable],
-    ) -> Option<Directory> {
-        let table = opt.data_directories.get_exception_table()?;
-        let off = goblin::pe::utils::find_offset(
-            usize::try_from(table.virtual_address).ok()?,
-            sections,
-            opt.windows_fields.file_alignment,
-            &goblin::pe::options::ParseOptions::default(),
-        )?;
-        let len = usize::try_from(table.size).ok()?;
-        Some(Directory {
-            rva: table.virtual_address,
-            off,
-            len,
+    /// `None` when the file ends before the entry does.
+    fn at(self, bytes: &[u8], rel: usize) -> Option<goblin::pe::exception::RuntimeFunction> {
+        let at = self.off.checked_add(rel)?;
+        Some(goblin::pe::exception::RuntimeFunction {
+            begin_address: u32_le(bytes, at)?,
+            end_address: u32_le(bytes, at.checked_add(4)?)?,
+            unwind_info_address: u32_le(bytes, at.checked_add(8)?)?,
         })
     }
 
@@ -960,56 +1062,38 @@ impl Directory {
         if rel >= self.len || rel % RUNTIME_FUNCTION_LEN != 0 {
             return None;
         }
-        let at = self.off.checked_add(rel)?;
-        Some(goblin::pe::exception::RuntimeFunction {
-            begin_address: u32_le(bytes, at)?,
-            end_address: u32_le(bytes, at.checked_add(4)?)?,
-            unwind_info_address: u32_le(bytes, at.checked_add(8)?)?,
-        })
+        self.at(bytes, rel)
     }
 }
 
-/// Returns the unwind info of the x64 entry `rf`: its own, or that of the entry its odd
-/// unwind address names, followed at most [`UNWIND_HOPS_MAX`] times.
+/// Returns the address of the x64 entry `rf`'s unwind info: its own, or that of the entry its
+/// odd unwind address names, followed at most [`UNWIND_HOPS_MAX`] times.
 ///
-/// goblin's `get_unwind_info` follows the same chain with no bound and maps each hop by
-/// scanning the section table, so an entry that names itself spins forever; it is only
-/// given the entry this resolves, whose address is even. A hop lands only on an entry of
-/// the exception directory, read in place.
+/// goblin's `get_unwind_info` follows the same chain with no bound and maps each address by
+/// scanning the section table; this follows it in place inside the exception directory.
 ///
 /// # Arguments
 ///
-/// * `ex` - The exception directory goblin parsed.
 /// * `bytes` - The file goblin parsed.
 /// * `rf` - The `.pdata` entry.
-/// * `dir` - Where the directory lies; `None` refuses every hop.
-/// * `sections` - The section table, to map the unwind info's address.
+/// * `dir` - Where the directory lies.
 ///
 /// # Returns
 ///
-/// The unwind info, or `None` when a hop leaves the directory, the chain is longer than
-/// the bound, or goblin cannot read the info.
-fn unwind_info<'a>(
-    ex: &goblin::pe::exception::ExceptionData<'a>,
+/// The even address, relative to the image base, or `None` when a hop leaves the directory
+/// or the chain is longer than the bound.
+fn unwind_rva(
     bytes: &[u8],
     mut rf: goblin::pe::exception::RuntimeFunction,
-    dir: Option<Directory>,
-    sections: &[goblin::pe::section_table::SectionTable],
-) -> Option<goblin::pe::exception::UnwindInfo<'a>> {
+    dir: Directory,
+) -> Option<u32> {
     for _ in 0..UNWIND_HOPS_MAX {
         if rf.unwind_info_address & 1 == 0 {
             break;
         }
-        rf = dir?.entry(bytes, rf.unwind_info_address & !1)?;
+        rf = dir.entry(bytes, rf.unwind_info_address & !1)?;
     }
-    if rf.unwind_info_address & 1 != 0 {
-        return None;
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the entry's unwind address is even, so goblin follows no indirection"
-    )]
-    ex.get_unwind_info(rf, sections).ok()
+    (rf.unwind_info_address & 1 == 0).then_some(rf.unwind_info_address)
 }
 
 /// Resolves one PE section's name under `names`, reading `/N` and `//` COFF

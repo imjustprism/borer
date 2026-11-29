@@ -129,10 +129,11 @@ fn put64(b: &mut [u8], at: usize, v: u64) {
 
 /// Writes the section table at `row` and appends each section's bytes.
 ///
-/// `row` is the file offset of the first section header. A section with no
-/// stated raw size uses its bytes rounded up to the file alignment.
+/// `row` is the file offset of the first section header; the headers end
+/// where `b` does. A section with no stated raw size uses its bytes
+/// rounded up to the file alignment.
 fn lay_sections(b: &mut Vec<u8>, mut row: usize, secs: &[Sec]) {
-    let mut at = HEADERS;
+    let mut at = b.len();
     for s in secs {
         let raw = s.raw_size.unwrap_or_else(|| {
             u32::try_from(s.data.len().div_ceil(FILE_ALIGN) * FILE_ALIGN).expect("fits")
@@ -147,7 +148,7 @@ fn lay_sections(b: &mut Vec<u8>, mut row: usize, secs: &[Sec]) {
         row += 40;
         at += s.data.len().div_ceil(FILE_ALIGN) * FILE_ALIGN;
     }
-    assert!(row <= HEADERS, "the section table runs into the sections");
+    assert!(row <= b.len(), "the section table runs into the sections");
     for s in secs {
         b.extend_from_slice(&s.data);
         b.resize(b.len().div_ceil(FILE_ALIGN) * FILE_ALIGN, 0);
@@ -163,7 +164,9 @@ fn lay_sections(b: &mut Vec<u8>, mut row: usize, secs: &[Sec]) {
 /// * `secs` - The sections, in table order.
 /// * `dirs` - Data directory entries as `(slot, rva, size)`.
 fn pe(secs: &[Sec], dirs: &[(usize, u32, u32)]) -> Vec<u8> {
-    let mut b = vec![0u8; HEADERS];
+    let table_end = PE_AT + 4 + 20 + OPTIONAL + secs.len() * 40;
+    let headers = HEADERS.max(table_end.div_ceil(FILE_ALIGN) * FILE_ALIGN);
+    let mut b = vec![0u8; headers];
     b[..2].copy_from_slice(b"MZ");
     put32(&mut b, 0x3c, u32::try_from(PE_AT).expect("fits"));
     b[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
@@ -189,7 +192,7 @@ fn pe(secs: &[Sec], dirs: &[(usize, u32, u32)]) -> Vec<u8> {
         .max()
         .unwrap_or(0x1000);
     put32(&mut b, opt + 56, image_end.div_ceil(0x1000) * 0x1000);
-    put32(&mut b, opt + 60, u32::try_from(HEADERS).expect("fits"));
+    put32(&mut b, opt + 60, u32::try_from(headers).expect("fits"));
     put16(&mut b, opt + 68, 3);
     put64(&mut b, opt + 72, 0x10_0000);
     put64(&mut b, opt + 80, 0x1000);

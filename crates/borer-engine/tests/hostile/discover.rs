@@ -6,7 +6,10 @@
 //! `u64::MAX` (a mutation of a corpus library found the sum trap under
 //! overflow checks). A PE32+ `.pdata` entry whose odd unwind address names
 //! itself, or two that name each other, loads (the `nested` fuzz target found
-//! goblin following that chain forever).
+//! goblin following that chain forever), and so does a directory of many
+//! entries behind a section table of every row the header can count. A
+//! directory that runs past the end of the file keeps the entries the file
+//! holds, and unwind info in a section's alignment slack is read.
 
 use std::path::PathBuf;
 
@@ -78,21 +81,7 @@ fn unwind_addresses() -> [u32; ENTRY_COUNT] {
 #[test]
 fn unwind_entries_naming_each_other_load_without_looping() {
     let _held = serial();
-    let mut pdata = vec![0u8; ENTRY_COUNT * 12];
-    for (k, unwind) in unwind_addresses().into_iter().enumerate() {
-        let (start, end) = extent(k);
-        put32(
-            &mut pdata,
-            k * 12,
-            u32::try_from(start - IMAGE_BASE).expect("fits"),
-        );
-        put32(
-            &mut pdata,
-            k * 12 + 4,
-            u32::try_from(end - IMAGE_BASE).expect("fits"),
-        );
-        put32(&mut pdata, k * 12 + 8, unwind);
-    }
+    let pdata = entries(&unwind_addresses());
     let mut xdata = vec![0u8; 16];
     xdata[0] = 1 | (4 << 3);
     let size = u32::try_from(pdata.len()).expect("fits");
@@ -123,6 +112,171 @@ fn unwind_entries_naming_each_other_load_without_looping() {
         .map(extent)
         .collect();
     assert_eq!(p.headers.chained_chunks, chained);
+}
+/// Section rows that map no file bytes, ahead of the one holding the
+/// exception directory: the table then has every row a header can count.
+const EMPTY_ROWS: usize = 65_534;
+
+/// Entries in that exception directory.
+const MANY_ENTRIES: usize = 500_000;
+
+/// Loads `bytes` on its own thread, as a hang would not end.
+///
+/// # Panics
+///
+/// When the load takes longer than [`BOUND_SECS`].
+fn load_within_the_bound(bytes: Vec<u8>) -> Program {
+    let (send, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(load(bytes)).expect("the test waits"));
+    done.recv_timeout(std::time::Duration::from_secs(BOUND_SECS))
+        .expect("the load ends within the bound")
+}
+
+/// Returns [`EMPTY_ROWS`] section rows that map no file bytes, then one
+/// `.pdata` at [`PDATA`] holding `data`.
+fn behind_empty_rows(data: Vec<u8>) -> Vec<Sec> {
+    let mut secs: Vec<Sec> = (0..EMPTY_ROWS)
+        .map(|_| Sec::sound(".e", PDATA, Vec::new(), DATA))
+        .collect();
+    secs.push(Sec::sound(".pdata", PDATA, data, DATA));
+    secs
+}
+
+/// Where the handler data of the many entries' shared unwind info starts.
+///
+/// [`PDATA`] past twelve bytes for each of [`MANY_ENTRIES`], then the
+/// info's four header bytes and its handler's address.
+const MANY_HANDLER_DATA: u64 = 0x1_405b_ad88;
+
+/// A directory of [`MANY_ENTRIES`] behind [`EMPTY_ROWS`] empty section rows
+/// loads within the bound, each entry's unwind info read.
+///
+/// goblin maps each entry's unwind address by scanning every row, so the
+/// load cost entries times rows, minutes for a file of a few megabytes.
+/// The shared info registers an exception handler, so every entry whose
+/// info was read registers one.
+///
+/// # Panics
+///
+/// When the load takes longer than [`BOUND_SECS`], an entry is not a
+/// function range, or an entry's handler is not registered.
+#[test]
+fn many_unwind_entries_behind_many_sections_load_within_the_bound() {
+    let _held = serial();
+    let xdata = slot(MANY_ENTRIES);
+    let mut data = vec![0u8; MANY_ENTRIES * 12 + 8];
+    for k in 0..MANY_ENTRIES {
+        let start = 0x10_0000 + 2 * u32::try_from(k).expect("fits");
+        put32(&mut data, k * 12, start);
+        put32(&mut data, k * 12 + 4, start + 2);
+        put32(&mut data, k * 12 + 8, xdata);
+    }
+    data[MANY_ENTRIES * 12] = 1 | (1 << 3);
+    put32(&mut data, MANY_ENTRIES * 12 + 4, 0x10_0000);
+    let size = u32::try_from(MANY_ENTRIES * 12).expect("fits");
+    let p = load_within_the_bound(pe(
+        &behind_empty_rows(data),
+        &[(EXCEPTION_DIR, PDATA, size)],
+    ));
+    let first = IMAGE_BASE + 0x10_0000;
+    assert!(p.function_ranges.contains(&(first, first + 2)));
+    assert!(
+        p.function_ranges.len() >= MANY_ENTRIES,
+        "{}",
+        p.function_ranges.len()
+    );
+    let handlers = &p.headers.exception_handlers;
+    assert_eq!(handlers.len(), MANY_ENTRIES);
+    assert_eq!(handlers[0].data, MANY_HANDLER_DATA);
+}
+
+/// Unwind info with no codes, handler or chain, at [`XDATA`].
+fn plain_xdata() -> Sec {
+    let mut xdata = vec![0u8; 16];
+    xdata[0] = 1;
+    Sec::sound(".xdata", XDATA, xdata, DATA)
+}
+
+/// Returns a `.pdata` of one entry per unwind address, entry `k` the
+/// function [`extent`] names.
+fn entries(unwind: &[u32]) -> Vec<u8> {
+    let mut pdata = vec![0u8; unwind.len() * 12];
+    for (k, &at) in unwind.iter().enumerate() {
+        let (start, end) = extent(k);
+        put32(
+            &mut pdata,
+            k * 12,
+            u32::try_from(start - IMAGE_BASE).expect("fits"),
+        );
+        put32(
+            &mut pdata,
+            k * 12 + 4,
+            u32::try_from(end - IMAGE_BASE).expect("fits"),
+        );
+        put32(&mut pdata, k * 12 + 8, at);
+    }
+    pdata
+}
+
+/// Where the `.pdata` of the tests that place it last maps.
+const LAST_PDATA: u32 = 0x4000;
+
+/// An exception directory whose stated size runs past the end of the file
+/// still yields the entries the file holds.
+///
+/// goblin's iterator slices the whole stated directory, which panics, and
+/// the load then kept no entry at all.
+///
+/// # Panics
+///
+/// When an entry the file holds is not a function range.
+#[test]
+fn an_exception_directory_past_the_end_of_the_file_keeps_its_entries() {
+    let _held = serial();
+    let bytes = pe(
+        &[
+            Sec::sound(".text", 0x1000, text(), CODE),
+            plain_xdata(),
+            Sec::sound(".pdata", LAST_PDATA, entries(&[XDATA, XDATA]), DATA),
+        ],
+        &[(EXCEPTION_DIR, LAST_PDATA, 12 * 0x1000)],
+    );
+    let p = load(bytes);
+    assert!(
+        p.function_ranges.contains(&extent(0)),
+        "{:x?}",
+        p.function_ranges
+    );
+    assert!(p.function_ranges.contains(&extent(1)));
+}
+
+/// Unwind info in the bytes a section's raw size leaves short of the file
+/// alignment is read, as the Windows loader maps them.
+///
+/// The section states 0x150 raw bytes in a file aligned to 0x200, and the
+/// chained info sits at 0x180 of it.
+///
+/// # Panics
+///
+/// When the entry is not a chained chunk.
+#[test]
+fn unwind_info_in_a_sections_alignment_slack_is_read() {
+    let _held = serial();
+    let mut xdata = vec![0u8; 0x200];
+    xdata[0x180] = 1 | (4 << 3);
+    let bytes = pe(
+        &[
+            Sec::sound(".text", 0x1000, text(), CODE),
+            Sec::sound(".pdata", PDATA, entries(&[XDATA + 0x180]), DATA),
+            Sec {
+                raw_size: Some(0x150),
+                ..Sec::sound(".xdata", XDATA, xdata, DATA)
+            },
+        ],
+        &[(EXCEPTION_DIR, PDATA, 12)],
+    );
+    let p = load(bytes);
+    assert_eq!(p.headers.chained_chunks, [extent(0)]);
 }
 /// Two function symbols of 2^63 bytes each load and are discovered
 /// without the sum of their sizes overflowing.

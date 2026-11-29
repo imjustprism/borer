@@ -66,8 +66,9 @@ impl BinaryFormat {
 /// file offset ([`FileOff`]) or a size cannot silently stand in for one:
 /// the two meet only where one says so, through `.0` at a boundary that
 /// names the choice. Sizes stay bare `u64`, and an address becomes a file
-/// offset only through [`Program::va_to_offset`], and the other way only
-/// through [`Program::offset_to_va`].
+/// offset only through [`Program::va_to_offset`], save where the PE unwind
+/// reader reads on to the file alignment as the Windows loader does, and the
+/// other way only through [`Program::offset_to_va`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Va(
     /// The address, in bytes.
@@ -714,11 +715,11 @@ pub(crate) fn caught<T>(parse: impl FnOnce() -> T) -> anyhow::Result<T> {
 /// Maps a file offset to the section that holds it and the virtual address
 /// that section places it at.
 ///
-/// The one scan behind [`Program::offset_mapping`], [`Program::offset_to_va`] and the PE reader's
-/// file-offset lookups: the first section declared whose file extent
-/// covers the offset and places it at an address wins. The extent
-/// saturates rather than overflows on a hostile row, and a row that would
-/// place the offset past the top of the address space places it nowhere.
+/// The one scan behind [`Program::offset_mapping`] and
+/// [`Program::offset_to_va`]: the first section declared whose file extent
+/// covers the offset and places it at an address wins. The extent saturates
+/// rather than overflows on a hostile row, and a row that would place the
+/// offset past the top of the address space places it nowhere.
 ///
 /// # Arguments
 ///
@@ -1194,7 +1195,6 @@ impl Program {
                     flat_fallback = true;
                 }
 
-                let va_of_off = |off: u64| mapping_in(&sections, off).map_or(0, |(_, va)| va);
                 let (delay_slots, made_imports) = pe_symbols(
                     pe,
                     &bytes,
@@ -1204,8 +1204,7 @@ impl Program {
                 );
                 if arch == Arch::X86_64 {
                     let (found, registered, chunks) =
-                        caught(|| x64_pdata(pe, &bytes, image_base, &va_of_off))
-                            .unwrap_or_default();
+                        caught(|| x64_pdata(pe, &bytes, image_base, &sections)).unwrap_or_default();
                     function_ranges.extend(found);
                     exception_handlers = registered;
                     chained_chunks = chunks;
