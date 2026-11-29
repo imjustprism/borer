@@ -6,17 +6,18 @@
 //! `u64::MAX` (a mutation of a corpus library found the sum trap under
 //! overflow checks). A PE32+ `.pdata` entry whose odd unwind address names
 //! itself, or two that name each other, loads (the `nested` fuzz target found
-//! goblin following that chain forever), and so does a directory of many
-//! entries behind a section table of every row the header can count. A
-//! directory that runs past the end of the file keeps the entries the file
-//! holds, and unwind info in a section's alignment slack is read.
+//! goblin following that chain forever), and so does an x64 or ARM64
+//! directory of many entries behind a section table of every row the header
+//! can count. A directory that runs past the end of the file keeps the
+//! entries the file holds, and unwind info in a section's alignment slack is
+//! read.
 
 use std::path::PathBuf;
 
 use borer_engine::analysis::Analysis;
 use borer_engine::program::Program;
 
-use super::{CODE, DATA, IMAGE_BASE, Sec, elfgen, load, pe, put32, serial, text};
+use super::{CODE, DATA, IMAGE_BASE, PE_AT, Sec, elfgen, load, pe, put16, put32, serial, text};
 
 /// The exception directory's slot.
 const EXCEPTION_DIR: usize = 3;
@@ -188,6 +189,43 @@ fn many_unwind_entries_behind_many_sections_load_within_the_bound() {
     let handlers = &p.headers.exception_handlers;
     assert_eq!(handlers.len(), MANY_ENTRIES);
     assert_eq!(handlers[0].data, MANY_HANDLER_DATA);
+}
+
+/// `IMAGE_FILE_MACHINE_ARM64`.
+const ARM64: u16 = 0xaa64;
+
+/// An ARM64 directory of [`MANY_ENTRIES`] behind [`EMPTY_ROWS`] empty
+/// section rows loads within the bound, each entry's `.xdata` record read.
+///
+/// Every entry names one record of one code word, which states a length of
+/// four bytes; an entry whose record is not read states no length and is
+/// skipped, so the count of function ranges proves each was read.
+///
+/// # Panics
+///
+/// When the load takes longer than [`BOUND_SECS`] or an entry is not a
+/// function range.
+#[test]
+fn many_arm64_unwind_entries_behind_many_sections_load_within_the_bound() {
+    let _held = serial();
+    let xdata = PDATA + 8 * u32::try_from(MANY_ENTRIES).expect("fits");
+    let mut data = vec![0u8; MANY_ENTRIES * 8 + 8];
+    for k in 0..MANY_ENTRIES {
+        put32(
+            &mut data,
+            k * 8,
+            0x10_0000 + 4 * u32::try_from(k).expect("fits"),
+        );
+        put32(&mut data, k * 8 + 4, xdata);
+    }
+    put32(&mut data, MANY_ENTRIES * 8, 1 | (1 << 27));
+    let size = u32::try_from(MANY_ENTRIES * 8).expect("fits");
+    let mut bytes = pe(&behind_empty_rows(data), &[(EXCEPTION_DIR, PDATA, size)]);
+    put16(&mut bytes, PE_AT + 4, ARM64);
+    let p = load_within_the_bound(bytes);
+    let first = IMAGE_BASE + 0x10_0000;
+    assert!(p.function_ranges.contains(&(first, first + 4)));
+    assert_eq!(p.function_ranges.len(), MANY_ENTRIES);
 }
 
 /// Unwind info with no codes, handler or chain, at [`XDATA`].

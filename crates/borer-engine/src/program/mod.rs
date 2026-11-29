@@ -1209,11 +1209,10 @@ impl Program {
                     exception_handlers = registered;
                     chained_chunks = chunks;
                 }
-                if arch == Arch::Arm64
-                    && let Some(ex) = &pe.exception_data
-                {
+                if arch == Arch::Arm64 {
                     let (found, fragments) =
-                        caught(|| arm64_pdata(ex, &pe.sections, image_base)).unwrap_or_default();
+                        caught(|| arm64_pdata(pe, &bytes, image_base, &sections))
+                            .unwrap_or_default();
                     function_ranges.extend(found);
                     chained_chunks = fragments;
                 }

@@ -791,13 +791,16 @@ pub(super) type Extents = Vec<(u64, u64)>;
 /// describes code with no prologue, a function's separated chunk, which
 /// is no function start; an entry with the reserved flag, or whose
 /// `.xdata` record does not parse, states no length and is skipped, since a
-/// guessed extent would misplace the function's end.
+/// guessed extent would misplace the function's end. A record's address is
+/// mapped through one sorted index of borer's sections ([`Layout`]), so an
+/// entry costs a binary search, not a scan of the section table.
 ///
 /// # Arguments
 ///
-/// * `ex` - The exception directory goblin parsed.
-/// * `sections` - The section table, to map an `.xdata` record's address.
+/// * `pe` - The parsed image; no exception directory states nothing.
+/// * `bytes` - The file goblin parsed.
 /// * `base` - The image base the addresses are relative to.
+/// * `sections` - borer's sections of the image, in declaration order.
 ///
 /// # Returns
 ///
@@ -805,23 +808,31 @@ pub(super) type Extents = Vec<(u64, u64)>;
 /// fragments sorted. Reading the directory can panic in goblin on a
 /// damaged file, so the caller runs this under [`caught`].
 pub(super) fn arm64_pdata(
-    ex: &goblin::pe::exception::ExceptionData<'_>,
-    sections: &[goblin::pe::section_table::SectionTable],
+    pe: &goblin::pe::PE<'_>,
+    bytes: &[u8],
     base: u64,
+    sections: &[super::Section],
 ) -> (Extents, Extents) {
     use goblin::pe::exception::{
         ARM64_PDATA_PACKED_UNWIND_FRAGMENT, ARM64_PDATA_PACKED_UNWIND_FUNCTION,
-        ARM64_PDATA_REF_TO_FULL_XDATA,
+        ARM64_PDATA_REF_TO_FULL_XDATA, Arm64UnwindInfo,
     };
     let mut functions = Vec::new();
     let mut fragments = Vec::new();
+    let Some(ex) = &pe.exception_data else {
+        return (functions, fragments);
+    };
+    let layout = Layout::new(pe, bytes, base, sections);
     for rf in ex.functions_arm64().flatten() {
         let (len, fragment) = match rf.flag() {
             ARM64_PDATA_PACKED_UNWIND_FUNCTION => (rf.function_length(), false),
             ARM64_PDATA_PACKED_UNWIND_FRAGMENT => (rf.function_length(), true),
-            ARM64_PDATA_REF_TO_FULL_XDATA => match ex.get_unwind_info_arm64(rf, sections) {
-                Some(Ok(info)) => (info.header.function_length(), false),
-                Some(Err(_)) | None => continue,
+            ARM64_PDATA_REF_TO_FULL_XDATA => match layout
+                .map(rf.unwind_data_rva())
+                .and_then(|at| Arm64UnwindInfo::parse(bytes, at.off).ok())
+            {
+                Some(info) => (info.header.function_length(), false),
+                None => continue,
             },
             _ => continue,
         };
