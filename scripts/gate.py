@@ -757,7 +757,9 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
         # sqlite3 corpus against the hashes in scripts/run/golden.tsv
         # (scripts/run/golden.py): a change of output names the functions
         # it changed, and a commit that means to change them records the
-        # new hashes with `golden.py record`. A missing corpus is skipped.
+        # new hashes with `golden.py record`. A missing binary is skipped;
+        # notepad is indexed with notepad.pdb beside it, never a symbol
+        # cache, and fails when that file is missing or not the recorded one.
         Step(
             "golden",
             [py, os.path.join("scripts", "run", "golden.py"), "check", server, "--quiet"],
