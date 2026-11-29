@@ -196,9 +196,10 @@ pub struct Headers {
     pub symbols_out_of_range: Option<(u64, u32)>,
     /// Linked libraries: PE import DLLs or ELF `DT_NEEDED` entries, in file order.
     pub libraries: Vec<String>,
-    /// The PE import directory was not read because it names at least this
-    /// many entries, more than fit in the file or than any module imports:
-    /// a rewritten or shifted directory, whose every word read as an import.
+    /// The PE import directory was not read because its descriptors and
+    /// entries reach this count, more than fit in the file or than any module
+    /// imports: a rewritten or shifted directory, whose every word read as an
+    /// import, or a list of empty descriptors.
     pub implausible_imports: Option<u64>,
     /// The PE export directory was not read because it claims this many
     /// entries, more than a sixteen-bit ordinal reaches: a damaged header.
@@ -871,14 +872,12 @@ fn file_slice<'a>(
 /// * `file_len` - Length of the whole file.
 /// * `sections` - The loader's sanity-checked sections.
 /// * `unwind_functions` - Number of function extents in the exception table.
-/// * `names` - The load's name budget.
 pub(crate) fn from_pe(
     pe: &PE<'_>,
     bytes: &[u8],
     file_len: u64,
     sections: &[Section],
     unwind_functions: usize,
-    names: &mut Names,
 ) -> Headers {
     use goblin::pe::dll_characteristic as dc;
     use goblin::pe::load_config::IMAGE_GUARD_CF_INSTRUMENTED;
@@ -951,7 +950,6 @@ pub(crate) fn from_pe(
             h.manifest = manifest_facts(m.data);
         }
     }
-    h.libraries = pe.libraries.iter().map(|l| names.take(l)).collect();
     h.tls_callbacks = tls_callbacks(pe, bytes, sections);
     h.tls_index = pe
         .tls_data

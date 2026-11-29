@@ -56,6 +56,8 @@ mod projects;
 mod records;
 #[path = "hostile/search.rs"]
 mod search;
+#[path = "hostile/tables.rs"]
+mod tables;
 #[path = "hostile/text.rs"]
 mod text;
 

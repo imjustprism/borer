@@ -53,12 +53,13 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 /// a Mach-O image lossily: each keeps what it can read and drops what it
 /// cannot, so the code is available to analyze even when the headers lie,
 /// and what the strict parse said is kept for the summary to show.
+/// A PE's import directory is never parsed here: goblin maps each entry by
+/// scanning every section row, so borer walks it itself
+/// ([`pe_symbols`](super::pe::pe_symbols)).
 ///
 /// # Arguments
 ///
 /// * `bytes` - The file image.
-/// * `parse_imports` - Whether a PE's import directory is read; `false`
-///   when [`implausible_imports`](super::pe::implausible_imports) refused it.
 ///
 /// # Returns
 ///
@@ -70,13 +71,10 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 ///
 /// When a file whose magic names a format fails both parses, with what
 /// each said.
-pub(super) fn parse_object(
-    bytes: &[u8],
-    parse_imports: bool,
-) -> anyhow::Result<(goblin::Object<'_>, Option<String>)> {
+pub(super) fn parse_object(bytes: &[u8]) -> anyhow::Result<(goblin::Object<'_>, Option<String>)> {
     use goblin::pe::options::{ParseMode, ParseOptions};
     if bytes.first_chunk::<2>() == Some(b"MZ") {
-        let strict = ParseOptions::default().with_parse_imports(parse_imports);
+        let strict = ParseOptions::default().with_parse_imports(false);
         return match caught(|| goblin::pe::PE::parse_with_opts(bytes, &strict))? {
             Ok(pe) => Ok((goblin::Object::PE(pe), None)),
             Err(strict_err) => {

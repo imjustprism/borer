@@ -116,7 +116,7 @@ fn unwind_entries_naming_each_other_load_without_looping() {
 }
 /// Section rows that map no file bytes, ahead of the one holding the
 /// exception directory: the table then has every row a header can count.
-const EMPTY_ROWS: usize = 65_534;
+pub(super) const EMPTY_ROWS: usize = 65_534;
 
 /// Entries in that exception directory.
 const MANY_ENTRIES: usize = 500_000;
@@ -126,7 +126,7 @@ const MANY_ENTRIES: usize = 500_000;
 /// # Panics
 ///
 /// When the load takes longer than [`BOUND_SECS`].
-fn load_within_the_bound(bytes: Vec<u8>) -> Program {
+pub(super) fn load_within_the_bound(bytes: Vec<u8>) -> Program {
     let (send, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || send.send(load(bytes)).expect("the test waits"));
     done.recv_timeout(std::time::Duration::from_secs(BOUND_SECS))
@@ -135,7 +135,7 @@ fn load_within_the_bound(bytes: Vec<u8>) -> Program {
 
 /// Returns [`EMPTY_ROWS`] section rows that map no file bytes, then one
 /// `.pdata` at [`PDATA`] holding `data`.
-fn behind_empty_rows(data: Vec<u8>) -> Vec<Sec> {
+pub(super) fn behind_empty_rows(data: Vec<u8>) -> Vec<Sec> {
     let mut secs: Vec<Sec> = (0..EMPTY_ROWS)
         .map(|_| Sec::sound(".e", PDATA, Vec::new(), DATA))
         .collect();

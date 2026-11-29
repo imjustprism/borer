@@ -273,16 +273,6 @@ impl Names {
         self.cut
     }
 
-    /// Reports whether the verbatim byte allowance has reached zero.
-    ///
-    /// # Returns
-    ///
-    /// `true` when no further non-empty name can be copied verbatim.
-    #[must_use]
-    pub(crate) fn is_spent(&self) -> bool {
-        self.left == 0
-    }
-
     /// Deducts `bytes` already copied under a sub-budget such as DWARF's.
     ///
     /// # Arguments

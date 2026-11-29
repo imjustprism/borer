@@ -28,8 +28,8 @@ pub use file::{
 };
 use file::{Take, magic_name, parse_object, read_program_bytes};
 use pe::{
-    SANE_MAX, arm64_pdata, directory_entry, disarm_exports, implausible_imports, loosen_pe,
-    name_imports, pe_symbols, restore, rva_to_va, sound_section_table, x64_pdata,
+    SANE_MAX, arm64_pdata, directory_entry, disarm_exports, loosen_pe, name_imports, pe_symbols,
+    restore, rva_to_va, sound_section_table, x64_pdata,
 };
 
 /// Container format of the loaded file.
@@ -976,9 +976,9 @@ impl Program {
     /// as its zero-filled tail; when that leaves nothing and the header names
     /// an entry point, the whole file becomes one readable, writable,
     /// executable `<flat>` section and [`Program::flat_fallback`] is set. An
-    /// import table that
-    /// names more entries than fit in the file, or an export table that
-    /// claims more than an ordinal reaches, is not read
+    /// import or delay-load table whose descriptors and entries number more
+    /// than fit in the file, or an export table that claims more than an
+    /// ordinal reaches, is not read
     /// ([`Headers::implausible_imports`], [`Headers::implausible_exports`]).
     /// Imports record their IAT
     /// slot address, exports their entry; x64 exception-table entries whose
@@ -1064,10 +1064,9 @@ impl Program {
             })?;
             return Ok(dump);
         }
-        let refused_imports = implausible_imports(&bytes);
         let disarmed = disarm_exports(&mut bytes);
         let (patches, mut lenient) = loosen_pe(&mut bytes);
-        let (obj, strict) = parse_object(&bytes, refused_imports.is_none()).map_err(|e| {
+        let (obj, strict) = parse_object(&bytes).map_err(|e| {
             match magic_name(&bytes) {
                 Some(kind) => anyhow!(
                     "the file starts like {kind} but its headers do not parse, even leniently: it is truncated or damaged ({} bytes; {e})",
@@ -1195,13 +1194,7 @@ impl Program {
                     flat_fallback = true;
                 }
 
-                let (delay_slots, made_imports) = pe_symbols(
-                    pe,
-                    &bytes,
-                    refused_imports.is_none(),
-                    &mut names,
-                    &mut symbols,
-                );
+                let tables = pe_symbols(pe, &bytes, &sections, &mut names, &mut symbols);
                 if arch == Arch::X86_64 {
                     let (found, registered, chunks) =
                         caught(|| x64_pdata(pe, &bytes, image_base, &sections)).unwrap_or_default();
@@ -1216,21 +1209,17 @@ impl Program {
                     function_ranges.extend(found);
                     chained_chunks = fragments;
                 }
-                headers = caught(|| {
-                    crate::headers::from_pe(
-                        pe,
-                        &bytes,
-                        file_len,
-                        &sections,
-                        function_ranges.len(),
-                        &mut names,
-                    )
-                })
-                .unwrap_or_default();
+                let ranges = function_ranges.len();
+                headers =
+                    caught(|| crate::headers::from_pe(pe, &bytes, file_len, &sections, ranges))
+                        .unwrap_or_default();
+                headers.libraries = tables.libraries.iter().map(|l| names.take(l)).collect();
                 headers.exception_handlers = exception_handlers;
                 headers.chained_chunks = chained_chunks;
-                headers.delay_imports = delay_slots;
-                headers.import_names = name_imports(&mut symbols, &made_imports);
+                headers.delay_imports = tables.delay_slots;
+                headers.import_names = name_imports(&mut symbols, &tables.marks);
+                headers.implausible_imports = tables.refused_imports;
+                lenient.extend(tables.notes);
                 pdb_record = pe
                     .debug_data
                     .as_ref()
@@ -1428,7 +1417,6 @@ impl Program {
         headers.lenient = lenient.into_iter().chain(debug.note()).collect();
         headers.dropped_sections = fit.dropped;
         headers.truncated = fit.cut;
-        headers.implausible_imports = refused_imports;
         headers.implausible_exports = disarmed.map(|d| d.count);
         let mut named = debug.subprograms;
         phases.mark("load dwarf");

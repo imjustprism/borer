@@ -139,12 +139,13 @@ pub(super) fn restore(
     }
 }
 
-/// Most entries an import table may name before it is refused.
+/// Most descriptors and entries an import or delay-load table may name
+/// before it is refused.
 ///
 /// A module imports a few thousand names at most, and the hint/name table
 /// of one DLL addresses 65,536; a directory that reaches past that is a
 /// rewritten or shifted one, where every word of whatever it lands on
-/// reads as an import.
+/// reads as an import, or a list of empty descriptors made to be walked.
 const IMPORTS_MAX: u64 = 1 << 16;
 
 /// Most entries an export table may name before it is refused.
@@ -340,62 +341,6 @@ pub(crate) fn rva_to_va(image_base: u64, rva: u32) -> Option<u64> {
     image_base.checked_add(u64::from(rva))
 }
 
-/// The entries a PE's import directory reaches before it is refused.
-///
-/// The parser synthesizes one import per non-zero word of each descriptor's
-/// lookup table and, parsing permissively, walks every descriptor the
-/// directory reaches: with `.rdata` moved one byte in the file, kernel32's
-/// directory named 6.8 million imports of its 844 KB, a gigabyte of them
-/// before the analysis began. The descriptors are walked here first, the way
-/// the parser walks them, counting the words each table holds until the
-/// count passes what the file can hold (one word per import) or
-/// [`IMPORTS_MAX`], whichever is less; a sound table ends long before
-/// either, so its count is exact and nothing changes for it.
-///
-/// # Arguments
-///
-/// * `bytes` - The whole file.
-///
-/// # Returns
-///
-/// The count reached when it passed the limit, or `None` when the table
-/// is plausible or absent.
-pub(super) fn implausible_imports(bytes: &[u8]) -> Option<u64> {
-    /// Bytes of one import descriptor.
-    const DESCRIPTOR: usize = 20;
-    let (entry, plus) = directory_entry(bytes, 1)?;
-    let word = if plus { 8 } else { 4 };
-    let sections = raw_sections(bytes)?;
-    let mut at = file_offset(&sections, u64::from(u32_le(bytes, entry)?))?;
-    let limit = from_usize(bytes.len() / word).min(IMPORTS_MAX);
-    let mut total = 0u64;
-    while let Some(descriptor) = bytes.get(at..at + DESCRIPTOR) {
-        let field = |k: usize| u32_le(descriptor, k).unwrap_or(0);
-        if field(12) == 0 || field(16) == 0 {
-            break;
-        }
-        let table = file_offset(&sections, u64::from(field(0)))
-            .or_else(|| file_offset(&sections, u64::from(field(16))));
-        if let Some(off) = table
-            && let Some(words) = bytes.get(off..)
-        {
-            let room = usize::try_from(limit + 1 - total).unwrap_or(usize::MAX);
-            total += from_usize(
-                words
-                    .chunks_exact(word)
-                    .take_while(|w| w.iter().any(|b| *b != 0))
-                    .take(room)
-                    .count(),
-            );
-            if total > limit {
-                return Some(total);
-            }
-        }
-        at += DESCRIPTOR;
-    }
-    None
-}
-
 /// Reads a NUL-terminated name at a file offset, cut to its
 /// [`head`](crate::text::head).
 ///
@@ -420,133 +365,461 @@ pub(super) fn c_name(bytes: &[u8], at: usize) -> Option<String> {
     (len > 0).then(|| crate::text::head(&String::from_utf8_lossy(&rest[..len])).to_owned())
 }
 
-/// Reads a PE's delay-load import table as imports.
+/// Which of a PE's two import directories a walk reads.
 ///
-/// A DLL linked `/DELAYLOAD` is named in its own directory, not the import
-/// directory: its descriptors give the module name, the address table the
-/// code calls through and the name table, the same shape as an import
-/// descriptor's. Each slot of the address table becomes an import
-/// `module!name` (or `module!ORDINAL n`, the import table's spelling) at
-/// the slot's address, so a call through it is named as a call through an
-/// import slot is. The walk stops at a zeroed descriptor and holds the
-/// same total bound the import table does, [`IMPORTS_MAX`].
+/// Both are a list of descriptors, each naming a module and a table of
+/// entries, one per slot of the module's address table; they differ in the
+/// descriptor's shape and in which table the entries are read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Imports {
+    /// The import directory: 20-byte descriptors, the entries read from the
+    /// lookup table, else from the address table, which must map.
+    Load,
+    /// The delay-load directory: 32-byte `ImgDelayDescr`s, the entries read
+    /// from the name table, the addresses relative to the image base or, in
+    /// an old descriptor, virtual.
+    Delay,
+}
+
+impl Imports {
+    /// Returns the data directory slot the table's descriptors start at.
+    fn slot(self) -> usize {
+        match self {
+            Self::Load => 1,
+            Self::Delay => 13,
+        }
+    }
+
+    /// Returns the bytes of one descriptor.
+    fn descriptor_len(self) -> usize {
+        match self {
+            Self::Load => 20,
+            Self::Delay => 32,
+        }
+    }
+
+    /// Returns the table's name as a note spells it.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Load => "the import table",
+            Self::Delay => "the delay-load table",
+        }
+    }
+}
+
+/// A descriptor as an import walk reads it.
+struct Descriptor {
+    /// File offset of its module's name; `None` when the name maps nowhere.
+    module: Option<usize>,
+    /// Whether its addresses are relative to the image base, not virtual.
+    relative: bool,
+    /// Where its entries are.
+    entries: Entries,
+}
+
+/// Where a descriptor's entries are.
+enum Entries {
+    /// From file offset `table` on, the first one's slot at virtual address `slot`.
+    At {
+        /// File offset of the first entry.
+        table: usize,
+        /// Virtual address of the first entry's slot.
+        slot: u64,
+    },
+    /// Nowhere the file holds, which the directory allows: the descriptor has none.
+    Absent,
+    /// Nowhere, because the address table maps nowhere: its entries are not read.
+    Unmapped,
+}
+
+/// Where an entry's name is.
+enum Named {
+    /// The entry imports by this ordinal.
+    Ordinal(u64),
+    /// File offset of its hint/name entry; `None` when that maps nowhere.
+    At(Option<usize>),
+}
+
+/// What an import walk meets, in table order.
+enum Step {
+    /// A descriptor whose entries follow, with the file offset of its
+    /// module's name (`None` when that maps nowhere).
+    Module(Option<usize>),
+    /// An entry of the last module: its slot's virtual address and its name.
+    Entry(u64, Named),
+    /// Damage the walk read past.
+    Damage(Damage),
+}
+
+/// Damage an import walk met, each with the file offset of the name of the
+/// module it hit where there is one.
+enum Damage {
+    /// The directory maps nowhere.
+    Unmapped,
+    /// The descriptors run into the end of the file.
+    Descriptors,
+    /// The module's entries run into the end of the file.
+    Entries(Option<usize>),
+    /// The module's address table maps nowhere, so its entries are not read.
+    AddressTable(Option<usize>),
+}
+
+/// How an import walk ended.
+enum Walked {
+    /// At the end of the table, or where damage stopped it.
+    Read,
+    /// Past its limit, with the count of descriptors and entries reached.
+    Refused(u64),
+}
+
+/// One import directory of a PE, walked a descriptor and an entry at a time.
+///
+/// Each descriptor and each entry spends one unit of a limit fixed before the
+/// walk starts, every address is mapped through [`Layout`], and nothing is
+/// read: a walk only says what it meets, so one that counts and one that
+/// reads meet the same.
+struct ImportWalk<'a> {
+    /// Which directory.
+    kind: Imports,
+    /// The file.
+    bytes: &'a [u8],
+    /// The sections the addresses map through.
+    layout: &'a Layout<'a>,
+    /// Bytes of one entry: 8 in a PE32+, else 4.
+    word: usize,
+    /// Most descriptors and entries the walk visits: what the file can hold,
+    /// one word each, or [`IMPORTS_MAX`], whichever is less.
+    limit: u64,
+}
+
+impl<'a> ImportWalk<'a> {
+    /// Returns the walk of `kind`'s directory in `bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Which directory.
+    /// * `bytes` - The file.
+    /// * `layout` - The sections the addresses map through.
+    /// * `is_64` - Whether the image is PE32+ (eight-byte entries).
+    fn new(kind: Imports, bytes: &'a [u8], layout: &'a Layout<'a>, is_64: bool) -> Self {
+        let word = if is_64 { 8 } else { 4 };
+        Self {
+            kind,
+            bytes,
+            layout,
+            word,
+            limit: from_usize(bytes.len() / word).min(IMPORTS_MAX),
+        }
+    }
+
+    /// Walks the directory, telling `visit` each step.
+    ///
+    /// The descriptors are read contiguously from where the directory maps,
+    /// up to one whose name or address-table field is zero; each one's
+    /// entries up to a zero word.
+    ///
+    /// # Returns
+    ///
+    /// [`Walked::Refused`] once the descriptors and entries pass the limit,
+    /// else [`Walked::Read`], damage or none.
+    fn walk(&self, visit: &mut impl FnMut(Step)) -> Walked {
+        let Some((entry, _)) = directory_entry(self.bytes, self.kind.slot()) else {
+            return Walked::Read;
+        };
+        let rva = u32_le(self.bytes, entry).unwrap_or(0);
+        if rva == 0
+            && entry
+                .checked_add(4)
+                .and_then(|k| u32_le(self.bytes, k))
+                .unwrap_or(0)
+                == 0
+        {
+            return Walked::Read;
+        }
+        let Some(start) = self.layout.map(rva) else {
+            visit(Step::Damage(Damage::Unmapped));
+            return Walked::Read;
+        };
+        let len = self.kind.descriptor_len();
+        let mut spent = 0u64;
+        for k in 0usize.. {
+            let Some(raw) = k
+                .checked_mul(len)
+                .and_then(|rel| start.off.checked_add(rel))
+                .and_then(|at| self.bytes.get(at..at.checked_add(len)?))
+            else {
+                visit(Step::Damage(Damage::Descriptors));
+                return Walked::Read;
+            };
+            let Some(d) = self.descriptor(raw) else {
+                return Walked::Read;
+            };
+            spent += 1;
+            if spent > self.limit {
+                return Walked::Refused(spent);
+            }
+            match d.entries {
+                Entries::Unmapped => visit(Step::Damage(Damage::AddressTable(d.module))),
+                Entries::Absent => visit(Step::Module(d.module)),
+                Entries::At { table, slot } => {
+                    visit(Step::Module(d.module));
+                    if let Some(end) = self.entries(&d, (table, slot), &mut spent, visit) {
+                        return end;
+                    }
+                }
+            }
+        }
+        Walked::Read
+    }
+
+    /// Walks one descriptor's entries, from file offset `table` with the
+    /// first slot at virtual address `slot`, spending from `spent`.
+    ///
+    /// # Returns
+    ///
+    /// How the whole walk ends when it ends here, past the limit or at the
+    /// end of the file; `None` when the entries end at their zero word.
+    fn entries(
+        &self,
+        d: &Descriptor,
+        (table, slot): (usize, u64),
+        spent: &mut u64,
+        visit: &mut impl FnMut(Step),
+    ) -> Option<Walked> {
+        let ordinal = if self.word == 8 { 1 << 63 } else { 1 << 31 };
+        for k in 0usize.. {
+            let Some(w) = k
+                .checked_mul(self.word)
+                .and_then(|rel| table.checked_add(rel))
+                .and_then(|at| crate::num::word_le(self.bytes, at, self.word))
+            else {
+                visit(Step::Damage(Damage::Entries(d.module)));
+                return Some(Walked::Read);
+            };
+            if w == 0 {
+                return None;
+            }
+            *spent += 1;
+            if *spent > self.limit {
+                return Some(Walked::Refused(*spent));
+            }
+            let named = if w & ordinal != 0 {
+                Named::Ordinal(w & 0xffff)
+            } else {
+                Named::At(self.map(d.relative, crate::num::lo32(w) & 0x7fff_ffff))
+            };
+            let at = slot.wrapping_add(from_usize(k).wrapping_mul(from_usize(self.word)));
+            visit(Step::Entry(at, named));
+        }
+        None
+    }
+
+    /// Returns the file offset of the address `v` a descriptor states.
+    ///
+    /// # Arguments
+    ///
+    /// * `relative` - Whether `v` is relative to the image base, not virtual.
+    /// * `v` - The address.
+    ///
+    /// # Returns
+    ///
+    /// `None` when it lies below the image base or maps nowhere.
+    fn map(&self, relative: bool, v: u32) -> Option<usize> {
+        self.rva(relative, v)
+            .and_then(|rva| self.layout.map(rva))
+            .map(|at| at.off)
+    }
+
+    /// Returns the address `v` a descriptor states relative to the image base.
+    ///
+    /// # Arguments
+    ///
+    /// * `relative` - Whether `v` already is, not virtual.
+    /// * `v` - The address.
+    ///
+    /// # Returns
+    ///
+    /// `None` when a virtual `v` lies below the image base.
+    fn rva(&self, relative: bool, v: u32) -> Option<u32> {
+        if relative {
+            return Some(v);
+        }
+        u64::from(v)
+            .checked_sub(self.layout.base)
+            .and_then(|rva| u32::try_from(rva).ok())
+    }
+
+    /// Returns the descriptor `raw` states.
+    ///
+    /// # Returns
+    ///
+    /// `None` for the one that ends the list: its name or address-table
+    /// field is zero.
+    fn descriptor(&self, raw: &[u8]) -> Option<Descriptor> {
+        /// `dlattrRva`: a delay descriptor's addresses are relative to the base.
+        const RVA_ATTR: u32 = 1;
+        let field = |k: usize| u32_le(raw, k).unwrap_or(0);
+        match self.kind {
+            Imports::Load => {
+                let (lookup, name, iat) = (field(0), field(12), field(16));
+                if name == 0 || iat == 0 {
+                    return None;
+                }
+                let entries = match self.layout.map(iat) {
+                    Some(slots) => Entries::At {
+                        table: (lookup != 0)
+                            .then(|| self.map(true, lookup))
+                            .flatten()
+                            .unwrap_or(slots.off),
+                        slot: slots.va,
+                    },
+                    None => Entries::Unmapped,
+                };
+                Some(Descriptor {
+                    module: self.map(true, name),
+                    relative: true,
+                    entries,
+                })
+            }
+            Imports::Delay => {
+                let (attrs, name, iat, table) = (field(0), field(4), field(12), field(16));
+                if name == 0 || iat == 0 {
+                    return None;
+                }
+                let relative = attrs & RVA_ATTR != 0;
+                let slot = self
+                    .rva(relative, iat)
+                    .and_then(|r| rva_to_va(self.layout.base, r));
+                let entries = match (self.map(relative, table), slot) {
+                    (Some(table), Some(slot)) => Entries::At { table, slot },
+                    _ => Entries::Absent,
+                };
+                Some(Descriptor {
+                    module: self.map(relative, name),
+                    relative,
+                    entries,
+                })
+            }
+        }
+    }
+}
+
+/// The damage the import walks of one load met: the first, spelled, and how
+/// many in all.
+#[derive(Debug, Default)]
+struct Damages {
+    /// The first damage, with the table it hit.
+    first: Option<String>,
+    /// How many.
+    count: usize,
+}
+
+impl Damages {
+    /// Records damage `d` that a walk of `kind`'s table met in `bytes`.
+    fn note(&mut self, kind: Imports, d: &Damage, bytes: &[u8]) {
+        self.count += 1;
+        if self.first.is_some() {
+            return;
+        }
+        let module = |at: &Option<usize>| {
+            at.and_then(|o| c_name(bytes, o))
+                .unwrap_or_else(|| "an unnamed module".to_owned())
+        };
+        let cause = match d {
+            Damage::Unmapped => "the directory maps nowhere".to_owned(),
+            Damage::Descriptors => "the descriptors run past the end of the file".to_owned(),
+            Damage::Entries(at) => {
+                format!("the entries of {} run past the end of the file", module(at))
+            }
+            Damage::AddressTable(at) => {
+                format!("the address table of {} maps nowhere", module(at))
+            }
+        };
+        self.first = Some(format!("{}: {cause}", kind.noun()));
+    }
+
+    /// Returns the summary's warning, `None` when the walks met no damage.
+    fn line(&self) -> Option<String> {
+        self.first.as_ref().map(|first| {
+            format!(
+                "the headers do not all parse ({first}; {} in all); read leniently, what does not parse is skipped",
+                self.count
+            )
+        })
+    }
+}
+
+/// Reads one import directory's entries into `symbols` as imports, unless it
+/// names more descriptors and entries than its limit.
+///
+/// The walk runs twice: once counting, allocating nothing, and when the count
+/// stays within the limit once reading. Each entry becomes `module!name` (or
+/// `module!ORDINAL n`) at its own slot; a name that maps nowhere or reads
+/// empty is `(unnamed)`, a module whose name maps nowhere `(unnamed)` and one
+/// that reads empty the empty string, each made up and marked so.
 ///
 /// # Arguments
 ///
-/// * `bytes` - The whole file.
-/// * `image_base` - The preferred load base: an old descriptor states
-///   virtual addresses, a current one relative ones.
-/// * `is_64` - Whether the image is PE32+ (eight-byte slots).
+/// * `walk` - The directory's walk.
 /// * `names` - The load's name budget.
-/// * `(marks, first)` - Receives which imports the loader named itself
-///   ([`ImportMarks`]), and the place the first one returned takes in the
-///   symbol table.
+/// * `symbols` - The symbol table, appended to.
+/// * `tables` - Receives the marks and, from the import directory, each
+///   module read.
+/// * `damage` - Receives the damage the walk met.
 ///
 /// # Returns
 ///
-/// The imports in table order; empty when the image has no delay-load
-/// directory or it maps nowhere.
-fn delay_imports(
-    bytes: &[u8],
-    image_base: u64,
-    is_64: bool,
+/// The count reached when the table was refused, `None` when it was read.
+fn read_imports(
+    walk: &ImportWalk<'_>,
     names: &mut crate::text::Names,
-    (marks, first): (&mut ImportMarks, usize),
-) -> Vec<Symbol> {
-    /// Bytes of one `ImgDelayDescr`.
-    const DESCRIPTOR: usize = 32;
-    /// `dlattrRva`: the descriptor's addresses are relative to the base.
-    const RVA_ATTR: u32 = 1;
-    /// The delay-load directory's slot.
-    const DELAY_DIR: usize = 13;
-    let mut out = Vec::new();
-    let Some((entry, _)) = directory_entry(bytes, DELAY_DIR) else {
-        return out;
-    };
-    let (Some(rva), Some(sections)) = (u32_le(bytes, entry), raw_sections(bytes)) else {
-        return out;
-    };
-    let Some(mut at) = file_offset(&sections, u64::from(rva)).filter(|_| rva != 0) else {
-        return out;
-    };
-    let (word, ordinal_bit) = if is_64 {
-        (8u64, 1u64 << 63)
-    } else {
-        (4, 1 << 31)
-    };
-    let limit = from_usize(bytes.len() / 4).min(IMPORTS_MAX);
-    while let Some(descriptor) = bytes.get(at..at + DESCRIPTOR) {
-        let field = |k: usize| u32_le(descriptor, k).unwrap_or(0);
-        let (attrs, name, iat, table_rva) = (field(0), field(4), field(12), field(16));
-        if name == 0 || iat == 0 {
-            break;
-        }
-        let rva_of = |v: u64| {
-            if attrs & RVA_ATTR != 0 {
-                Some(v)
-            } else {
-                v.checked_sub(image_base)
-            }
-        };
-        let module = rva_of(u64::from(name))
-            .and_then(|r| file_offset(&sections, r))
-            .and_then(|o| c_name(bytes, o));
-        let unnamed = module.is_none();
-        let module = module.unwrap_or_else(|| "(unnamed)".to_owned());
-        let table = rva_of(u64::from(table_rva)).and_then(|r| file_offset(&sections, r));
-        if let (Some(iat), Some(table)) = (rva_of(u64::from(iat)), table) {
-            for i in 0u64.. {
-                if from_usize(out.len()) >= limit {
-                    return out;
-                }
-                let Some(thunk) = usize::try_from(i * word)
-                    .ok()
-                    .and_then(|k| table.checked_add(k))
-                    .and_then(|k| {
-                        if is_64 {
-                            let b = bytes.get(k..k + 8)?;
-                            Some(u64::from_le_bytes(b.try_into().ok()?))
-                        } else {
-                            u32_le(bytes, k).map(u64::from)
-                        }
-                    })
-                    .filter(|&t| t != 0)
-                else {
-                    break;
-                };
-                let (cut, mut invented) = (names.cut(), false);
-                let full = if names.is_spent() {
-                    names.placeholder()
-                } else {
-                    let import = if thunk & ordinal_bit != 0 {
-                        Some(format!("ORDINAL {}", thunk & 0xffff))
-                    } else {
-                        rva_of(u64::from(crate::num::lo32(thunk)))
-                            .and_then(|r| file_offset(&sections, r))
-                            .and_then(|o| c_name(bytes, o.saturating_add(2)))
-                    };
-                    invented |= import.is_none();
-                    let import = import.unwrap_or_else(|| "(unnamed)".to_owned());
-                    names.joined(&module, '!', &import)
-                };
-                let at = first.saturating_add(out.len());
-                let spent = names.cut() > cut;
-                if invented || spent {
-                    marks.made_name.push(at);
-                }
-                if unnamed || spent {
-                    marks.made_module.push(at);
-                }
-                out.push(Symbol {
-                    name: full,
-                    addr: image_base.wrapping_add(iat).wrapping_add(i * word),
-                    kind: SymbolKind::Import,
-                });
-            }
-        }
-        at += DESCRIPTOR;
+    symbols: &mut Vec<Symbol>,
+    tables: &mut PeTables,
+    damage: &mut Damages,
+) -> Option<u64> {
+    if let Walked::Refused(n) = walk.walk(&mut |_| {}) {
+        return Some(n);
     }
-    out
+    let bytes = walk.bytes;
+    let mut module = (String::new(), false);
+    walk.walk(&mut |step| match step {
+        Step::Module(at) => {
+            let read = at.map(|o| c_name(bytes, o).unwrap_or_default());
+            match walk.kind {
+                Imports::Load => tables.libraries.push(read.clone().unwrap_or_default()),
+                Imports::Delay => {}
+            }
+            module = read.map_or_else(
+                || ("(unnamed)".to_owned(), true),
+                |name| {
+                    let empty = name.is_empty();
+                    (name, empty)
+                },
+            );
+        }
+        Step::Entry(addr, named) => {
+            let cut = names.cut();
+            let import = match named {
+                Named::Ordinal(n) => Some(format!("ORDINAL {n}")),
+                Named::At(at) => at.and_then(|o| c_name(bytes, o.saturating_add(2))),
+            };
+            let name = names.joined(&module.0, '!', import.as_deref().unwrap_or("(unnamed)"));
+            let spent = names.cut() > cut;
+            if import.is_none() || spent {
+                tables.marks.made_name.push(symbols.len());
+            }
+            if module.1 || spent {
+                tables.marks.made_module.push(symbols.len());
+            }
+            symbols.push(Symbol {
+                name,
+                addr,
+                kind: SymbolKind::Import,
+            });
+        }
+        Step::Damage(d) => damage.note(walk.kind, &d, bytes),
+    });
+    None
 }
 
 /// Names a PE's imports by ordinal, which the import table spells
@@ -661,52 +934,61 @@ fn ordinal_exports(pe: &goblin::pe::PE<'_>) -> Vec<Symbol> {
         .collect()
 }
 
+/// What [`pe_symbols`] read beside the symbols.
+#[derive(Debug, Default)]
+pub(super) struct PeTables {
+    /// Sorted slot addresses of the delay-loaded imports.
+    pub(super) delay_slots: Vec<u64>,
+    /// Which imports the loader named itself, for [`name_imports`].
+    pub(super) marks: ImportMarks,
+    /// The count of descriptors and entries the import table reached when it
+    /// was refused.
+    pub(super) refused_imports: Option<u64>,
+    /// The modules of the import descriptors read, sorted, each once, as the
+    /// file spells them: the empty string for one whose name is empty or
+    /// reads nowhere.
+    pub(super) libraries: Vec<String>,
+    /// Warnings for the summary: the delay-load table refused, the damage
+    /// the walks met.
+    pub(super) notes: Vec<String>,
+}
+
 /// Appends a PE's imports, named exports, ordinal-only exports and
 /// delay-loaded imports to `symbols`.
+///
+/// The import and delay-load tables are walked through one sorted index of
+/// `sections` ([`Layout`]) against their limit ([`ImportWalk`]); a table past
+/// it is refused whole, and a refused import table skips the delay-load one.
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed PE image.
-/// * `bytes` - Raw file bytes, for delay-load descriptors.
-/// * `include_delay` - Whether delay-load descriptors may be read.
+/// * `bytes` - The file goblin parsed.
+/// * `sections` - borer's sections of the image, in declaration order.
 /// * `names` - Per-load name budget.
 /// * `symbols` - Output symbol table.
 ///
 /// # Returns
 ///
-/// Sorted slot addresses of the delay-loaded imports, and which imports
-/// the loader named itself ([`ImportMarks`]), for [`name_imports`].
+/// What was read beside the symbols ([`PeTables`]).
 pub(super) fn pe_symbols(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
-    include_delay: bool,
+    sections: &[super::Section],
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
-) -> (Vec<u64>, ImportMarks) {
-    let mut marks = ImportMarks::default();
-    for imp in &pe.imports {
-        let sym = if imp.name.is_empty() {
-            "(unnamed)"
-        } else {
-            &imp.name
-        };
-        let rva = if imp.offset != 0 { imp.offset } else { imp.rva };
-        let (cut, addr) = (names.cut(), pe.image_base.wrapping_add(from_usize(rva)));
-        let module = imp.dll.trim_end_matches('\0');
-        let name = names.joined(module, '!', sym);
-        let spent = names.cut() > cut;
-        if imp.name.is_empty() || spent {
-            marks.made_name.push(symbols.len());
-        }
-        if module.is_empty() || spent {
-            marks.made_module.push(symbols.len());
-        }
-        symbols.push(Symbol {
-            name,
-            addr,
-            kind: SymbolKind::Import,
-        });
-    }
+) -> PeTables {
+    let layout = Layout::new(pe, bytes, pe.image_base, sections);
+    let walk = |kind| ImportWalk::new(kind, bytes, &layout, pe.is_64);
+    let mut tables = PeTables::default();
+    let mut damage = Damages::default();
+    tables.refused_imports = read_imports(
+        &walk(Imports::Load),
+        names,
+        symbols,
+        &mut tables,
+        &mut damage,
+    );
     for exp in &pe.exports {
         let name = exp
             .name
@@ -722,16 +1004,26 @@ pub(super) fn pe_symbols(
         });
     }
     symbols.extend(ordinal_exports(pe));
-    let delayed = if include_delay {
+    if tables.refused_imports.is_none() {
         let first = symbols.len();
-        delay_imports(bytes, pe.image_base, pe.is_64, names, (&mut marks, first))
-    } else {
-        Vec::new()
-    };
-    let mut delay_slots: Vec<u64> = delayed.iter().map(|s| s.addr).collect();
-    delay_slots.sort_unstable();
-    symbols.extend(delayed);
-    (delay_slots, marks)
+        let delay = walk(Imports::Delay);
+        if let Some(n) = read_imports(&delay, names, symbols, &mut tables, &mut damage) {
+            tables.notes.push(format!(
+                "the delay-load table names {n}+ entries, more than fit: not read"
+            ));
+        }
+        tables.delay_slots = symbols
+            .get(first..)
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s.addr)
+            .collect();
+        tables.delay_slots.sort_unstable();
+    }
+    tables.libraries.sort_unstable();
+    tables.libraries.dedup();
+    tables.notes.extend(damage.line());
+    tables
 }
 
 /// A data directory entry zeroed for the length of a parse.
