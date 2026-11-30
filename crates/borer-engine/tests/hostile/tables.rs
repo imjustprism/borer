@@ -1133,13 +1133,14 @@ fn a_tls_list_longer_than_the_files_words_is_cut_at_them() {
     );
 }
 
-/// Returns a PE32+ image whose TLS callbacks are 128 words that fill the
-/// file bytes of the last section, whose memory size is `vsize`.
-fn tls_filling_its_section(vsize: u32) -> Vec<u8> {
+/// Returns a PE32+ image whose TLS callbacks are `words` words that fill
+/// the file bytes of the last section, at 0x3000, whose memory size is
+/// `vsize`.
+fn tls_filling_its_section(words: usize, vsize: u32) -> Vec<u8> {
     let mut rdata = vec![0u8; 0x28];
     put64(&mut rdata, 0x18, va(0x3000));
-    let mut d = vec![0u8; 0x400];
-    for k in 0..128 {
+    let mut d = vec![0u8; 8 * words];
+    for k in 0..words {
         put64(&mut d, 8 * k, va(0x1000));
     }
     let mut last = Sec::sound(".d", 0x3000, d, DATA);
@@ -1156,24 +1157,49 @@ fn tls_filling_its_section(vsize: u32) -> Vec<u8> {
 #[test]
 fn a_tls_list_past_its_sections_file_bytes_ends_there() {
     let _serial = serial();
-    let p = load(tls_filling_its_section(0x1000));
+    let p = load(tls_filling_its_section(128, 0x1000));
     assert_eq!(p.headers.tls_callbacks, vec![0x1_4000_1000; 128]);
     assert_eq!(tls_notes(&p), Vec::<&str>::new());
 }
 
-/// A TLS callback list that runs on out of the image keeps its first 64
-/// callbacks, and the slot is named.
+/// A TLS callback list that runs on out of the image, past the last page of
+/// its section, keeps its first 64 callbacks, and the slot is named.
 #[test]
 fn a_tls_list_out_of_the_image_keeps_its_first_64() {
     let _serial = serial();
-    let p = load(tls_filling_its_section(0x400));
+    let p = load(tls_filling_its_section(512, 0x1000));
     assert_eq!(p.headers.tls_callbacks, vec![0x1_4000_1000; 64]);
     assert_eq!(
         tls_notes(&p),
         [
-            "the TLS callback list ends at slot 128 (0x140003400), which no section holds: only its first 64 callbacks are kept"
+            "the TLS callback list ends at slot 512 (0x140004000), which no section holds: only its first 64 callbacks are kept"
         ]
     );
+}
+
+/// A TLS callback list that runs on past its section's memory size, into
+/// the rest of the section's last page, ends there: the loader maps that
+/// page and fills it with zeroes.
+///
+/// The slot past the memory size was called damage, and the list cut at 64.
+#[test]
+fn a_tls_list_into_its_sections_last_page_ends_there() {
+    let _serial = serial();
+    let p = load(tls_filling_its_section(128, 0x400));
+    assert_eq!(p.headers.tls_callbacks, vec![0x1_4000_1000; 128]);
+    assert_eq!(tls_notes(&p), Vec::<&str>::new());
+}
+
+/// A TLS callback into the rest of its section's last page, past the
+/// section's memory size, is an address in the image.
+///
+/// It was called no address in the image, and the list emptied.
+#[test]
+fn a_tls_callback_into_a_sections_last_page_is_an_address() {
+    let _serial = serial();
+    let p = load(tls_list(&[va(0x1800)]));
+    assert_eq!(p.headers.tls_callbacks, [0x1_4000_1800]);
+    assert_eq!(tls_notes(&p), Vec::<&str>::new());
 }
 
 /// The warning a TLS entry hidden although entangled with its headers

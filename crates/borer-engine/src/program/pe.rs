@@ -1915,6 +1915,9 @@ struct Layout<'s> {
     /// The bytes a section's raw size rounds up to: the file alignment, at most a [`PAGE`],
     /// `1` when the header's is not a power of two.
     unit: u64,
+    /// The bytes a section's span rounds up to in memory: the section alignment, `1` when the
+    /// header's is not a power of two.
+    page: u64,
     /// The file's length in bytes.
     file_len: u64,
 }
@@ -1924,7 +1927,7 @@ impl<'s> Layout<'s> {
     ///
     /// # Arguments
     ///
-    /// * `pe` - The parsed image, whose header states the file alignment.
+    /// * `pe` - The parsed image, whose header states the file and section alignments.
     /// * `bytes` - The file goblin parsed.
     /// * `base` - The image base the addresses are relative to.
     /// * `sections` - borer's sections of the image, in declaration order.
@@ -1934,29 +1937,36 @@ impl<'s> Layout<'s> {
         base: u64,
         sections: &'s [super::Section],
     ) -> Self {
-        let unit = pe
-            .header
-            .optional_header
-            .map(|o| u64::from(o.windows_fields.file_alignment))
-            .filter(|align| align.is_power_of_two())
-            .map_or(1, |align| align.min(PAGE));
+        let align = |field: fn(&goblin::pe::optional_header::WindowsFields) -> u32| {
+            pe.header
+                .optional_header
+                .map(|o| u64::from(field(&o.windows_fields)))
+                .filter(|align| align.is_power_of_two())
+                .unwrap_or(1)
+        };
         Self {
             sections,
             index: super::Program::index_sections(sections),
             base,
-            unit,
+            unit: align(|w| w.file_alignment).min(PAGE),
+            page: align(|w| w.section_alignment),
             file_len: from_usize(bytes.len()),
         }
     }
 
-    /// Tells whether a section's span holds the address `va`, file-backed or not, by one
-    /// binary search of the index.
+    /// Tells whether the image holds the address `va`: a section's span, file-backed or not,
+    /// or the rest of the span's last page ([`Layout::page`]), which the loader maps and
+    /// fills with zeroes; one binary search of the index.
     ///
     /// # Arguments
     ///
     /// * `va` - A virtual address.
     fn holds(&self, va: u64) -> bool {
-        super::declared_in(self.sections, &self.index, va).is_some()
+        self.index
+            .partition_point(|r| r.va <= va)
+            .checked_sub(1)
+            .and_then(|k| self.index.get(k))
+            .is_some_and(|r| va < r.end.checked_next_multiple_of(self.page).unwrap_or(r.end))
     }
 
     /// Returns where the address `rva`, relative to the image base, lies in the file.
