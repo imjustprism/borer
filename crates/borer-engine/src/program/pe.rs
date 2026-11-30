@@ -49,8 +49,7 @@ pub(super) fn loosen_pe(bytes: &mut [u8]) -> (Vec<Patch>, Vec<String>) {
         notes.push("the Rich header in the DOS stub is damaged; it is not read".to_owned());
     }
     let opt = pe + 24;
-    let optional = usize::from(u16_le(bytes, pe + 20).unwrap_or(0));
-    let table = opt.saturating_add(optional);
+    let table = section_table(bytes).unwrap_or(opt);
     let count_at = match u16_le(bytes, opt) {
         Some(0x10b) => Some(opt + 92),
         Some(0x20b) => Some(opt + 108),
@@ -272,16 +271,13 @@ pub(super) fn sound_section_table(
     rows: &[goblin::pe::section_table::SectionTable],
     size_of_headers: u32,
 ) -> bool {
-    let Some(pe) = pe_signature(bytes) else {
-        return false;
-    };
-    let Some(optional) = u16_le(bytes, pe + 20) else {
+    let Some(table) = section_table(bytes) else {
         return false;
     };
     let table_end = rows
         .len()
         .checked_mul(SECTION_ROW)
-        .and_then(|len| len.checked_add(pe + 24 + usize::from(optional)));
+        .and_then(|len| len.checked_add(table));
     let headers = usize::try_from(size_of_headers).unwrap_or(usize::MAX);
     let extent = |s: &goblin::pe::section_table::SectionTable| {
         u64::from(s.virtual_address)
@@ -1804,10 +1800,7 @@ pub(super) fn section_name(
     names: &mut crate::text::Names,
 ) -> String {
     let mut raw = s.name;
-    if let Some(sig) = pe_signature(bytes)
-        && let Some(table) = sig
-            .checked_add(24)
-            .and_then(|t| t.checked_add(usize::from(pe.header.coff_header.size_of_optional_header)))
+    if let Some(table) = section_table(bytes)
         && let Some(row_at) = idx
             .checked_mul(SECTION_ROW)
             .and_then(|off| table.checked_add(off))
