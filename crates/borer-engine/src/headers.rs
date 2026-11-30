@@ -16,7 +16,7 @@ use goblin::elf::Elf;
 use goblin::pe::PE;
 use goblin::pe::data_directories::DataDirectoryType;
 
-use crate::num::{from_usize, u16_le, u32_le, u64_le};
+use crate::num::{from_usize, u16_le, u32_le};
 use crate::program::Section;
 use crate::text::Names;
 
@@ -133,10 +133,19 @@ pub struct Headers {
     pub missing: Vec<&'static str>,
     /// `CodeView` PDB path with its symbol-server id (PE), or `build-id <hex>` (ELF).
     pub debug_id: Option<String>,
-    /// TLS callback addresses: code that runs before the entry point.
+    /// TLS callback addresses, in slot order: code the loader runs before
+    /// the entry point.
+    ///
+    /// The list is read to a zero word, a slot past its section's file
+    /// bytes, or damage (a slot in no section, or a word that is no address
+    /// in the image), of which at most the first 64 callbacks are kept; it
+    /// holds at most 65,536 callbacks and no more than the file has words.
+    /// A warning ([`Headers::lenient`]) names a list that stops early.
     pub tls_callbacks: Vec<u64>,
     /// Address of the module's TLS index (`_tls_index`), the slot of the
-    /// thread's TLS array that holds this module's block.
+    /// thread's TLS array that holds this module's block: the TLS
+    /// directory's `AddressOfIndex`, `None` when zero or below the image
+    /// base.
     pub tls_index: Option<u64>,
     /// Whether an Authenticode certificate table is present (its signature
     /// is not verified); `None` for a format that has no such table.
@@ -715,175 +724,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
-/// Returns the TLS callback addresses, keeping every one that falls in the
-/// image and stopping at the first slot that does not.
-///
-/// A slot below the image base makes the strict parse drop the whole
-/// directory. The callbacks before that slot still ran. When the directory
-/// itself cannot be read, the parsed list is kept. More than 64 callbacks
-/// are left to that parsed list too, when it is the longer one: it has no
-/// cap, but a bad slot past the 64th empties it, and the 64 read here
-/// still ran.
-///
-/// # Arguments
-///
-/// * `pe` - The parsed file.
-/// * `bytes` - The file bytes.
-/// * `sections` - The loader's sections.
-fn tls_callbacks(pe: &PE<'_>, bytes: &[u8], sections: &[Section]) -> Vec<u64> {
-    read_tls_callbacks(pe, bytes, sections).unwrap_or_else(|| {
-        pe.tls_data
-            .as_ref()
-            .map(|t| t.callbacks.clone())
-            .unwrap_or_default()
-    })
-}
-
-/// Reads the callback list from the TLS directory.
-///
-/// # Returns
-///
-/// The callbacks, or `None` when the directory is absent or its
-/// `AddressOfCallBacks` cannot be read. A callback in a section or in
-/// the mapped headers is in the image. A word that is neither ends the
-/// list.
-fn read_tls_callbacks(pe: &PE<'_>, bytes: &[u8], sections: &[Section]) -> Option<Vec<u64>> {
-    let opt = pe.header.optional_header.as_ref()?;
-    let dir = opt
-        .data_directories
-        .dirs()
-        .find(|(kind, _)| *kind == DataDirectoryType::TlsTable)
-        .map(|(_, d)| d)?;
-    if dir.virtual_address == 0 || dir.size == 0 {
-        return None;
-    }
-    let stride = if pe.is_64 { 8u64 } else { 4 };
-    let at = if pe.is_64 { 24 } else { 12 };
-    let width = usize::try_from(stride).ok()?;
-    let dir_bytes = file_slice(
-        sections,
-        pe.image_base,
-        bytes,
-        u64::from(dir.virtual_address),
-        at + width,
-    )?;
-    let callbacks = if pe.is_64 {
-        u64_le(dir_bytes, at)?
-    } else {
-        u64::from(u32_le(dir_bytes, at)?)
-    };
-    if callbacks == 0 {
-        return Some(Vec::new());
-    }
-    let rva = callbacks.checked_sub(pe.image_base)?;
-    const CAP: u64 = 64;
-    let mut out = Vec::new();
-    for i in 0..CAP {
-        let Some(slot) = callback_slot(sections, pe.image_base, bytes, rva, i, stride, pe.is_64)
-        else {
-            break;
-        };
-        if !image_callback(pe, sections, slot) {
-            break;
-        }
-        out.push(slot);
-    }
-    let cut = u64::try_from(out.len()).ok() == Some(CAP)
-        && callback_slot(sections, pe.image_base, bytes, rva, CAP, stride, pe.is_64)
-            .is_some_and(|slot| image_callback(pe, sections, slot));
-    if cut {
-        let parsed = pe
-            .tls_data
-            .as_ref()
-            .map_or_else(Vec::new, |t| t.callbacks.clone());
-        return Some(if parsed.len() > out.len() {
-            parsed
-        } else {
-            out
-        });
-    }
-    Some(out)
-}
-
-/// The callback word `index` slots after `rva`.
-///
-/// # Arguments
-///
-/// * `sections` - The loader's sections.
-/// * `image_base` - The image base the directory's addresses use.
-/// * `bytes` - The file bytes.
-/// * `rva` - The first callback slot.
-/// * `index` - Which slot, counting from zero.
-/// * `stride` - Four or eight.
-/// * `is_64` - Whether the slot is eight bytes.
-///
-/// # Returns
-///
-/// The address, or `None` when the slot is not in the file.
-fn callback_slot(
-    sections: &[Section],
-    image_base: u64,
-    bytes: &[u8],
-    rva: u64,
-    index: u64,
-    stride: u64,
-    is_64: bool,
-) -> Option<u64> {
-    let width = usize::try_from(stride).ok()?;
-    let slot_rva = rva.checked_add(index.checked_mul(stride)?)?;
-    let slot_bytes = file_slice(sections, image_base, bytes, slot_rva, width)?;
-    if is_64 {
-        u64_le(slot_bytes, 0)
-    } else {
-        u32_le(slot_bytes, 0).map(u64::from)
-    }
-}
-
-/// Whether `slot` is a callback in a section or the mapped headers.
-fn image_callback(pe: &PE<'_>, sections: &[Section], slot: u64) -> bool {
-    slot != 0 && (sections.iter().any(|s| in_section(s, slot)) || in_mapped_headers(pe, slot))
-}
-
-/// Whether `va` is inside the headers the loader maps at the image base.
-fn in_mapped_headers(pe: &PE<'_>, va: u64) -> bool {
-    let Some(opt) = pe.header.optional_header.as_ref() else {
-        return false;
-    };
-    let size = u64::from(opt.windows_fields.size_of_headers);
-    size != 0 && va >= pe.image_base && va < pe.image_base.saturating_add(size)
-}
-
-/// Reports whether `va` falls in `s`.
-fn in_section(s: &Section, va: u64) -> bool {
-    s.holds(va)
-}
-
-/// Returns `n` file bytes at `rva`.
-///
-/// # Returns
-///
-/// The bytes, or `None` when `rva` is not backed by a section.
-fn file_slice<'a>(
-    sections: &[Section],
-    image_base: u64,
-    bytes: &'a [u8],
-    rva: u64,
-    n: usize,
-) -> Option<&'a [u8]> {
-    let va = image_base.wrapping_add(rva);
-    let s = sections.iter().find(|s| {
-        let start = s.va.0;
-        va >= start && va < start.saturating_add(s.file_size)
-    })?;
-    let off = usize::try_from(s.file_off.0.checked_add(va - s.va.0)?).ok()?;
-    let end = off.checked_add(n)?;
-    let sec_end = usize::try_from(s.file_off.0.checked_add(s.file_size)?).ok()?;
-    if end > sec_end {
-        return None;
-    }
-    bytes.get(off..end)
-}
-
 /// Reads the PE header facts.
 ///
 /// Mitigations come from the optional header's DLL characteristics and the
@@ -895,7 +735,7 @@ fn file_slice<'a>(
 /// # Arguments
 ///
 /// * `pe` - The parsed file.
-/// * `bytes` - The whole file, for the Rich header, TLS and checksum.
+/// * `bytes` - The whole file, for the Rich header and checksum.
 /// * `file_len` - Length of the whole file.
 /// * `sections` - The loader's sanity-checked sections.
 /// * `unwind_functions` - Number of function extents in the exception table.
@@ -977,12 +817,6 @@ pub(crate) fn from_pe(
             h.manifest = manifest_facts(m.data);
         }
     }
-    h.tls_callbacks = tls_callbacks(pe, bytes, sections);
-    h.tls_index = pe
-        .tls_data
-        .as_ref()
-        .map(|t| t.image_tls_directory.address_of_index)
-        .filter(|va| *va != 0);
     if let Some(cv) = pe
         .debug_data
         .as_ref()

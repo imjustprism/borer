@@ -1,10 +1,10 @@
 //! PE-specific reads of the file: the data directories, the section table,
-//! imports and exports, the ARM64 exception data, and the loosening of a
-//! header damaged on purpose.
+//! imports, exports and the TLS directory, the ARM64 exception data, and the
+//! loosening of a header damaged on purpose.
 
 use super::{Symbol, SymbolKind, caught};
 use crate::headers::{ImportName, ImportOrigins, OrdinalName};
-use crate::num::{from_usize, u16_le, u32_le};
+use crate::num::{from_usize, u16_le, u32_le, word_le};
 
 /// Loosens PE header fields the Windows loader ignores or goblin copies
 /// unboundedly, for the length of a parse.
@@ -604,7 +604,7 @@ impl<'a> ImportWalk<'a> {
             let Some(w) = k
                 .checked_mul(self.word)
                 .and_then(|rel| table.checked_add(rel))
-                .and_then(|at| crate::num::word_le(self.bytes, at, self.word))
+                .and_then(|at| word_le(self.bytes, at, self.word))
             else {
                 visit(Step::Damage(Damage::Entries(d.module)));
                 return Some(Walked::Read);
@@ -967,7 +967,7 @@ fn read_exports(
                 return None;
             }
             let at = start?.checked_add(i.checked_mul(width)?)?;
-            crate::num::word_le(bytes, at, width).map(crate::num::lo32)
+            word_le(bytes, at, width).map(crate::num::lo32)
         }
     };
     let (address, name, ordinal) = (
@@ -1032,8 +1032,13 @@ pub(super) struct PeTables {
     /// `None` for one that maps nowhere. [`libraries()`] reads them.
     modules: Vec<Option<usize>>,
     /// Warnings for the summary: the delay-load table refused, the damage
-    /// the walks met.
+    /// the walks met, where the TLS callback list stops early.
     pub(super) notes: Vec<String>,
+    /// The TLS callbacks, in slot order ([`read_tls`]).
+    pub(super) tls_callbacks: Vec<u64>,
+    /// The TLS directory's `AddressOfIndex`, `None` when zero or below the
+    /// image base.
+    pub(super) tls_index: Option<u64>,
 }
 
 /// Appends a PE's imports, named exports, ordinal-only exports and
@@ -1043,7 +1048,8 @@ pub(super) struct PeTables {
 /// `sections` ([`Layout`]) against their limit ([`ImportWalk`]); a table past
 /// it is refused whole, and a refused import table skips the delay-load one.
 /// The export table is read through the same index ([`read_exports`]), and
-/// the modules' names last, each place once ([`libraries()`]).
+/// the modules' names, each place once ([`libraries()`]), and the TLS
+/// directory last ([`read_tls`]).
 ///
 /// An export entry hidden although it overlaps the headers it describes
 /// ([`disarm_exports`]) is named in a warning: what reads through its bytes
@@ -1103,6 +1109,7 @@ pub(super) fn pe_symbols(
                 .to_owned(),
         );
     }
+    read_tls(pe, bytes, &layout, &mut tables);
     tables
 }
 
@@ -1168,6 +1175,168 @@ pub(crate) fn refused(table: &str, reached: u64) -> String {
     format!(
         "{table} implausible ({reached}+ descriptors and entries, past the limit of {limit}, {why}): not read"
     )
+}
+
+/// Most TLS callbacks a list is read to ([`read_tls`]).
+///
+/// The loader calls every callback the list names before the entry point and
+/// the format sets no bound; real images register a handful (seven at most
+/// over about 7,500 system and application PEs read), so a list past it was
+/// made to be walked, and the rest is not read.
+const TLS_CALLBACKS_MAX: usize = 1 << 16;
+
+/// Most callbacks kept of a TLS list that damage ends ([`read_tls`]).
+///
+/// A linker ends the list with a zero word, so damage says the walk is not
+/// reading a list a linker wrote but whatever its address landed on: the
+/// callbacks before it are believed only as far as a real list goes. A list
+/// the limit cuts shows no damage and keeps what was read.
+const TLS_DAMAGED_KEPT: usize = 64;
+
+/// What one slot of a TLS callback list holds, as [`read_tls`] reads it.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// A callback: an address in a section's span or in the mapped headers.
+    Callback(u64),
+    /// The list's end: a zero word, a word the end of the file cuts, or a
+    /// slot in a section's memory past its file bytes, which reads zero.
+    End,
+    /// Damage: the slot, at this address, lies in no section.
+    Unmapped(u64),
+    /// Damage: the slot at the first address holds the second, no address
+    /// in the image.
+    NotAddress(u64, u64),
+}
+
+/// Reads a PE's TLS directory into `tables`: its index and its callback
+/// list, each slot mapped through `layout`, as the loader reads the list.
+///
+/// The entry comes from the parsed header and its stated size is not read.
+/// Each field is read where its own address maps, one that maps nowhere
+/// reading zero. The list is read slot by slot to a zero word, a slot past
+/// its section's file bytes, damage, or one past the limit: one slot per
+/// word of the file and at most [`TLS_CALLBACKS_MAX`]. A first pass finds
+/// where it ends, allocating nothing; a second reads that many callbacks
+/// into a list of that length. A list damage ends keeps at most
+/// [`TLS_DAMAGED_KEPT`] callbacks; damage and a cut are named in
+/// `tables.notes`.
+///
+/// # Arguments
+///
+/// * `pe` - The parsed image.
+/// * `bytes` - The file goblin parsed.
+/// * `layout` - Where the image's sections lie in `bytes`.
+/// * `tables` - Where the index, the callbacks and the notes go.
+fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: &mut PeTables) {
+    let Some(o) = pe.header.optional_header.as_ref() else {
+        return;
+    };
+    let Some(dir) = o
+        .data_directories
+        .get_tls_table()
+        .filter(|d| d.virtual_address != 0)
+    else {
+        return;
+    };
+    let word = if pe.is_64 { 8 } else { 4 };
+    let field = |k: usize| {
+        let rel = u32::try_from(k.checked_mul(word)?).ok()?;
+        let m = layout.map(dir.virtual_address.checked_add(rel)?)?;
+        word_le(bytes, m.off, word)
+    };
+    tables.tls_index = field(2).filter(|&v| v != 0 && v >= layout.base);
+    let Some(first) = field(3).filter(|&v| v != 0) else {
+        return;
+    };
+    let headers = layout.base
+        ..layout
+            .base
+            .saturating_add(u64::from(o.windows_fields.size_of_headers));
+    let slot = |k: usize| {
+        let at = first.saturating_add(from_usize(k).saturating_mul(from_usize(word)));
+        tls_slot(bytes, layout, word, &headers, at)
+    };
+    let limit = (bytes.len() / word).min(TLS_CALLBACKS_MAX);
+    let mut k = 0;
+    let keep = loop {
+        let damage = match slot(k) {
+            Slot::Callback(_) if k == limit => {
+                tables.notes.push(format!(
+                    "the TLS callback list runs past {limit} entries: the rest is not read"
+                ));
+                break limit;
+            }
+            Slot::Callback(_) => {
+                k += 1;
+                continue;
+            }
+            Slot::End => break k,
+            Slot::Unmapped(at) => format!("({at:#x}), which no section holds"),
+            Slot::NotAddress(at, w) => {
+                format!("({at:#x}), which holds {w:#x}, no address in the image")
+            }
+        };
+        let cut = if k > TLS_DAMAGED_KEPT {
+            format!(": only its first {TLS_DAMAGED_KEPT} callbacks are kept")
+        } else {
+            String::new()
+        };
+        tables.notes.push(format!(
+            "the TLS callback list ends at slot {k} {damage}{cut}"
+        ));
+        break k.min(TLS_DAMAGED_KEPT);
+    };
+    let mut callbacks = Vec::with_capacity(keep);
+    callbacks.extend((0..keep).filter_map(|k| slot(k).callback()));
+    tables.tls_callbacks = callbacks;
+}
+
+impl Slot {
+    /// Returns the callback the slot holds, `None` for the end or damage.
+    fn callback(self) -> Option<u64> {
+        match self {
+            Slot::Callback(w) => Some(w),
+            Slot::End | Slot::Unmapped(_) | Slot::NotAddress(..) => None,
+        }
+    }
+}
+
+/// Reads the TLS callback slot at `at` ([`read_tls`]).
+///
+/// # Arguments
+///
+/// * `bytes` - The file goblin parsed.
+/// * `layout` - Where the image's sections lie in `bytes`.
+/// * `word` - Bytes of a slot: eight in a PE32+, four in a PE32.
+/// * `headers` - The addresses of the headers the loader maps.
+/// * `at` - The slot's address.
+///
+/// # Returns
+///
+/// What the slot holds ([`Slot`]).
+fn tls_slot(
+    bytes: &[u8],
+    layout: &Layout<'_>,
+    word: usize,
+    headers: &std::ops::Range<u64>,
+    at: u64,
+) -> Slot {
+    let mapped = at
+        .checked_sub(layout.base)
+        .and_then(|rva| u32::try_from(rva).ok())
+        .and_then(|rva| layout.map(rva));
+    let Some(m) = mapped else {
+        return if layout.holds(at) {
+            Slot::End
+        } else {
+            Slot::Unmapped(at)
+        };
+    };
+    match word_le(bytes, m.off, word) {
+        None | Some(0) => Slot::End,
+        Some(w) if layout.holds(w) || headers.contains(&w) => Slot::Callback(w),
+        Some(w) => Slot::NotAddress(at, w),
+    }
 }
 
 /// A data directory entry zeroed for the length of a parse.
@@ -1690,6 +1859,16 @@ impl<'s> Layout<'s> {
             unit,
             file_len: from_usize(bytes.len()),
         }
+    }
+
+    /// Tells whether a section's span holds the address `va`, file-backed or not, by one
+    /// binary search of the index.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - A virtual address.
+    fn holds(&self, va: u64) -> bool {
+        super::declared_in(self.sections, &self.index, va).is_some()
     }
 
     /// Returns where the address `rva`, relative to the image base, lies in the file.

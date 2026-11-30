@@ -981,7 +981,10 @@ impl Program {
     /// more than an ordinal reaches, is not read
     /// ([`Headers::implausible_imports`], [`Headers::implausible_exports`]);
     /// nor is a delay-load table past the same limit, named in a warning
-    /// ([`Headers::lenient`]).
+    /// ([`Headers::lenient`]). The TLS directory is read through the same
+    /// sorted index of the sections, its callback list slot by slot to its
+    /// end, at most 65,536 slots and no more than the file has words
+    /// ([`Headers::tls_callbacks`]).
     /// Imports record their IAT
     /// slot address, exports their entry; x64 exception-table entries whose
     /// unwind info is not chained, and ARM64 `.pdata` entries that are not
@@ -1126,9 +1129,7 @@ impl Program {
                     .optional_header
                     .and_then(|o| o.data_directories.get_clr_runtime_header().copied())
                     .map(|d| (d.virtual_address, d.size));
-                if pe.entry != 0 {
-                    entry = pe.image_base.checked_add(u64::from(pe.entry));
-                }
+                entry = rva_to_va(pe.image_base, pe.entry).filter(|_| pe.entry != 0);
 
                 /// `IMAGE_SCN_MEM_EXECUTE`.
                 const EXEC: u32 = 0x2000_0000;
@@ -1216,6 +1217,8 @@ impl Program {
                     caught(|| crate::headers::from_pe(pe, &bytes, file_len, &sections, ranges))
                         .unwrap_or_default();
                 headers.libraries = tables.libraries;
+                headers.tls_callbacks = tables.tls_callbacks;
+                headers.tls_index = tables.tls_index;
                 headers.exception_handlers = exception_handlers;
                 headers.chained_chunks = chained_chunks;
                 headers.delay_imports = tables.delay_slots;

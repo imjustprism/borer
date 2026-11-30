@@ -1010,3 +1010,146 @@ fn the_tls_line_names_each_callback_once() {
         "tls:     3 callbacks, 2 distinct [0x140001002, 0x140001000]"
     );
 }
+
+/// Returns the warnings of `p` on where its TLS callback list ends.
+fn tls_notes(p: &Program) -> Vec<&str> {
+    p.headers
+        .lenient
+        .iter()
+        .map(String::as_str)
+        .filter(|w| w.starts_with("the TLS callback list"))
+        .collect()
+}
+
+/// Returns the PE32+ image of the first case of
+/// [`the_tls_index_is_read_where_a_callback_is_no_address`]: a callback,
+/// then `0xf4`.
+fn tls_no_address() -> Vec<u8> {
+    tls_list(&[va(0x1000), 0xf4])
+}
+
+/// The TLS index is read where a callback slot holds no address in the
+/// image, in a PE32+ and a PE32, and the slot is named.
+///
+/// The index came from the parser's TLS directory, which it dropped whole
+/// for that slot.
+#[test]
+fn the_tls_index_is_read_where_a_callback_is_no_address() {
+    let _serial = serial();
+    let p = load(tls_no_address());
+    assert_eq!(p.headers.tls_callbacks, [0x1_4000_1000]);
+    assert_eq!(p.headers.tls_index, Some(0x1_4000_2028));
+    assert_eq!(
+        tls_notes(&p),
+        [
+            "the TLS callback list ends at slot 1 (0x140002048), which holds 0xf4, no address in the image"
+        ]
+    );
+    let mut rdata = vec![0u8; 0x40];
+    put32(&mut rdata, 8, 0x40_2020);
+    put32(&mut rdata, 12, 0x40_2030);
+    put32(&mut rdata, 0x30, 0x40_1000);
+    put32(&mut rdata, 0x34, 0xf4);
+    let p = load(pe32(&with_rdata(rdata), &[(TLS_DIR, RDATA, 24)]));
+    assert_eq!(p.headers.tls_callbacks, [0x40_1000]);
+    assert_eq!(p.headers.tls_index, Some(0x40_2020));
+    assert_eq!(
+        tls_notes(&p),
+        [
+            "the TLS callback list ends at slot 1 (0x402034), which holds 0xf4, no address in the image"
+        ]
+    );
+}
+
+/// Returns row `i` of the section table of an image [`pe`] built.
+fn row(i: usize) -> usize {
+    PE_AT + 24 + OPTIONAL + 40 * i
+}
+
+/// Reads the little-endian `u32` at `at`.
+fn get32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().expect("four"))
+}
+
+/// A TLS callback list whose rows offer more slots than the file has words
+/// is cut at that many, the cut named, within the heap bar.
+///
+/// Fifteen rows share one 0x8000 bytes of callbacks, 61,440 slots, in a
+/// file of 4,416 words. The list was cut at 64.
+#[test]
+fn a_tls_list_longer_than_the_files_words_is_cut_at_them() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x28];
+    put64(&mut rdata, 0x18, va(0x3000));
+    let mut d = vec![0u8; 0x8000];
+    for k in 0..4_096 {
+        put64(&mut d, 8 * k, va(0x1000));
+    }
+    let mut secs = with_rdata(rdata);
+    secs.push(Sec::sound(".d", 0x3000, d, DATA));
+    for k in 1..15 {
+        secs.push(Sec::sound(".d", 0x3000 + 0x8000 * k, Vec::new(), DATA));
+    }
+    secs.push(Sec::sound(".z", 0x7_b000, Vec::new(), DATA));
+    let mut b = pe(&secs, &[(TLS_DIR, RDATA, 40)]);
+    assert_eq!(get32(&b, row(2) + 20), 0xa00);
+    for i in 3..17 {
+        put32(&mut b, row(i) + 8, 0x8000);
+        put32(&mut b, row(i) + 16, 0x8000);
+        put32(&mut b, row(i) + 20, 0xa00);
+    }
+    assert_eq!(get32(&b, row(1) + 20), 0x800);
+    put32(&mut b, row(17) + 8, 0x200);
+    put32(&mut b, row(17) + 16, 0x200);
+    put32(&mut b, row(17) + 20, 0x800);
+    assert_eq!(b.len(), 35_328);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.headers.tls_callbacks, vec![0x1_4000_1000; 4_416]);
+    assert_eq!(
+        tls_notes(&p),
+        ["the TLS callback list runs past 4416 entries: the rest is not read"]
+    );
+}
+
+/// Returns a PE32+ image whose TLS callbacks are 128 words that fill the
+/// file bytes of the last section, whose memory size is `vsize`.
+fn tls_filling_its_section(vsize: u32) -> Vec<u8> {
+    let mut rdata = vec![0u8; 0x28];
+    put64(&mut rdata, 0x18, va(0x3000));
+    let mut d = vec![0u8; 0x400];
+    for k in 0..128 {
+        put64(&mut d, 8 * k, va(0x1000));
+    }
+    let mut last = Sec::sound(".d", 0x3000, d, DATA);
+    last.vsize = vsize;
+    let mut secs = with_rdata(rdata);
+    secs.push(last);
+    pe(&secs, &[(TLS_DIR, RDATA, 40)])
+}
+
+/// A TLS callback list that runs on past its section's file bytes, into
+/// its memory, ends there: the loader reads zeroes.
+///
+/// The list was cut at 64.
+#[test]
+fn a_tls_list_past_its_sections_file_bytes_ends_there() {
+    let _serial = serial();
+    let p = load(tls_filling_its_section(0x1000));
+    assert_eq!(p.headers.tls_callbacks, vec![0x1_4000_1000; 128]);
+    assert_eq!(tls_notes(&p), Vec::<&str>::new());
+}
+
+/// A TLS callback list that runs on out of the image keeps its first 64
+/// callbacks, and the slot is named.
+#[test]
+fn a_tls_list_out_of_the_image_keeps_its_first_64() {
+    let _serial = serial();
+    let p = load(tls_filling_its_section(0x400));
+    assert_eq!(p.headers.tls_callbacks, vec![0x1_4000_1000; 64]);
+    assert_eq!(
+        tls_notes(&p),
+        [
+            "the TLS callback list ends at slot 128 (0x140003400), which no section holds: only its first 64 callbacks are kept"
+        ]
+    );
+}
