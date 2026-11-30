@@ -693,9 +693,7 @@ impl<'a> ImportWalk<'a> {
         if relative {
             return Some(v);
         }
-        u64::from(v)
-            .checked_sub(self.layout.base)
-            .and_then(|rva| u32::try_from(rva).ok())
+        self.layout.rva(u64::from(v))
     }
 
     /// Returns the descriptor `raw` states.
@@ -1278,9 +1276,12 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
     };
     let word = if pe.is_64 { 8 } else { 4 };
     let field = |k: usize| {
-        let rel = u32::try_from(k.checked_mul(word)?).ok()?;
-        let m = layout.map(dir.virtual_address.checked_add(rel)?)?;
-        word_le(bytes, m.off, word)
+        let va = rva_to_va(layout.base, dir.virtual_address)?;
+        layout.word(
+            bytes,
+            va.checked_add(from_usize(k.checked_mul(word)?))?,
+            word,
+        )
     };
     tables.tls_index = field(2).filter(|&v| v != 0 && v >= layout.base);
     let Some(first) = field(3).filter(|&v| v != 0) else {
@@ -1359,19 +1360,9 @@ fn tls_slot(
     headers: &std::ops::Range<u64>,
     at: u64,
 ) -> Slot {
-    let mapped = at
-        .checked_sub(layout.base)
-        .and_then(|rva| u32::try_from(rva).ok())
-        .and_then(|rva| layout.map(rva));
-    let Some(m) = mapped else {
-        return if layout.holds(at) {
-            Slot::End
-        } else {
-            Slot::Unmapped(at)
-        };
-    };
-    match word_le(bytes, m.off, word) {
-        None | Some(0) => Slot::End,
+    match layout.word(bytes, at, word) {
+        None => Slot::Unmapped(at),
+        Some(0) => Slot::End,
         Some(w) if layout.holds(w) || headers.contains(&w) => Slot::Callback(w),
         Some(w) => Slot::NotAddress(at, w),
     }
@@ -1967,6 +1958,38 @@ impl<'s> Layout<'s> {
             .checked_sub(1)
             .and_then(|k| self.index.get(k))
             .is_some_and(|r| va < r.end.checked_next_multiple_of(self.page).unwrap_or(r.end))
+    }
+
+    /// Returns the address `va` relative to the image base.
+    ///
+    /// # Returns
+    ///
+    /// `None` when it lies below the image base or more than 32 bits past it.
+    fn rva(&self, va: u64) -> Option<u32> {
+        u32::try_from(va.checked_sub(self.base)?).ok()
+    }
+
+    /// Returns the little-endian word of `width` bytes, at most eight, the loaded image holds
+    /// at `va`.
+    ///
+    /// Each byte is read where its own address lies ([`Layout::map`]): from the file where a
+    /// section's file bytes hold it, as zero where the image holds it but the file does not
+    /// ([`Layout::holds`]), as the loader fills a section past its raw data.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the image does not hold one of the bytes.
+    fn word(&self, bytes: &[u8], va: u64, width: usize) -> Option<u64> {
+        let mut le = [0u8; 8];
+        for (k, b) in le.iter_mut().enumerate().take(width) {
+            let at = va.checked_add(from_usize(k))?;
+            match self.rva(at).and_then(|rva| self.map(rva)) {
+                Some(m) => *b = *bytes.get(m.off)?,
+                None if self.holds(at) => {}
+                None => return None,
+            }
+        }
+        Some(u64::from_le_bytes(le))
     }
 
     /// Returns where the address `rva`, relative to the image base, lies in the file.

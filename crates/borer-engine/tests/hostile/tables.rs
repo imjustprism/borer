@@ -1430,3 +1430,32 @@ fn a_kept_tls_entry_under_a_row_name_patch_reads_the_files_list() {
         p.headers.lenient
     );
 }
+
+/// A TLS callback slot that runs past its section's file bytes reads the
+/// rest as the loader has it, zero, not from the next section's file bytes.
+///
+/// The slot's low half, `0x40001000`, ends `.d`'s raw data; the next
+/// section's first bytes, `01 00 00 00`, made it read `0x140001000`.
+#[test]
+fn a_tls_slot_past_its_sections_file_bytes_reads_zero_there() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x28];
+    put64(&mut rdata, 0x18, va(0x31fc));
+    let mut d = vec![0u8; 0x200];
+    put32(&mut d, 0x1fc, 0x4000_1000);
+    let mut short = Sec::sound(".d", 0x3000, d, DATA);
+    short.vsize = 0x1000;
+    let mut next = vec![0u8; 0x200];
+    next[0] = 1;
+    let mut secs = with_rdata(rdata);
+    secs.push(short);
+    secs.push(Sec::sound(".n", 0x4000, next, DATA));
+    let p = load(pe(&secs, &[(TLS_DIR, RDATA, 40)]));
+    assert_eq!(p.headers.tls_callbacks, Vec::<u64>::new());
+    assert_eq!(
+        tls_notes(&p),
+        [
+            "the TLS callback list ends at slot 0 (0x1400031fc), which holds 0x40001000, no address in the image"
+        ]
+    );
+}
