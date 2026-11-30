@@ -1989,11 +1989,8 @@ impl<'s> Layout<'s> {
     ///
     /// * `va` - A virtual address.
     fn holds(&self, va: u64) -> bool {
-        self.index
-            .partition_point(|r| r.va <= va)
-            .checked_sub(1)
-            .and_then(|k| self.index.get(k))
-            .is_some_and(|r| va < r.end.checked_next_multiple_of(self.page).unwrap_or(r.end))
+        super::stretch_at(self.sections, &self.index, va)
+            .is_some_and(|(_, end)| va < end.checked_next_multiple_of(self.page).unwrap_or(end))
     }
 
     /// Returns the address `va` relative to the image base.

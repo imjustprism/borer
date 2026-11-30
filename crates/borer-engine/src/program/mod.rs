@@ -534,8 +534,32 @@ pub(crate) fn section_in<'s>(
 /// The first-declared file-backed section holding `va`, else the
 /// first-declared one without file bytes, else `None`.
 fn declared_in<'s>(sections: &'s [Section], index: &[SectionRow], va: u64) -> Option<&'s Section> {
+    stretch_at(sections, index, va)
+        .filter(|&(_, end)| va < end)
+        .map(|(s, _)| s)
+}
+
+/// Finds the last stretch of a table's rows that starts at or below an
+/// address, by a binary search ([`Program::index_sections`]).
+///
+/// # Arguments
+///
+/// * `sections` - The section table.
+/// * `index` - Its rows.
+/// * `va` - A virtual address.
+///
+/// # Returns
+///
+/// The section the stretch belongs to and one past the stretch's last
+/// address, which `va` may lie past; `None` when every stretch starts above
+/// `va`.
+fn stretch_at<'s>(
+    sections: &'s [Section],
+    index: &[SectionRow],
+    va: u64,
+) -> Option<(&'s Section, u64)> {
     let row = index.get(index.partition_point(|r| r.va <= va).checked_sub(1)?)?;
-    (va < row.end).then(|| sections.get(row.index)).flatten()
+    Some((sections.get(row.index)?, row.end))
 }
 
 /// The union of some spans, sorted and merged, so whether an address falls
