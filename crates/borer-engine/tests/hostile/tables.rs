@@ -11,10 +11,10 @@
 use borer_engine::program::{Program, SymbolKind};
 use borer_engine::text::OUTSIDE_MAX;
 
-use super::discover::{behind_empty_rows, load_within_the_bound};
+use super::discover::{EMPTY_ROWS, behind_empty_rows, load_within_the_bound};
 use super::{
-    CODE, DATA, EXPORT_DIR, IMAGE_BASE, IMPORT_DIR, Sec, descriptor, export_directory, load,
-    measured, pe, put16, put32, put64, serial, text,
+    CODE, DATA, EXPORT_DIR, IMAGE_BASE, IMPORT_DIR, OPTIONAL, PE_AT, Sec, descriptor,
+    export_directory, load, measured, pe, pe32, put16, put32, put64, serial, text,
 };
 
 /// Where the data of [`behind_empty_rows`] maps.
@@ -129,6 +129,26 @@ fn many_empty_delay_descriptors_behind_many_rows_are_refused_within_the_bound() 
 #[test]
 fn many_exports_behind_many_rows_load_within_the_bound() {
     let _serial = serial();
+    let p = load_within_the_bound(exports_behind_many_rows());
+    assert_eq!(p.headers.implausible_exports, None);
+    let exports = of_kind(&p, SymbolKind::Export);
+    assert_eq!(exports.len(), EXPORTS);
+    assert_eq!(exports[0], ("e00000".to_owned(), va(0x11_2040)));
+    assert_eq!(exports[EXPORTS - 1], ("e65535".to_owned(), va(0x13_203e)));
+}
+
+/// Returns an image of an export table of [`EXPORTS`] names behind every row
+/// a header can count, and a debug directory no row maps.
+fn exports_behind_many_rows() -> Vec<u8> {
+    pe(
+        &behind_empty_rows(exports_table()),
+        &[(EXPORT_DIR, AT, 40), (DEBUG_DIR, 0x7fff_0000, 28)],
+    )
+}
+
+/// Returns the bytes of an export directory of [`EXPORTS`] names at their
+/// start, its tables after it, for a section at [`AT`].
+fn exports_table() -> Vec<u8> {
     let (functions, pointers, ordinals, names) = (0x40, 0x4_0040, 0x8_0040, 0xa_0040);
     let code = names + EXPORTS * 7;
     let mut data = vec![0u8; code + 2 * EXPORTS];
@@ -146,15 +166,7 @@ fn many_exports_behind_many_rows_load_within_the_bound() {
         put16(&mut data, ordinals + 2 * k, u16::try_from(k).expect("fits"));
         data[names + 7 * k..names + 7 * k + 6].copy_from_slice(format!("e{k:05}").as_bytes());
     }
-    let p = load_within_the_bound(pe(
-        &behind_empty_rows(data),
-        &[(EXPORT_DIR, AT, 40), (DEBUG_DIR, 0x7fff_0000, 28)],
-    ));
-    assert_eq!(p.headers.implausible_exports, None);
-    let exports = of_kind(&p, SymbolKind::Export);
-    assert_eq!(exports.len(), EXPORTS);
-    assert_eq!(exports[0], ("e00000".to_owned(), va(0x11_2040)));
-    assert_eq!(exports[EXPORTS - 1], ("e65535".to_owned(), va(0x13_203e)));
+    data
 }
 
 /// Returns `.text`, a `.rdata` whose row states 0x10 of its 0x200 bytes,
@@ -429,4 +441,313 @@ fn libraries_are_listed_in_byte_order() {
     }
     let p = load(pe(&with_rdata(rdata), &[(IMPORT_DIR, RDATA, 80)]));
     assert_eq!(p.headers.libraries, ["A.dll", "b.dll", "c.dll"]);
+}
+
+/// Returns a PE32 image of one `.text` named `name`, its optional header
+/// `optional` bytes long, the section table moved to where that length ends.
+fn short_optional_header(name: &'static str, optional: usize) -> Vec<u8> {
+    short_optional_header_over(name, optional, text())
+}
+
+/// Returns [`short_optional_header`]'s image with `code` as its `.text`.
+fn short_optional_header_over(name: &'static str, optional: usize, code: Vec<u8>) -> Vec<u8> {
+    const OPTIONAL32: usize = 224;
+    let mut b = pe32(&[Sec::sound(name, 0x1000, code, CODE)], &[]);
+    let opt = PE_AT + 24;
+    b.copy_within(opt + OPTIONAL32..opt + OPTIONAL32 + 40, opt + optional);
+    put16(&mut b, PE_AT + 20, u16::try_from(optional).expect("fits"));
+    b
+}
+
+/// An export entry the section table's first row overlaps, the optional
+/// header ending where the data directories begin, leaves the row its name.
+///
+/// The entry is hidden from the parser by zeroing it, and the row was parsed
+/// from the zeroes.
+#[test]
+fn an_export_entry_over_a_rows_name_leaves_the_name() {
+    let _serial = serial();
+    let mut b = short_optional_header(".text", 0x60);
+    put32(&mut b, PE_AT + 24 + 92, 1);
+    let p = load(b);
+    assert_eq!(p.sections[0].name, ".text");
+}
+
+/// An export entry over the first row's memory size and address leaves the
+/// section where the row maps it.
+///
+/// The row's name ends in the directory count, one.
+#[test]
+fn an_export_entry_over_a_rows_addresses_leaves_them() {
+    let _serial = serial();
+    let p = load(short_optional_header(".rw\0\u{1}", 0x58));
+    assert_eq!(p.sections[0].name, ".rw");
+    assert_eq!(p.sections[0].va.0, 0x40_1000);
+    assert_eq!(p.sections[0].vsize, 0x200);
+}
+
+/// An export entry a section's bytes hold reads as the file states it.
+///
+/// The entry's bytes spell `K.dll`, and an import descriptor names its
+/// module there, through a section over the headers; the walk read the
+/// zeroes the entry was hidden by.
+#[test]
+fn an_export_entry_a_section_holds_reads_as_the_file_states_it() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    let entry = PE_AT + 24 + 112;
+    let name = 0x5000 + u32::try_from(entry).expect("fits");
+    descriptor(&mut rdata, 0, RDATA + 0x100, name, RDATA + 0x200);
+    put64(&mut rdata, 0x100, u64::from(RDATA + 0x300));
+    put64(&mut rdata, 0x200, u64::from(RDATA + 0x300));
+    rdata[0x300..0x304].copy_from_slice(b"\0\0f\0");
+    let mut secs = with_rdata(rdata);
+    secs.push(Sec::sound(".hdr", 0x5000, vec![0u8; 0x200], DATA));
+    let dirs = [
+        (EXPORT_DIR, u32::from_le_bytes(*b"K.dl"), u32::from(b'l')),
+        (IMPORT_DIR, RDATA, 40),
+    ];
+    let mut b = pe(&secs, &dirs);
+    put32(&mut b, PE_AT + 24 + OPTIONAL + 2 * 40 + 20, 0);
+    let p = load(b);
+    assert_eq!(
+        of_kind(&p, SymbolKind::Import),
+        [("K.dll!f".to_owned(), va(RDATA + 0x200))]
+    );
+    assert_eq!(p.headers.libraries, ["K.dll"]);
+}
+
+/// The warning an export entry hidden although entangled with its headers
+/// carries.
+const HIDDEN: &str = "the export entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off";
+
+/// An export entry over a row's address, in a header whose data directories
+/// run on through the section table, leaves the parser the row it maps the
+/// load configuration through.
+///
+/// The row's name ends in the directory count, sixteen; the load
+/// configuration in `.text` names a handler table, so the image is
+/// `safeseh`. Zeroed for the parse, the row mapped `.text` at the image base
+/// and the configuration was not found.
+#[test]
+fn an_export_entry_over_a_rows_address_leaves_the_load_configuration_found() {
+    let _serial = serial();
+    let mut b = short_optional_header(".rw\0\u{10}", 0x58);
+    let opt = PE_AT + 24;
+    put32(&mut b, opt + 96 + 10 * 8, 0x1100);
+    put32(&mut b, opt + 96 + 10 * 8 + 4, 0x48);
+    let text_at = 0x400 + 0x100;
+    put32(&mut b, text_at, 0x48);
+    put32(&mut b, text_at + 0x40, 0x40_1180);
+    put32(&mut b, text_at + 0x44, 1);
+    let p = load(b);
+    let summary = p.summary();
+    let words: Vec<&str> = summary.split_whitespace().collect();
+    assert!(words.contains(&"safeseh"), "{summary}");
+    assert!(!words.contains(&"no-safeseh"), "{summary}");
+    assert!(!p.headers.lenient.iter().any(|w| w == HIDDEN));
+}
+
+/// A TLS callback list read through a section over the headers, at the
+/// export entry, keeps the callback the entry's bytes name.
+///
+/// The entry states `0x401000` and a zero size, so the list is one callback
+/// and its end; zeroed for the parse, the list was empty.
+#[test]
+fn a_tls_callback_at_the_export_entry_is_kept() {
+    let _serial = serial();
+    const TLS_DIR: usize = 9;
+    let entry = u32::try_from(PE_AT + 24 + 96).expect("fits");
+    let mut rdata = vec![0u8; 0x200];
+    put32(&mut rdata, 8, 0x40_2100);
+    put32(&mut rdata, 12, 0x40_5000 + entry);
+    let secs = [
+        Sec::sound(".text", 0x1000, text(), CODE),
+        Sec::sound(".rdata", RDATA, rdata, DATA),
+        Sec::sound(".hdr", 0x5000, vec![0u8; 0x200], DATA),
+    ];
+    let mut b = pe32(&secs, &[(EXPORT_DIR, 0x40_1000, 0), (TLS_DIR, RDATA, 24)]);
+    put32(&mut b, PE_AT + 24 + 224 + 2 * 40 + 20, 0);
+    let p = load(b);
+    assert_eq!(p.headers.tls_callbacks, [0x40_1000]);
+}
+
+/// An export entry a section over the headers covers, naming a table of
+/// [`EXPORTS`] names behind every row a header can count, is hidden all the
+/// same, the load within the bound and the hiding named.
+#[test]
+fn an_entangled_export_entry_naming_a_long_table_is_hidden_and_named() {
+    let _serial = serial();
+    let mut b = exports_behind_many_rows();
+    entangle(&mut b);
+    let p = load_within_the_bound(b);
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), EXPORTS);
+    assert!(
+        p.headers.lenient.iter().any(|w| w == HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}
+
+/// A `.bss` row, no file bytes at file offset zero, does not entangle the
+/// export entry with the headers: an export table past the ordinal space is
+/// hidden from the parser and refused without the warning.
+#[test]
+fn a_bss_row_at_file_offset_zero_leaves_the_export_entry_hidden_quietly() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    put32(&mut rdata, 20, 0x10_0000);
+    put32(&mut rdata, 24, 0x10_0000);
+    let mut secs = with_rdata(rdata);
+    secs.push(Sec::sound(".bss", 0x3000, Vec::new(), DATA));
+    let mut b = pe(&secs, &[(EXPORT_DIR, RDATA, 40)]);
+    put32(&mut b, PE_AT + 24 + OPTIONAL + 2 * 40 + 20, 0);
+    let p = load(b);
+    assert_eq!(p.headers.implausible_exports, Some(0x10_0000));
+    assert!(
+        !p.headers.lenient.iter().any(|w| w == HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}
+
+/// Points the first section row of an image [`pe`] built at the headers, so
+/// that its export entry is entangled with them.
+fn entangle(b: &mut [u8]) {
+    let row = PE_AT + 24 + OPTIONAL;
+    put32(b, row + 8, 0x200);
+    put32(b, row + 12, 0x1000);
+    put32(b, row + 16, 0x200);
+    put32(b, row + 20, 0);
+}
+
+/// Checks that `b` loads within the bound with its entangled export entry
+/// hidden and the hiding named.
+fn hidden_within_the_bound(b: Vec<u8>) {
+    let p = load_within_the_bound(b);
+    assert!(
+        p.headers.lenient.iter().any(|w| w == HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}
+
+/// An entangled export entry behind rows of one byte of memory and no file
+/// bytes is hidden.
+///
+/// The rows seem to hold the table, but the parser skips them, finds it
+/// behind them and walks it.
+#[test]
+fn an_entangled_export_table_behind_rows_without_bytes_is_hidden() {
+    let _serial = serial();
+    let mut b = exports_behind_many_rows();
+    entangle(&mut b);
+    for k in 1..EMPTY_ROWS {
+        let row = PE_AT + 24 + OPTIONAL + 40 * k;
+        put32(&mut b, row + 8, 1);
+        put32(&mut b, row + 20, 0);
+    }
+    hidden_within_the_bound(b);
+}
+
+/// An entangled export entry whose directory lies past its row's raw size,
+/// in the alignment slack the parser reads, is hidden.
+#[test]
+fn an_entangled_export_directory_in_alignment_slack_is_hidden() {
+    let _serial = serial();
+    const SLACK: u32 = 0x40_0000;
+    let table = exports_table();
+    let mut dir = vec![0u8; 0x200];
+    dir[0x100..0x128].copy_from_slice(&table[..40]);
+    let mut short = Sec::sound(".edir", SLACK, dir, DATA);
+    short.raw_size = Some(0x10);
+    short.vsize = 0x10;
+    let mut secs = behind_empty_rows(table);
+    secs[1] = short;
+    let mut b = pe(
+        &secs,
+        &[
+            (EXPORT_DIR, SLACK + 0x100, 40),
+            (DEBUG_DIR, 0x7fff_0000, 28),
+        ],
+    );
+    entangle(&mut b);
+    hidden_within_the_bound(b);
+}
+
+/// An entangled export entry whose directory starts a section stated at an
+/// offset off the 512-byte grid is hidden.
+#[test]
+fn an_entangled_export_directory_off_the_sector_grid_is_hidden() {
+    let _serial = serial();
+    let mut data = vec![0u8; 0x10];
+    data.extend(exports_table());
+    let mut b = pe(
+        &behind_empty_rows(data),
+        &[(EXPORT_DIR, AT, 40), (DEBUG_DIR, 0x7fff_0000, 28)],
+    );
+    entangle(&mut b);
+    let row = PE_AT + 24 + OPTIONAL + 40 * EMPTY_ROWS;
+    for field in [16, 20] {
+        let v = u32::from_le_bytes(b[row + field..row + field + 4].try_into().expect("four"));
+        put32(
+            &mut b,
+            row + field,
+            if field == 20 { v + 0x10 } else { v - 0x10 },
+        );
+    }
+    hidden_within_the_bound(b);
+}
+
+/// An export entry over a row's address in a file whose export walk could
+/// cost too much is hidden, and the row the parser read from the zeroes is
+/// given its own bytes back.
+///
+/// `.text` is 64 KiB of `int3`, one run without a NUL as long as the file.
+#[test]
+fn a_hidden_export_entry_over_a_row_gives_the_row_back() {
+    let _serial = serial();
+    let mut code = vec![0xcc; 0x1_0000];
+    code[..6].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    let p = load(short_optional_header_over(".rw\0\u{1}", 0x58, code));
+    assert_eq!(p.sections[0].name, ".rw");
+    assert_eq!(p.sections[0].va.0, 0x40_1000);
+    assert_eq!(p.sections[0].vsize, 0x1_0000);
+    assert!(
+        p.headers.lenient.iter().any(|w| w == HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}
+
+/// An entangled export entry naming [`EXPORTS`] names behind every row a
+/// header can count, in a file with no run of bytes without a NUL longer
+/// than a few, is hidden for its rows alone.
+///
+/// Every name is `e` and reaches the one function, so the file's length
+/// times its longest run stays far under the budget; the parser's walk
+/// still scans every row twice for each name.
+#[test]
+fn an_entangled_export_table_of_short_runs_behind_many_rows_is_hidden() {
+    let _serial = serial();
+    let (pointers, ordinals, name) = (0x100, 0x100 + 4 * EXPORTS, 0x100 + 6 * EXPORTS);
+    let mut data = vec![0u8; name + 0x10];
+    let rva = |off: usize| AT + u32::try_from(off).expect("fits");
+    put32(&mut data, 16, 1);
+    put32(&mut data, 20, 1);
+    put32(&mut data, 24, u32::try_from(EXPORTS).expect("fits"));
+    put32(&mut data, 28, rva(0x40));
+    put32(&mut data, 32, rva(pointers));
+    put32(&mut data, 36, rva(ordinals));
+    put32(&mut data, 0x40, rva(0x50));
+    for k in 0..EXPORTS {
+        put32(&mut data, pointers + 4 * k, rva(name));
+    }
+    data[name] = b'e';
+    let mut b = pe(
+        &behind_empty_rows(data),
+        &[(EXPORT_DIR, AT, 40), (DEBUG_DIR, 0x7fff_0000, 28)],
+    );
+    entangle(&mut b);
+    hidden_within_the_bound(b);
 }

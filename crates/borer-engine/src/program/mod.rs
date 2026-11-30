@@ -1194,7 +1194,7 @@ impl Program {
                     flat_fallback = true;
                 }
 
-                let tables = pe_symbols(pe, &bytes, &sections, &mut names, &mut symbols);
+                let tables = pe_symbols(pe, &bytes, disarmed, &sections, &mut names, &mut symbols);
                 if arch == Arch::X86_64 {
                     let (found, registered, chunks) =
                         caught(|| x64_pdata(pe, &bytes, image_base, &sections)).unwrap_or_default();

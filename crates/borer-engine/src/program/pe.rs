@@ -122,10 +122,8 @@ pub(super) fn restore(
     disarmed: Option<Disarmed>,
     checksum: &mut Option<(u32, u32)>,
 ) {
-    if let Some(d) = disarmed
-        && let Some(slot) = bytes.get_mut(d.at..d.at + DIRECTORY_ENTRY)
-    {
-        slot.copy_from_slice(&d.saved);
+    if let Some(d) = disarmed {
+        d.write_back(bytes);
     }
     for p in patches {
         if let Some(slot) = bytes.get_mut(p.at..p.at + 4) {
@@ -1018,10 +1016,15 @@ pub(super) struct PeTables {
 /// The export table is read through the same index ([`read_exports`]), and
 /// the modules' names last, each place once ([`libraries()`]).
 ///
+/// An export entry hidden although it overlaps the headers it describes
+/// ([`disarm_exports`]) is named in a warning: what reads through its bytes
+/// before the load ends reads zeroes.
+///
 /// # Arguments
 ///
 /// * `pe` - The parsed PE image.
 /// * `bytes` - The file goblin parsed.
+/// * `hidden` - The export entry [`disarm_exports`] zeroed, if any.
 /// * `sections` - borer's sections of the image, in declaration order.
 /// * `names` - Per-load name budget.
 /// * `symbols` - Output symbol table.
@@ -1032,6 +1035,7 @@ pub(super) struct PeTables {
 pub(super) fn pe_symbols(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
+    hidden: Option<Disarmed>,
     sections: &[super::Section],
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
@@ -1066,6 +1070,12 @@ pub(super) fn pe_symbols(
     }
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(damage.line());
+    if hidden.is_some_and(|d| d.entangled) {
+        tables.notes.push(
+            "the export entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off"
+                .to_owned(),
+        );
+    }
     tables
 }
 
@@ -1109,25 +1119,51 @@ fn libraries(
 }
 
 /// A data directory entry zeroed for the length of a parse.
+#[must_use]
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Disarmed {
     /// File offset of the entry.
     pub(super) at: usize,
     /// What the entry held.
     pub(super) saved: [u8; DIRECTORY_ENTRY],
+    /// Whether the entry overlaps the headers it describes
+    /// ([`entangled`]), so that zeroing it changed what they state.
+    entangled: bool,
+}
+
+impl Disarmed {
+    /// Writes the entry back into `bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The whole file.
+    fn write_back(self, bytes: &mut [u8]) {
+        if let Some(slot) = bytes.get_mut(self.at..self.at.saturating_add(DIRECTORY_ENTRY)) {
+            slot.copy_from_slice(&self.saved);
+        }
+    }
 }
 
 /// Zeroes the export directory entry of a PE that states one, so the parser
-/// skips the table.
+/// skips the table, unless the entry overlaps the headers it describes and
+/// the parser's walk of the table is cheap.
 ///
 /// The parser walks the export table inside its parse, mapping each name and
 /// address by scanning every section row and reading each name to its NUL,
 /// and no option turns that off; borer reads the table itself
-/// ([`pe_symbols`]). The parsed header gets the entry back right after the
-/// parse ([`give_back_exports`]), so it states what the file states, and the
-/// bytes once the load is done ([`restore`]); the computed checksum in
-/// [`Headers`](crate::headers::Headers) is taken over the zeroed bytes
-/// meanwhile.
+/// ([`pe_symbols`]) and never uses the parser's. The parsed header gets the
+/// entry back right after the parse ([`give_back_exports`]), so it states
+/// what the file states, and the bytes once the load is done ([`restore`]);
+/// the computed checksum in [`Headers`](crate::headers::Headers) is taken
+/// over the zeroed bytes meanwhile.
+///
+/// An entry inside the section table, or in bytes a section maps, is part of
+/// what the parser and the header readers read, and zeroed it would change
+/// their answers ([`entangled`]). Such an entry is left in place, so every
+/// reader sees the file's own bytes, unless the parser's walk of whatever
+/// table it names could cost more than [`EXPORT_WALK_MAX`]
+/// ([`export_walk_cost`]); then it is hidden all the same, and
+/// [`pe_symbols`] says so.
 ///
 /// # Arguments
 ///
@@ -1136,26 +1172,172 @@ pub(super) struct Disarmed {
 /// # Returns
 ///
 /// What was zeroed, or `None` when the file states no export directory.
+#[must_use]
 pub(super) fn disarm_exports(bytes: &mut [u8]) -> Option<Disarmed> {
     let (at, _) = directory_entry(bytes, 0)?;
-    let slot = bytes.get_mut(at..at.checked_add(DIRECTORY_ENTRY)?)?;
-    let saved: [u8; DIRECTORY_ENTRY] = slot.try_into().ok()?;
+    let end = at.checked_add(DIRECTORY_ENTRY)?;
+    let saved: [u8; DIRECTORY_ENTRY] = bytes.get(at..end)?.try_into().ok()?;
     if saved == [0; DIRECTORY_ENTRY] {
         return None;
     }
-    slot.fill(0);
-    Some(Disarmed { at, saved })
+    let entangled = entangled(bytes, at);
+    if entangled && export_walk_cost(bytes) <= EXPORT_WALK_MAX {
+        return None;
+    }
+    bytes.get_mut(at..end)?.fill(0);
+    Some(Disarmed {
+        at,
+        saved,
+        entangled,
+    })
+}
+
+/// Most section-row checks and name bytes the parser's walk of an export
+/// table may cost before an entangled entry is hidden from it all the same
+/// ([`disarm_exports`]).
+///
+/// A row check or a byte read costs a few nanoseconds, so 2^26 of them, about
+/// 67 million, keep the worst walk left in place to a few tenths of a second.
+/// Every entangled file a test builds to keep its entry is at most a few
+/// kilobytes with a few rows and runs of at most 512 bytes: about 1.5 million.
+const EXPORT_WALK_MAX: u64 = 1 << 26;
+
+/// Returns the file offset of a PE's section table: the end of its optional
+/// header, as `SizeOfOptionalHeader` states it.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file.
+///
+/// # Returns
+///
+/// `None` when the file has no PE signature or ends inside the COFF header.
+pub(super) fn section_table(bytes: &[u8]) -> Option<usize> {
+    let sig = pe_signature(bytes)?;
+    let optional = usize::from(u16_le(bytes, sig.checked_add(20)?)?);
+    sig.checked_add(24)?.checked_add(optional)
+}
+
+/// One section table row as the file states it: where its file bytes are.
+#[derive(Clone, Copy)]
+struct RawRow {
+    /// `SizeOfRawData`, in bytes.
+    raw: u32,
+    /// `PointerToRawData`, a file offset.
+    off: u32,
+}
+
+/// Returns the rows of a PE's section table as the file states them, as
+/// many as `NumberOfSections` counts and the file holds.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file.
+///
+/// # Returns
+///
+/// The rows in table order; none when the file has no section table.
+fn raw_rows(bytes: &[u8]) -> impl Iterator<Item = RawRow> + '_ {
+    let table = section_table(bytes);
+    let count = pe_signature(bytes)
+        .and_then(|sig| u16_le(bytes, sig.checked_add(6)?))
+        .map_or(0, usize::from);
+    (0..count).map_while(move |k| {
+        let row = bytes.get(table?.checked_add(k.checked_mul(SECTION_ROW)?)?..)?;
+        Some(RawRow {
+            raw: u32_le(row, 16)?,
+            off: u32_le(row, 20)?,
+        })
+    })
+}
+
+/// Tells whether the export entry at file offset `at` overlaps the headers
+/// it describes.
+///
+/// It does when it reaches the section table, or when a section with file
+/// bytes covers it: when it meets `[PointerToRawData & !0x1FF,
+/// PointerToRawData + SizeOfRawData + 0x1000)`. The parser maps a section's
+/// addresses from its `PointerToRawData` as stated, over a read size it
+/// rounds up to at most [`PAGE`] past `SizeOfRawData`, and borer's
+/// [`Layout::map`] reads no further, so that range holds every byte either
+/// reads through the row; it starts a [`SECTOR`] lower than need be.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file.
+/// * `at` - The entry's file offset.
+///
+/// # Returns
+///
+/// `false` for every file a linker writes: its headers lie before its
+/// sections' bytes.
+fn entangled(bytes: &[u8], at: usize) -> bool {
+    let start = from_usize(at);
+    let end = start.saturating_add(from_usize(DIRECTORY_ENTRY));
+    section_table(bytes).is_some_and(|t| end > from_usize(t))
+        || raw_rows(bytes).any(|r| {
+            let first = u64::from(r.off) & !(SECTOR - 1);
+            let past = u64::from(r.off) + u64::from(r.raw) + PAGE;
+            r.raw > 0 && first < end && start < past
+        })
+}
+
+/// Bytes the parser rounds a section's file offset down to.
+const SECTOR: u64 = 0x200;
+
+/// Returns an upper bound on what the parser's walk of any export table in
+/// `bytes` costs, wherever the table maps: section-row checks plus bytes
+/// read to a NUL.
+///
+/// goblin 0.10.7 (`pe/export.rs`) refuses a count past the file's length and
+/// reads each table contiguously until the file ends, so a table holds at
+/// most a quarter of the file's bytes as four-byte name pointers. For each
+/// name `Export::parse` maps the name and the address it reaches, each by
+/// one scan of every row (`utils::find_offset`), and reads the name and, for
+/// a forwarder, its text to a NUL; the address table's own entries map
+/// nothing. A strict parse that fails is followed by a permissive one that
+/// walks again. So the walk costs at most 2 parses * `len / 4` names * 2 *
+/// (`rows` + `run` + 1) = `len` * (`rows` + `run` + 1), `run` the longest
+/// stretch of the file without a NUL.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file.
+///
+/// # Returns
+///
+/// The bound, saturated at `u64::MAX`.
+fn export_walk_cost(bytes: &[u8]) -> u64 {
+    let rows = from_usize(raw_rows(bytes).count());
+    let run = bytes.split(|&b| b == 0).map(<[u8]>::len).max().unwrap_or(0);
+    from_usize(bytes.len()).saturating_mul(rows.saturating_add(from_usize(run)).saturating_add(1))
 }
 
 /// Puts the export directory entry [`disarm_exports`] zeroed back into the
-/// parsed header, as the parser itself records an entry: the offset just past
-/// it, and what it states.
+/// parsed header, and into the section rows parsed over it.
+///
+/// The header's entry holds what the file states and, beside it, the file
+/// offset just past the entry (the parser's own entries hold that offset
+/// relative to the optional header; nothing reads it). The parser reads the
+/// data directories `NumberOfRvaAndSizes` long whatever
+/// `SizeOfOptionalHeader` states, and the section table from where that size
+/// ends, so a short optional header puts the entry inside the section table:
+/// each row parsed over it gets its own bytes back.
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed image.
+/// * `bytes` - The file goblin parsed.
 /// * `d` - The entry zeroed.
-pub(super) fn give_back_exports(pe: &mut goblin::pe::PE<'_>, d: Disarmed) {
+pub(super) fn give_back_exports(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], d: Disarmed) {
+    let table = section_table(bytes);
+    for (k, &b) in d.saved.iter().enumerate() {
+        if let Some(rel) = table.and_then(|t| d.at.checked_add(k)?.checked_sub(t))
+            && let Some(row) = pe.sections.get_mut(rel / SECTION_ROW)
+        {
+            put_row_byte(row, rel % SECTION_ROW, b);
+        }
+    }
     let (Some(virtual_address), Some(size)) = (u32_le(&d.saved, 0), u32_le(&d.saved, 4)) else {
         return;
     };
@@ -1169,6 +1351,46 @@ pub(super) fn give_back_exports(pe: &mut goblin::pe::PE<'_>, d: Disarmed) {
                 size,
             },
         ));
+    }
+}
+
+/// Sets the byte `at` bytes into the section table row `row` was parsed from.
+///
+/// # Arguments
+///
+/// * `row` - The parsed row.
+/// * `at` - The byte's offset in the row, below [`SECTION_ROW`].
+/// * `b` - Its value.
+fn put_row_byte(row: &mut goblin::pe::section_table::SectionTable, at: usize, b: u8) {
+    let set32 = |v: &mut u32, from: usize| {
+        let mut le = v.to_le_bytes();
+        if let Some(slot) = le.get_mut(at - from) {
+            *slot = b;
+        }
+        *v = u32::from_le_bytes(le);
+    };
+    let set16 = |v: &mut u16, from: usize| {
+        let mut le = v.to_le_bytes();
+        if let Some(slot) = le.get_mut(at - from) {
+            *slot = b;
+        }
+        *v = u16::from_le_bytes(le);
+    };
+    match at {
+        0..8 => {
+            if let Some(slot) = row.name.get_mut(at) {
+                *slot = b;
+            }
+        }
+        8..12 => set32(&mut row.virtual_size, 8),
+        12..16 => set32(&mut row.virtual_address, 12),
+        16..20 => set32(&mut row.size_of_raw_data, 16),
+        20..24 => set32(&mut row.pointer_to_raw_data, 20),
+        24..28 => set32(&mut row.pointer_to_relocations, 24),
+        28..32 => set32(&mut row.pointer_to_linenumbers, 28),
+        32..34 => set16(&mut row.number_of_relocations, 32),
+        34..36 => set16(&mut row.number_of_linenumbers, 34),
+        _ => set32(&mut row.characteristics, 36),
     }
 }
 

@@ -91,7 +91,7 @@ pub(super) fn parse_object(
             }
         };
         if let Some(d) = hidden {
-            super::pe::give_back_exports(&mut pe, d);
+            super::pe::give_back_exports(&mut pe, bytes, d);
         }
         return Ok((goblin::Object::PE(pe), why));
     }
