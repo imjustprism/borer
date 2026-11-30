@@ -1342,8 +1342,8 @@ fn a_tls_entry_a_section_holds_reads_as_the_file_states_it() {
 }
 
 /// An entangled TLS entry left in place for the parser, naming a list of
-/// 32,769 callbacks, loads within the heap bar with the parser's list and
-/// borer's both held.
+/// 32,769 callbacks, loads within the heap bar: the parser's list and then
+/// borer's.
 ///
 /// A section over the headers covers the entry, and the file has no long
 /// run without a NUL, so the parser's walk is cheap and the entry stays;

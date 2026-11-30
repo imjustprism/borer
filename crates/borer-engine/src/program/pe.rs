@@ -1263,8 +1263,9 @@ const ADDRESS_OF_CALLBACKS: usize = 3;
 enum Slot {
     /// A callback: an address in a section's span or in the mapped headers.
     Callback(u64),
-    /// The list's end: a zero word, a word the end of the file cuts, or a
-    /// slot in a section's memory past its file bytes, which reads zero.
+    /// The list's end: a zero word, read from the file or from memory the
+    /// image holds past a section's file bytes, which the loader fills with
+    /// zeroes.
     End,
     /// Damage: the slot, at this address, lies in no section.
     Unmapped(u64),
@@ -1519,11 +1520,12 @@ fn disarm(bytes: &[u8]) -> [Option<Entry>; HIDDEN.len()] {
 /// (`pe/tls.rs`) reserves nothing ahead (`Vec::new` and `push`) and holds one
 /// eight-byte value per callback word read: two bytes of heap per file byte
 /// for a PE32's four-byte words, up to four with the slack of a vector grown
-/// by doubling, and borer's own list ([`read_tls`]), reserved at its exact
-/// length, two more, six bytes of heap per file byte in all; the cap is the
-/// export parse's need, kept for both. The entangled files the tests build
-/// to keep their entries are a few kilobytes, and 133,632 bytes for the one
-/// that keeps a TLS list of 32,769 callbacks.
+/// by doubling. [`give_back`] drops that list before borer reads its own
+/// ([`read_tls`]), reserved at its exact length, two bytes of heap per file
+/// byte, so the two are never held at once; the cap is the export parse's
+/// need, kept for both. The entangled files the tests build to keep their
+/// entries are at most 133,632 bytes, the one that keeps a TLS list of
+/// 32,769 callbacks.
 const ENTANGLED_LEN_MAX: usize = 256 << 10;
 
 /// Most section-row checks and name bytes the parser's walks of an export
