@@ -1512,3 +1512,79 @@ fn a_kept_tls_entry_leaves_a_plain_export_entry_hidden() {
         p.headers.lenient
     );
 }
+
+/// A TLS callback into the zero-filled rest of a section's last page counts
+/// that page from the section's own address, not from an absolute one.
+///
+/// The image base is 0x10000 and the section alignment 0x20000, so the
+/// section at 0x20000, 0x100 bytes, maps to 0x50000 and holds 0x48000;
+/// rounded as an absolute address its page ended at 0x40000.
+#[test]
+fn a_tls_callback_into_a_last_page_counts_from_the_sections_address() {
+    let _serial = serial();
+    let mut d = vec![0u8; 0x100];
+    put64(&mut d, 0x18, 0x3_0040);
+    put64(&mut d, 0x40, 0x4_8000);
+    let mut b = pe(
+        &[Sec::sound(".d", 0x2_0000, d, DATA)],
+        &[(TLS_DIR, 0x2_0000, 40)],
+    );
+    let opt = PE_AT + 24;
+    put64(&mut b, opt + 24, 0x1_0000);
+    put32(&mut b, opt + 32, 0x2_0000);
+    put32(&mut b, opt + 56, 0x4_0000);
+    let p = load(b);
+    assert_eq!(p.headers.tls_callbacks, [0x4_8000]);
+    assert_eq!(tls_notes(&p), Vec::<&str>::new());
+}
+
+/// A section alignment the sections' addresses do not keep is not the
+/// loader's, so no section gets a zero-filled tail from it.
+///
+/// With `0x8000_0000` stated, every address below it read as held.
+#[test]
+fn a_section_alignment_the_sections_do_not_keep_gives_no_tail() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x40];
+    put32(&mut rdata, 12, 0x40_2020);
+    put32(&mut rdata, 0x20, 0x40_1000);
+    put32(&mut rdata, 0x24, 0x1234_5678);
+    let mut b = pe32(&with_rdata(rdata), &[(TLS_DIR, RDATA, 24)]);
+    put32(&mut b, PE_AT + 24 + 32, 0x8000_0000);
+    let p = load(b);
+    assert_eq!(p.headers.tls_callbacks, [0x40_1000]);
+    assert_eq!(
+        tls_notes(&p),
+        [
+            "the TLS callback list ends at slot 1 (0x402024), which holds 0x12345678, no address in the image"
+        ]
+    );
+}
+
+/// The zero-filled rest of a section's last page ends at `SizeOfImage`.
+///
+/// The section alignment is 0x10000 and `.rdata`, at 0x20000, would round
+/// up to 0x30000; the image is 0x24000 bytes, so 0x28000 is not in it.
+#[test]
+fn a_last_page_ends_at_the_size_of_the_image() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x200];
+    put64(&mut rdata, 0x18, va(0x2_0040));
+    put64(&mut rdata, 0x40, va(0x1_0000));
+    put64(&mut rdata, 0x48, va(0x2_8000));
+    let secs = [
+        Sec::sound(".text", 0x1_0000, text(), CODE),
+        Sec::sound(".rdata", 0x2_0000, rdata, DATA),
+    ];
+    let mut b = pe(&secs, &[(TLS_DIR, 0x2_0000, 40)]);
+    put32(&mut b, PE_AT + 24 + 32, 0x1_0000);
+    put32(&mut b, PE_AT + 24 + 56, 0x2_4000);
+    let p = load(b);
+    assert_eq!(p.headers.tls_callbacks, [0x1_4001_0000]);
+    assert_eq!(
+        tls_notes(&p),
+        [
+            "the TLS callback list ends at slot 1 (0x140020048), which holds 0x140028000, no address in the image"
+        ]
+    );
+}

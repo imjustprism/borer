@@ -1945,6 +1945,8 @@ struct Layout<'s> {
     /// The bytes a section's span rounds up to in memory: the section alignment, `1` when the
     /// header's is not a power of two.
     page: u64,
+    /// `SizeOfImage`: the bytes the loader maps from the image base.
+    image_size: u64,
     /// The file's length in bytes.
     file_len: u64,
 }
@@ -1977,12 +1979,16 @@ impl<'s> Layout<'s> {
             base,
             unit: align(|w| w.file_alignment).min(PAGE),
             page: align(|w| w.section_alignment),
+            image_size: pe
+                .header
+                .optional_header
+                .map_or(0, |o| u64::from(o.windows_fields.size_of_image)),
             file_len: from_usize(bytes.len()),
         }
     }
 
     /// Tells whether the image holds the address `va`: a section's span, file-backed or not,
-    /// or the rest of the span's last page ([`Layout::page`]), which the loader maps and
+    /// or the rest of the span's last page ([`Layout::tail_end`]), which the loader maps and
     /// fills with zeroes; one binary search of the index.
     ///
     /// # Arguments
@@ -1990,7 +1996,36 @@ impl<'s> Layout<'s> {
     /// * `va` - A virtual address.
     fn holds(&self, va: u64) -> bool {
         super::stretch_at(self.sections, &self.index, va)
-            .is_some_and(|(_, end)| va < end.checked_next_multiple_of(self.page).unwrap_or(end))
+            .is_some_and(|(s, end)| va < end || self.tail_end(s, end).is_some_and(|t| va < t))
+    }
+
+    /// Returns where the zero-filled rest of a section's last page ends: the section's address
+    /// relative to the image base plus its span rounded up to the section alignment
+    /// ([`Layout::page`]), never past `SizeOfImage`.
+    ///
+    /// The next section starts at or past it, since `end` is where the stretch of the index
+    /// ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `s` - The section.
+    /// * `end` - One past the last address of its span.
+    ///
+    /// # Returns
+    ///
+    /// The virtual address one past the tail, or `None` when the section's address is not a
+    /// multiple of the alignment, so the header's alignment cannot be the loader's, or a sum
+    /// overflows.
+    fn tail_end(&self, s: &super::Section, end: u64) -> Option<u64> {
+        let rva = s.va.0.checked_sub(self.base)?;
+        if !rva.is_multiple_of(self.page) {
+            return None;
+        }
+        let len = end
+            .checked_sub(s.va.0)?
+            .checked_next_multiple_of(self.page)?;
+        self.base
+            .checked_add(rva.checked_add(len)?.min(self.image_size))
     }
 
     /// Returns the address `va` relative to the image base.
