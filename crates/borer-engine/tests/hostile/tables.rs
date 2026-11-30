@@ -520,6 +520,24 @@ fn address_tables_that_map_nowhere_are_named_and_counted() {
     assert_eq!(of_kind(&p, SymbolKind::Import), []);
 }
 
+/// A module whose name maps nowhere is `(unnamed)` in its imports and the
+/// empty name among the libraries.
+#[test]
+fn a_module_whose_name_maps_nowhere_is_unnamed() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    descriptor(&mut rdata, 0, RDATA + 0x100, 0x7000_0000, RDATA + 0x200);
+    put64(&mut rdata, 0x100, u64::from(RDATA + 0x300));
+    put64(&mut rdata, 0x200, u64::from(RDATA + 0x300));
+    rdata[0x300..0x304].copy_from_slice(b"\0\0f\0");
+    let p = load(pe(&with_rdata(rdata), &[(IMPORT_DIR, RDATA, 40)]));
+    assert_eq!(
+        of_kind(&p, SymbolKind::Import),
+        [("(unnamed)!f".to_owned(), va(RDATA + 0x200))]
+    );
+    assert_eq!(p.headers.libraries, [""]);
+}
+
 /// Returns a PE32 image of one `.text` named `name`, its optional header
 /// `optional` bytes long, the section table moved to where that length ends.
 fn short_optional_header(name: &'static str, optional: usize) -> Vec<u8> {
