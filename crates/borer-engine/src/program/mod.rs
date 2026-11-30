@@ -28,8 +28,8 @@ pub use file::{
 };
 use file::{Take, magic_name, parse_object, read_program_bytes};
 use pe::{
-    SANE_MAX, arm64_pdata, directory_entry, disarm_exports, loosen_pe, name_imports, pe_symbols,
-    restore, rva_to_va, sound_section_table, x64_pdata,
+    SANE_MAX, arm64_pdata, directory_entry, disarm, loosen_pe, name_imports, pe_symbols, restore,
+    rva_to_va, sound_section_table, x64_pdata,
 };
 
 /// Container format of the loaded file.
@@ -1069,7 +1069,7 @@ impl Program {
             })?;
             return Ok(dump);
         }
-        let disarmed = disarm_exports(&mut bytes);
+        let disarmed = disarm(&mut bytes);
         let (patches, mut lenient) = loosen_pe(&mut bytes);
         let (obj, strict) = parse_object(&bytes, disarmed).map_err(|e| {
             match magic_name(&bytes) {

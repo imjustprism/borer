@@ -589,8 +589,15 @@ fn an_export_entry_over_a_rows_addresses_leaves_them() {
 #[test]
 fn an_export_entry_a_section_holds_reads_as_the_file_states_it() {
     let _serial = serial();
+    reads_as_the_file_states_it(EXPORT_DIR);
+}
+
+/// Checks that the data directory entry of `slot`, spelling `K.dll` and
+/// held by a section over the headers, names the module of an import
+/// descriptor as the file states it.
+fn reads_as_the_file_states_it(slot: usize) {
     let mut rdata = vec![0u8; 0x400];
-    let entry = PE_AT + 24 + 112;
+    let entry = PE_AT + 24 + 112 + 8 * slot;
     let name = 0x5000 + u32::try_from(entry).expect("fits");
     descriptor(&mut rdata, 0, RDATA + 0x100, name, RDATA + 0x200);
     put64(&mut rdata, 0x100, u64::from(RDATA + 0x300));
@@ -599,7 +606,7 @@ fn an_export_entry_a_section_holds_reads_as_the_file_states_it() {
     let mut secs = with_rdata(rdata);
     secs.push(Sec::sound(".hdr", 0x5000, vec![0u8; 0x200], DATA));
     let dirs = [
-        (EXPORT_DIR, u32::from_le_bytes(*b"K.dl"), u32::from(b'l')),
+        (slot, u32::from_le_bytes(*b"K.dl"), u32::from(b'l')),
         (IMPORT_DIR, RDATA, 40),
     ];
     let mut b = pe(&secs, &dirs);
@@ -798,18 +805,33 @@ fn an_entangled_export_directory_off_the_sector_grid_is_hidden() {
 /// cost too much is hidden, and the row the parser read from the zeroes is
 /// given its own bytes back.
 ///
-/// `.text` is 64 KiB of `int3`, one run without a NUL as long as the file.
+/// `.text` is [`int3_run`].
 #[test]
 fn a_hidden_export_entry_over_a_row_gives_the_row_back() {
     let _serial = serial();
+    gives_the_row_back(
+        short_optional_header_over(".rw\0\u{1}", 0x58, int3_run()),
+        HIDDEN,
+    );
+}
+
+/// Returns 64 KiB of `int3` after `mov eax, 1; ret`: one run without a NUL
+/// as long as the file it is the code of.
+fn int3_run() -> Vec<u8> {
     let mut code = vec![0xcc; 0x1_0000];
     code[..6].copy_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
-    let p = load(short_optional_header_over(".rw\0\u{1}", 0x58, code));
+    code
+}
+
+/// Loads `b` and checks that its first section is `.rw` where its row maps
+/// it, 64 KiB at `0x401000`, and that `warning` is among its warnings.
+fn gives_the_row_back(b: Vec<u8>, warning: &str) {
+    let p = load(b);
     assert_eq!(p.sections[0].name, ".rw");
     assert_eq!(p.sections[0].va.0, 0x40_1000);
     assert_eq!(p.sections[0].vsize, 0x1_0000);
     assert!(
-        p.headers.lenient.iter().any(|w| w == HIDDEN),
+        p.headers.lenient.iter().any(|w| w == warning),
         "{:?}",
         p.headers.lenient
     );
@@ -1151,5 +1173,163 @@ fn a_tls_list_out_of_the_image_keeps_its_first_64() {
         [
             "the TLS callback list ends at slot 128 (0x140003400), which no section holds: only its first 64 callbacks are kept"
         ]
+    );
+}
+
+/// The warning a TLS entry hidden although entangled with its headers
+/// carries.
+const TLS_HIDDEN: &str = "the TLS entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off";
+
+/// A million TLS callbacks behind every row a header can count load within
+/// the bound, the first 65,536 kept, the cut named and the line short.
+///
+/// The parser mapped each callback by a scan of every row.
+#[test]
+fn many_tls_callbacks_behind_many_rows_load_within_the_bound() {
+    let _serial = serial();
+    const CALLBACKS: usize = 1_000_000;
+    let mut data = vec![0u8; 0x40 + (CALLBACKS + 1) * 8];
+    put64(&mut data, 0x10, va(AT + 0x28));
+    put64(&mut data, 0x18, va(AT + 0x40));
+    for k in 0..CALLBACKS {
+        put64(&mut data, 0x40 + 8 * k, va(AT));
+    }
+    let p = load_within_the_bound(pe(&behind_empty_rows(data), &[(TLS_DIR, AT, 40)]));
+    assert_eq!(p.headers.tls_callbacks, vec![0x1_4000_2000; 65_536]);
+    assert_eq!(p.headers.tls_index, Some(0x1_4000_2028));
+    assert_eq!(
+        tls_notes(&p),
+        ["the TLS callback list runs past 65536 entries: the rest is not read"]
+    );
+    assert_eq!(
+        tls_line(&p),
+        "tls:     65536 callbacks, 1 distinct [0x140002000]"
+    );
+}
+
+/// A TLS callback slot that holds no address leaves the header parse
+/// strict.
+///
+/// The parser refused the word, failing the strict parse.
+#[test]
+fn a_bad_tls_callback_leaves_the_header_parse_strict() {
+    let _serial = serial();
+    let p = load(tls_no_address());
+    assert!(
+        !p.headers
+            .lenient
+            .iter()
+            .any(|w| w.contains("do not all parse")),
+        "{:?}",
+        p.headers.lenient
+    );
+}
+
+/// A TLS entry over a row's memory size and address, in a file whose walks
+/// could cost too much, is hidden, and the row the parser read from the
+/// zeroes is given its own bytes back.
+///
+/// The section table starts at 0x138, so the entry at 0x140 is the row's
+/// `VirtualSize` and `VirtualAddress`.
+#[test]
+fn a_hidden_tls_entry_over_a_row_gives_the_row_back() {
+    let _serial = serial();
+    let b = short_optional_header_over(".rw", 0xa0, int3_run());
+    assert_eq!(b.len(), 66_560);
+    gives_the_row_back(b, TLS_HIDDEN);
+}
+
+/// A sound TLS directory hidden from the parser is read, listed among the
+/// directories, and the file given back as it was.
+///
+/// Its checksum is the one summed over the file as it is: an independent sum
+/// of its words gives `0x965a`, and `0x7632` without the entry's words.
+#[test]
+fn a_hidden_tls_directory_is_listed_and_given_back() {
+    let _serial = serial();
+    let bytes = tls_list(&[va(0x1000), va(0x1002)]);
+    assert_eq!(bytes.len(), 2_048);
+    let original = bytes.clone();
+    let p = load(bytes);
+    assert!(p.bytes == original, "the file was not put back");
+    assert_eq!(p.headers.checksum, Some((0, 0x965a)));
+    assert!(
+        p.headers.directories.contains(&"tls"),
+        "{:?}",
+        p.headers.directories
+    );
+    assert_eq!(p.headers.tls_callbacks, [0x1_4000_1000, 0x1_4000_1002]);
+    assert_eq!(p.headers.tls_index, Some(0x1_4000_2028));
+}
+
+/// Hidden export and TLS entries both have their words added back to the
+/// checksum, and both tables are read.
+///
+/// An independent sum of the file's words gives `0x37bd`; with only the
+/// export entry's words added back, `0x1695`.
+#[test]
+fn hidden_export_and_tls_entries_are_summed_back() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    export_directory(&mut rdata, 0, RDATA, 1, 1);
+    put64(&mut rdata, 0x110, va(RDATA + 0x128));
+    put64(&mut rdata, 0x118, va(RDATA + 0x140));
+    put64(&mut rdata, 0x140, va(0x1000));
+    let dirs = [(EXPORT_DIR, RDATA, 0x100), (TLS_DIR, RDATA + 0x100, 40)];
+    let bytes = pe(&with_rdata(rdata), &dirs);
+    let original = bytes.clone();
+    let p = load(bytes);
+    assert!(p.bytes == original, "the file was not put back");
+    assert_eq!(p.headers.checksum, Some((0, 0x37bd)));
+    assert_eq!(
+        of_kind(&p, SymbolKind::Export),
+        [("Exp".to_owned(), va(0x1000))]
+    );
+    assert_eq!(p.headers.tls_callbacks, [0x1_4000_1000]);
+}
+
+/// A TLS entry a section's bytes hold reads as the file states it.
+///
+/// The entry's bytes spell `K.dll`, and an import descriptor names its
+/// module there, through a section over the headers; hidden whatever the
+/// cost, the walk would read the zeroes.
+#[test]
+fn a_tls_entry_a_section_holds_reads_as_the_file_states_it() {
+    let _serial = serial();
+    reads_as_the_file_states_it(TLS_DIR);
+}
+
+/// An entangled TLS entry left in place for the parser, naming a list of
+/// 32,769 callbacks, loads within the heap bar with the parser's list and
+/// borer's both held.
+///
+/// A section over the headers covers the entry, and the file has no long
+/// run without a NUL, so the parser's walk is cheap and the entry stays;
+/// the parser grows its list to 65,536 slots by doubling.
+#[test]
+fn an_entangled_tls_entry_left_for_the_parser_stays_within_the_heap_bar() {
+    let _serial = serial();
+    const CALLBACKS: usize = 32_769;
+    let mut code = vec![0u8; 0x200];
+    code[0] = 0xc3;
+    let mut rdata = vec![0u8; 0x20 + (CALLBACKS + 1) * 4];
+    put32(&mut rdata, 12, 0x40_2020);
+    for k in 0..CALLBACKS {
+        put32(&mut rdata, 0x20 + 4 * k, 0x40_1000);
+    }
+    let secs = [
+        Sec::sound(".text", 0x1000, code, CODE),
+        Sec::sound(".rdata", RDATA, rdata, DATA),
+        Sec::sound(".hdr", 0x3_0000, vec![0u8; 0x200], DATA),
+    ];
+    let mut b = pe32(&secs, &[(TLS_DIR, RDATA, 24)]);
+    put32(&mut b, PE_AT + 24 + 224 + 2 * 40 + 20, 0);
+    assert_eq!(b.len(), 133_632);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.headers.tls_callbacks, vec![0x40_1000; CALLBACKS]);
+    assert!(
+        !p.headers.lenient.iter().any(|w| w == TLS_HIDDEN),
+        "{:?}",
+        p.headers.lenient
     );
 }

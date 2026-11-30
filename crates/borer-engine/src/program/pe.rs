@@ -1,6 +1,9 @@
 //! PE-specific reads of the file: the data directories, the section table,
 //! imports, exports and the TLS directory, the ARM64 exception data, and the
 //! loosening of a header damaged on purpose.
+//!
+//! The data directory entries whose tables goblin walks entry by entry are
+//! hidden from its parse and given back after it ([`disarm`]).
 
 use super::{Symbol, SymbolKind, caught};
 use crate::headers::{ImportName, ImportOrigins, OrdinalName};
@@ -103,26 +106,30 @@ impl Patch {
     }
 }
 
-/// Puts back what [`loosen_pe`] and [`disarm_exports`] changed and refreshes
+/// Puts back what [`loosen_pe`] and [`disarm`] changed and refreshes
 /// `checksum` when header bytes were temporarily rewritten during the parse.
 ///
-/// When only the export entry was, its words are added back to the sum
-/// ([`checksum_with`]); else the restored file is summed again.
+/// When only data directory entries were, each at an even file offset, the
+/// words of each are added back to the sum in turn ([`checksum_with`]; the
+/// sum does not depend on their order); else the restored file is summed
+/// again.
 ///
 /// # Arguments
 ///
 /// * `bytes` - The whole file.
 /// * `patches` - What [`loosen_pe`] changed.
-/// * `disarmed` - Export directory entry zeroed by [`disarm_exports`], if any.
+/// * `disarmed` - The data directory entries [`disarm`] zeroed.
 /// * `checksum` - Declared and computed PE checksum to refresh on restored bytes.
 pub(super) fn restore(
     bytes: &mut [u8],
     patches: &[Patch],
-    disarmed: Option<Disarmed>,
+    disarmed: Disarmed,
     checksum: &mut Option<(u32, u32)>,
 ) {
-    if let Some(d) = disarmed {
-        d.write_back(bytes);
+    for h in disarmed.hidden() {
+        if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
+            slot.copy_from_slice(&h.saved);
+        }
     }
     for p in patches {
         if let Some(slot) = bytes.get_mut(p.at..p.at + 4) {
@@ -132,16 +139,12 @@ pub(super) fn restore(
     let Some((_, computed)) = checksum else {
         return;
     };
-    match disarmed {
-        Some(d) if patches.is_empty() && d.at % 2 == 0 => {
-            *computed = checksum_with(*computed, bytes.len(), &d.saved);
+    if patches.is_empty() && disarmed.hidden().all(|h| h.at % 2 == 0) {
+        for h in disarmed.hidden() {
+            *computed = checksum_with(*computed, bytes.len(), &h.saved);
         }
-        None if patches.is_empty() => {}
-        _ => {
-            if let Some(sig) = pe_signature(bytes) {
-                *computed = crate::headers::pe_checksum(bytes, sig.saturating_add(88));
-            }
-        }
+    } else if let Some(sig) = pe_signature(bytes) {
+        *computed = crate::headers::pe_checksum(bytes, sig.saturating_add(88));
     }
 }
 
@@ -1051,15 +1054,17 @@ pub(super) struct PeTables {
 /// the modules' names, each place once ([`libraries()`]), and the TLS
 /// directory last ([`read_tls`]).
 ///
-/// An export entry hidden although it overlaps the headers it describes
-/// ([`disarm_exports`]) is named in a warning: what reads through its bytes
-/// before the load ends reads zeroes.
+/// Each data directory entry hidden although it overlaps the headers it
+/// describes ([`disarm`]) is named in a warning: what reads through its bytes
+/// before the load ends reads zeroes. The TLS directory is read from the
+/// entry the parsed header states, given back after the parse
+/// ([`give_back`]).
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed PE image.
 /// * `bytes` - The file goblin parsed.
-/// * `hidden` - The export entry [`disarm_exports`] zeroed, if any.
+/// * `hidden` - The data directory entries [`disarm`] zeroed.
 /// * `sections` - borer's sections of the image, in declaration order.
 /// * `names` - Per-load name budget.
 /// * `symbols` - Output symbol table.
@@ -1070,7 +1075,7 @@ pub(super) struct PeTables {
 pub(super) fn pe_symbols(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
-    hidden: Option<Disarmed>,
+    hidden: Disarmed,
     sections: &[super::Section],
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
@@ -1103,11 +1108,11 @@ pub(super) fn pe_symbols(
     }
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(damage.line());
-    if hidden.is_some_and(|d| d.entangled) {
-        tables.notes.push(
-            "the export entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off"
-                .to_owned(),
-        );
+    for h in hidden.hidden().filter(|h| h.entangled) {
+        tables.notes.push(format!(
+            "the {} entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off",
+            h.noun
+        ));
     }
     read_tls(pe, bytes, &layout, &mut tables);
     tables
@@ -1339,52 +1344,67 @@ fn tls_slot(
     }
 }
 
-/// A data directory entry zeroed for the length of a parse.
-#[must_use]
+/// The data directory slots whose tables goblin walks entry by entry inside
+/// its parse, each with the noun its warning names it by.
+///
+/// The export parse maps every name and address by a scan of every section
+/// row and reads each name to its NUL; the TLS parse maps every callback by
+/// a scan of every row, with no bound, and reads its `parse_tls_data` option
+/// nowhere. No option turns either off.
+const HIDDEN: [(usize, &str); 2] = [(0, "export"), (9, "TLS")];
+
+/// One data directory entry zeroed for the length of a parse.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Disarmed {
+struct Hidden {
+    /// Its slot.
+    slot: usize,
+    /// The noun its warning names its table by ([`HIDDEN`]).
+    noun: &'static str,
     /// File offset of the entry.
-    pub(super) at: usize,
+    at: usize,
     /// What the entry held.
-    pub(super) saved: [u8; DIRECTORY_ENTRY],
+    saved: [u8; DIRECTORY_ENTRY],
     /// Whether the entry overlaps the headers it describes
     /// ([`entangled`]), so that zeroing it changed what they state.
     entangled: bool,
 }
 
+/// The data directory entries zeroed for the length of a parse.
+#[must_use]
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Disarmed {
+    /// One per slot of [`HIDDEN`], in its order; `None` for a slot left as
+    /// the file states it.
+    entries: [Option<Hidden>; HIDDEN.len()],
+}
+
 impl Disarmed {
-    /// Writes the entry back into `bytes`.
-    ///
-    /// # Arguments
-    ///
-    /// * `bytes` - The whole file.
-    fn write_back(self, bytes: &mut [u8]) {
-        if let Some(slot) = bytes.get_mut(self.at..self.at.saturating_add(DIRECTORY_ENTRY)) {
-            slot.copy_from_slice(&self.saved);
-        }
+    /// Returns the entries zeroed, in slot order.
+    fn hidden(&self) -> impl Iterator<Item = &Hidden> {
+        self.entries.iter().flatten()
     }
 }
 
-/// Zeroes the export directory entry of a PE that states one, so the parser
-/// skips the table, unless the entry overlaps the headers it describes and
-/// the parser's walk of the table is cheap.
+/// Zeroes each data directory entry of [`HIDDEN`] a PE states, so the parser
+/// skips its table, unless the entry overlaps the headers it describes and
+/// the parser's walks are cheap.
 ///
-/// The parser walks the export table inside its parse, mapping each name and
-/// address by scanning every section row and reading each name to its NUL,
-/// and no option turns that off; borer reads the table itself
-/// ([`pe_symbols`]) and never uses the parser's. The parsed header gets the
-/// entry back right after the parse ([`give_back_exports`]), so it states
-/// what the file states, and the bytes once the load is done ([`restore`]);
-/// the computed checksum in [`Headers`](crate::headers::Headers) is taken
-/// over the zeroed bytes meanwhile.
+/// The parser walks those tables inside its parse ([`HIDDEN`]); borer reads
+/// them itself ([`pe_symbols`]) and never uses the parser's. The parsed
+/// header gets each entry back right after the parse ([`give_back`]), so it
+/// states what the file states, and the bytes once the load is done
+/// ([`restore`]); the computed checksum in
+/// [`Headers`](crate::headers::Headers) is taken over the zeroed bytes
+/// meanwhile.
 ///
 /// An entry inside the section table, or in bytes a section maps, is part of
 /// what the parser and the header readers read, and zeroed it would change
 /// their answers ([`entangled`]). Such an entry is left in place, so every
 /// reader sees the file's own bytes, unless the file is longer than
-/// [`ENTANGLED_LEN_MAX`] or the parser's walk of whatever table it names
-/// could cost more than [`EXPORT_WALK_MAX`] ([`export_walk_cost`]); then it
-/// is hidden all the same, and [`pe_symbols`] says so.
+/// [`ENTANGLED_LEN_MAX`] or the parser's walk of whatever tables the entries
+/// name could cost more than [`WALK_MAX`] ([`walk_cost`]); then it is hidden
+/// all the same, and [`pe_symbols`] says so. Every entry is decided on the
+/// file as it is before any is zeroed.
 ///
 /// # Arguments
 ///
@@ -1392,29 +1412,42 @@ impl Disarmed {
 ///
 /// # Returns
 ///
-/// What was zeroed, or `None` when the file states no export directory.
-#[must_use]
-pub(super) fn disarm_exports(bytes: &mut [u8]) -> Option<Disarmed> {
-    let (at, _) = directory_entry(bytes, 0)?;
-    let end = at.checked_add(DIRECTORY_ENTRY)?;
-    let saved: [u8; DIRECTORY_ENTRY] = bytes.get(at..end)?.try_into().ok()?;
-    if saved == [0; DIRECTORY_ENTRY] {
-        return None;
+/// What was zeroed; nothing when the file states none of the entries.
+pub(super) fn disarm(bytes: &mut [u8]) -> Disarmed {
+    let mut d = Disarmed::default();
+    for (entry, &(slot, noun)) in d.entries.iter_mut().zip(&HIDDEN) {
+        *entry = directory_entry(bytes, slot).and_then(|(at, _)| {
+            let saved: [u8; DIRECTORY_ENTRY] = bytes
+                .get(at..at.checked_add(DIRECTORY_ENTRY)?)?
+                .try_into()
+                .ok()?;
+            (saved != [0; DIRECTORY_ENTRY]).then(|| Hidden {
+                slot,
+                noun,
+                at,
+                saved,
+                entangled: entangled(bytes, at),
+            })
+        });
     }
-    let entangled = entangled(bytes, at);
-    if entangled && bytes.len() <= ENTANGLED_LEN_MAX && export_walk_cost(bytes) <= EXPORT_WALK_MAX {
-        return None;
+    let cheap = d.hidden().any(|h| h.entangled)
+        && bytes.len() <= ENTANGLED_LEN_MAX
+        && walk_cost(bytes) <= WALK_MAX;
+    for entry in &mut d.entries {
+        if cheap && entry.is_some_and(|h| h.entangled) {
+            *entry = None;
+        }
     }
-    bytes.get_mut(at..end)?.fill(0);
-    Some(Disarmed {
-        at,
-        saved,
-        entangled,
-    })
+    for h in d.hidden() {
+        if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
+            slot.fill(0);
+        }
+    }
+    d
 }
 
-/// Longest file, in bytes (256 KiB), whose entangled export entry is left in
-/// place for the parser ([`disarm_exports`]).
+/// Longest file, in bytes (256 KiB), whose entangled data directory entries
+/// are left in place for the parser ([`disarm`]).
 ///
 /// goblin 0.10.7 (`pe/export.rs`) reserves its tables at the counts the
 /// directory states, each limited only by the file's length: four bytes per
@@ -1422,19 +1455,24 @@ pub(super) fn disarm_exports(bytes: &mut [u8]) -> Option<Disarmed> {
 /// per export for the names it read, at most a quarter of the file's bytes.
 /// That is up to about 36 bytes per file byte, so a file under this cap can
 /// pass the 8 bytes of heap per file byte bar for the length of the parse;
-/// the cap holds that reservation to about 9 MiB. Every entangled file a test
-/// builds to keep its entry is a few kilobytes.
+/// the cap holds that reservation to about 9 MiB. Its TLS parse
+/// (`pe/tls.rs`) reserves nothing ahead (`Vec::new` and `push`) and holds one
+/// eight-byte value per callback word read, at most about four bytes per file
+/// byte with its growth slack (a PE32's four-byte words); the cap is the
+/// export parse's need, kept for both. Every entangled file a test builds to
+/// keep its entry is a few kilobytes, the one that keeps a long TLS list a
+/// few hundred.
 const ENTANGLED_LEN_MAX: usize = 256 << 10;
 
-/// Most section-row checks and name bytes the parser's walk of an export
-/// table may cost before an entangled entry is hidden from it all the same
-/// ([`disarm_exports`]).
+/// Most section-row checks and name bytes the parser's walks of an export
+/// and a TLS table may each cost before an entangled entry is hidden from it
+/// all the same ([`disarm`]).
 ///
 /// A row check or a byte read costs a few nanoseconds, so 2^26 of them, about
 /// 67 million, keep the worst walk left in place to a few tenths of a second.
 /// Every entangled file a test builds to keep its entry is at most a few
 /// kilobytes with a few rows and runs of at most 512 bytes: about 1.5 million.
-const EXPORT_WALK_MAX: u64 = 1 << 26;
+const WALK_MAX: u64 = 1 << 26;
 
 /// Returns the file offset of a PE's section table: the end of its optional
 /// header, as `SizeOfOptionalHeader` states it.
@@ -1519,9 +1557,9 @@ fn entangled(bytes: &[u8], at: usize) -> bool {
 /// Bytes the parser rounds a section's file offset down to.
 const SECTOR: u64 = 0x200;
 
-/// Returns an upper bound on what the parser's walk of any export table in
-/// `bytes` costs, wherever the table maps: section-row checks plus bytes
-/// read to a NUL.
+/// Returns an upper bound on what the parser's walk of any export table, or
+/// of any TLS table, in `bytes` costs, wherever the table maps: section-row
+/// checks plus bytes read to a NUL.
 ///
 /// goblin 0.10.7 (`pe/export.rs`) refuses a count past the file's length and
 /// reads each table contiguously until the file ends, so a table holds at
@@ -1534,6 +1572,13 @@ const SECTOR: u64 = 0x200;
 /// (`rows` + `run` + 1) = `len` * (`rows` + `run` + 1), `run` the longest
 /// stretch of the file without a NUL.
 ///
+/// goblin's TLS parse (`pe/tls.rs`) maps four directory fields and then at
+/// most one callback per word of the file from where `AddressOfCallBacks`
+/// maps, each by a scan of every row, and a failed strict parse is followed
+/// by a permissive one: at most 2 * (`len` / 4 + 5) * `rows` <= `len` *
+/// `rows`, inside the export bound. So either walk left in place costs at
+/// most [`WALK_MAX`], both together at most twice it.
+///
 /// # Arguments
 ///
 /// * `bytes` - The whole file.
@@ -1541,50 +1586,52 @@ const SECTOR: u64 = 0x200;
 /// # Returns
 ///
 /// The bound, saturated at `u64::MAX`.
-fn export_walk_cost(bytes: &[u8]) -> u64 {
+fn walk_cost(bytes: &[u8]) -> u64 {
     let rows = from_usize(raw_rows(bytes).count());
     let run = bytes.split(|&b| b == 0).map(<[u8]>::len).max().unwrap_or(0);
     from_usize(bytes.len()).saturating_mul(rows.saturating_add(from_usize(run)).saturating_add(1))
 }
 
-/// Puts the export directory entry [`disarm_exports`] zeroed back into the
-/// parsed header, and into the section rows parsed over it.
+/// Puts each data directory entry [`disarm`] zeroed back into the parsed
+/// header, and into the section rows parsed over it.
 ///
 /// The header's entry holds what the file states and, beside it, the file
 /// offset just past the entry (the parser's own entries hold that offset
 /// relative to the optional header; nothing reads it). The parser reads the
 /// data directories `NumberOfRvaAndSizes` long whatever
 /// `SizeOfOptionalHeader` states, and the section table from where that size
-/// ends, so a short optional header puts the entry inside the section table:
+/// ends, so a short optional header puts an entry inside the section table:
 /// each row parsed over it gets its own bytes back.
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed image.
 /// * `bytes` - The file goblin parsed.
-/// * `d` - The entry zeroed.
-pub(super) fn give_back_exports(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], d: Disarmed) {
+/// * `d` - The entries zeroed.
+pub(super) fn give_back(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], d: Disarmed) {
     let table = section_table(bytes);
-    for (k, &b) in d.saved.iter().enumerate() {
-        if let Some(rel) = table.and_then(|t| d.at.checked_add(k)?.checked_sub(t))
-            && let Some(row) = pe.sections.get_mut(rel / SECTION_ROW)
-        {
-            put_row_byte(row, rel % SECTION_ROW, b);
+    for h in d.hidden() {
+        for (k, &b) in h.saved.iter().enumerate() {
+            if let Some(rel) = table.and_then(|t| h.at.checked_add(k)?.checked_sub(t))
+                && let Some(row) = pe.sections.get_mut(rel / SECTION_ROW)
+            {
+                put_row_byte(row, rel % SECTION_ROW, b);
+            }
         }
-    }
-    let (Some(virtual_address), Some(size)) = (u32_le(&d.saved, 0), u32_le(&d.saved, 4)) else {
-        return;
-    };
-    if let Some(o) = pe.header.optional_header.as_mut()
-        && let Some(slot) = o.data_directories.data_directories.first_mut()
-    {
-        *slot = Some((
-            d.at.saturating_add(DIRECTORY_ENTRY),
-            goblin::pe::data_directories::DataDirectory {
-                virtual_address,
-                size,
-            },
-        ));
+        let (Some(virtual_address), Some(size)) = (u32_le(&h.saved, 0), u32_le(&h.saved, 4)) else {
+            continue;
+        };
+        if let Some(o) = pe.header.optional_header.as_mut()
+            && let Some(slot) = o.data_directories.data_directories.get_mut(h.slot)
+        {
+            *slot = Some((
+                h.at.saturating_add(DIRECTORY_ENTRY),
+                goblin::pe::data_directories::DataDirectory {
+                    virtual_address,
+                    size,
+                },
+            ));
+        }
     }
 }
 

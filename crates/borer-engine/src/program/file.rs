@@ -53,16 +53,16 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 /// a Mach-O image lossily: each keeps what it can read and drops what it
 /// cannot, so the code is available to analyze even when the headers lie,
 /// and what the strict parse said is kept for the summary to show.
-/// A PE's import and export directories are never parsed here: goblin maps
+/// A PE's import, export and TLS tables are never walked here: goblin maps
 /// each entry by scanning every section row, so borer reads them itself
-/// ([`pe_symbols`](super::pe::pe_symbols)). The export entry, zeroed for the
-/// parse, goes back into the parsed header in either parse.
+/// ([`pe_symbols`](super::pe::pe_symbols)). The entries zeroed for the parse
+/// go back into the parsed header after either parse.
 ///
 /// # Arguments
 ///
 /// * `bytes` - The file image.
-/// * `hidden` - The export directory entry
-///   [`disarm_exports`](super::pe::disarm_exports) zeroed, if any.
+/// * `hidden` - The data directory entries [`disarm`](super::pe::disarm)
+///   zeroed.
 ///
 /// # Returns
 ///
@@ -76,7 +76,7 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 /// each said.
 pub(super) fn parse_object(
     bytes: &[u8],
-    hidden: Option<super::pe::Disarmed>,
+    hidden: super::pe::Disarmed,
 ) -> anyhow::Result<(goblin::Object<'_>, Option<String>)> {
     use goblin::pe::options::{ParseMode, ParseOptions};
     if bytes.first_chunk::<2>() == Some(b"MZ") {
@@ -90,9 +90,7 @@ pub(super) fn parse_object(
                 (pe, Some(strict_err.to_string()))
             }
         };
-        if let Some(d) = hidden {
-            super::pe::give_back_exports(&mut pe, bytes, d);
-        }
+        super::pe::give_back(&mut pe, bytes, hidden);
         return Ok((goblin::Object::PE(pe), why));
     }
     let strict_err = match caught(|| goblin::Object::parse(bytes))? {
