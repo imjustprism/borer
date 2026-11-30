@@ -53,10 +53,13 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 /// a Mach-O image lossily: each keeps what it can read and drops what it
 /// cannot, so the code is available to analyze even when the headers lie,
 /// and what the strict parse said is kept for the summary to show.
-/// A PE's import, export and TLS tables are never walked here: goblin maps
-/// each entry by scanning every section row, so borer reads them itself
-/// ([`pe_symbols`](super::pe::pe_symbols)). The entries zeroed for the parse
-/// go back into the parsed header after either parse.
+/// goblin maps each entry of a PE's import, export and TLS tables by
+/// scanning every section row, so borer reads them itself
+/// ([`pe_symbols`](super::pe::pe_symbols)): the import table is never parsed
+/// here, and the export and TLS tables only when their entries were left in
+/// place because the file is cheap to walk. The data directory entries
+/// [`loosen_pe`](super::pe::loosen_pe) decided on go back into the parsed
+/// header after either parse.
 ///
 /// # Arguments
 ///

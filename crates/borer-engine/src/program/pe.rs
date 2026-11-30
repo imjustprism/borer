@@ -1229,6 +1229,12 @@ const TLS_CALLBACKS_MAX: usize = 1 << 16;
 /// the limit cuts shows no damage and keeps what was read.
 const TLS_DAMAGED_KEPT: usize = 64;
 
+/// The TLS directory field that holds `AddressOfIndex`, counted in words.
+const ADDRESS_OF_INDEX: usize = 2;
+
+/// The TLS directory field that holds `AddressOfCallBacks`, counted in words.
+const ADDRESS_OF_CALLBACKS: usize = 3;
+
 /// What one slot of a TLS callback list holds, as [`read_tls`] reads it.
 #[derive(Clone, Copy)]
 enum Slot {
@@ -1283,8 +1289,8 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
             word,
         )
     };
-    tables.tls_index = field(2).filter(|&v| v != 0 && v >= layout.base);
-    let Some(first) = field(3).filter(|&v| v != 0) else {
+    tables.tls_index = field(ADDRESS_OF_INDEX).filter(|&v| v != 0 && v >= layout.base);
+    let Some(first) = field(ADDRESS_OF_CALLBACKS).filter(|&v| v != 0) else {
         return;
     };
     let headers = layout.base
@@ -1486,11 +1492,13 @@ fn disarm(bytes: &[u8]) -> [Option<Entry>; HIDDEN.len()] {
 /// pass the 8 bytes of heap per file byte bar for the length of the parse;
 /// the cap holds that reservation to about 9 MiB. Its TLS parse
 /// (`pe/tls.rs`) reserves nothing ahead (`Vec::new` and `push`) and holds one
-/// eight-byte value per callback word read, at most about four bytes per file
-/// byte with its growth slack (a PE32's four-byte words); the cap is the
-/// export parse's need, kept for both. Every entangled file a test builds to
-/// keep its entry is a few kilobytes, the one that keeps a long TLS list a
-/// few hundred.
+/// eight-byte value per callback word read: two bytes of heap per file byte
+/// for a PE32's four-byte words, up to four with the slack of a vector grown
+/// by doubling, and borer's own list ([`read_tls`]), reserved at its exact
+/// length, two more, six bytes of heap per file byte in all; the cap is the
+/// export parse's need, kept for both. The entangled files the tests build
+/// to keep their entries are a few kilobytes, and 133,632 bytes for the one
+/// that keeps a TLS list of 32,769 callbacks.
 const ENTANGLED_LEN_MAX: usize = 256 << 10;
 
 /// Most section-row checks and name bytes the parser's walks of an export
@@ -1499,8 +1507,9 @@ const ENTANGLED_LEN_MAX: usize = 256 << 10;
 ///
 /// A row check or a byte read costs a few nanoseconds, so 2^26 of them, about
 /// 67 million, keep the worst walk left in place to a few tenths of a second.
-/// Every entangled file a test builds to keep its entry is at most a few
-/// kilobytes with a few rows and runs of at most 512 bytes: about 1.5 million.
+/// The entangled files the tests build to keep their entries have a few
+/// rows and runs of at most 512 bytes, and are at most 133,632 bytes long:
+/// a few million.
 const WALK_MAX: u64 = 1 << 26;
 
 /// Returns the file offset of a PE's section table: the end of its optional
@@ -1552,8 +1561,8 @@ fn raw_rows(bytes: &[u8]) -> impl Iterator<Item = RawRow> + '_ {
     })
 }
 
-/// Tells whether the export entry at file offset `at` overlaps the headers
-/// it describes.
+/// Tells whether the data directory entry at file offset `at` overlaps the
+/// headers it describes.
 ///
 /// It does when it reaches the section table, or when a section with file
 /// bytes covers it: when it meets `[PointerToRawData & !0x1FF,
