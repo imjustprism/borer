@@ -1459,3 +1459,40 @@ fn a_tls_slot_past_its_sections_file_bytes_reads_zero_there() {
         ]
     );
 }
+
+/// A TLS entry left in place for the parser, entangled with the section
+/// table and cheap to walk, leaves a plain export entry hidden: the parser
+/// never reserves the tables its directory states.
+///
+/// The section table starts at 0x138, so the TLS entry at 0x140 is the
+/// row's memory size and address, a directory of zeroes in `.text`. The
+/// export directory states as many functions and names as the file has
+/// bytes, which the parser reserves fourteen bytes of tables for each.
+#[test]
+fn a_kept_tls_entry_leaves_a_plain_export_entry_hidden() {
+    let _serial = serial();
+    let mut code = vec![0u8; 0x1_0000];
+    code[0] = 0xc3;
+    let len = 0x400 + code.len();
+    let count = u32::try_from(len).expect("fits");
+    put32(&mut code, 0x200 + 20, count);
+    put32(&mut code, 0x200 + 24, count);
+    for field in [28, 32, 36] {
+        put32(&mut code, 0x200 + field, 0x1000);
+    }
+    let mut first = Sec::sound(".text", 0x1000, code, CODE);
+    first.vsize = 0x1100;
+    let mut b = pe32(&[first], &[(EXPORT_DIR, 0x1200, 40)]);
+    let opt = PE_AT + 24;
+    b.copy_within(opt + 224..opt + 224 + 40, opt + 0xa0);
+    put16(&mut b, PE_AT + 20, 0xa0);
+    put32(&mut b, opt + 92, 10);
+    assert_eq!(get32(&b, opt + 96 + 72), 0x1100);
+    assert_eq!(b.len(), len);
+    let p = within_the_heap_bar(b);
+    assert!(
+        !p.headers.lenient.iter().any(|w| w == TLS_HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}
