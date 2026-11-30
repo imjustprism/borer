@@ -445,6 +445,81 @@ fn libraries_are_listed_in_byte_order() {
     assert_eq!(p.headers.libraries, ["A.dll", "b.dll", "c.dll"]);
 }
 
+/// Returns whether `p` carries the warning that its import walks met
+/// `first` and `count` damages in all.
+fn damaged(p: &Program, first: &str, count: usize) -> bool {
+    let line = format!(
+        "the headers do not all parse ({first}; {count} in all); read leniently, what does not parse is skipped"
+    );
+    p.headers.lenient.contains(&line)
+}
+
+/// An import or delay-load directory that maps nowhere is named so.
+#[test]
+fn a_directory_that_maps_nowhere_is_named() {
+    let _serial = serial();
+    for (slot, first) in [
+        (IMPORT_DIR, "the import table: the directory maps nowhere"),
+        (
+            DELAY_DIR,
+            "the delay-load table: the directory maps nowhere",
+        ),
+    ] {
+        let p = load(pe(
+            &with_rdata(vec![0u8; 0x400]),
+            &[(slot, 0x7000_0000, 40)],
+        ));
+        assert!(damaged(&p, first, 1), "{:?}", p.headers.lenient);
+    }
+}
+
+/// Descriptors the end of the file cuts are named so.
+#[test]
+fn descriptors_past_the_end_of_the_file_are_named() {
+    let _serial = serial();
+    let p = load(pe(
+        &with_rdata(vec![0u8; 0x400]),
+        &[(IMPORT_DIR, RDATA + 0x3f0, 40)],
+    ));
+    let first = "the import table: the descriptors run past the end of the file";
+    assert!(damaged(&p, first, 1), "{:?}", p.headers.lenient);
+}
+
+/// Entries the end of the file cuts are named with their module, and the
+/// one before the cut is read.
+#[test]
+fn entries_past_the_end_of_the_file_are_named() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    descriptor(&mut rdata, 0, RDATA + 0x3f8, RDATA + 0xa0, RDATA + 0x3f8);
+    rdata[0xa0..0xa6].copy_from_slice(b"X.dll\0");
+    put64(&mut rdata, 0x3f8, BY_ORDINAL | 5);
+    let p = load(pe(&with_rdata(rdata), &[(IMPORT_DIR, RDATA, 40)]));
+    let first = "the import table: the entries of X.dll run past the end of the file";
+    assert!(damaged(&p, first, 1), "{:?}", p.headers.lenient);
+    assert_eq!(
+        of_kind(&p, SymbolKind::Import),
+        [("X.dll!x_ord5".to_owned(), va(RDATA + 0x3f8))]
+    );
+}
+
+/// Address tables that map nowhere are named by the first module and
+/// counted.
+#[test]
+fn address_tables_that_map_nowhere_are_named_and_counted() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    descriptor(&mut rdata, 0, RDATA + 0x100, RDATA + 0xa0, 0x7000_0000);
+    descriptor(&mut rdata, 20, RDATA + 0x100, RDATA + 0xb0, 0x7000_0000);
+    rdata[0xa0..0xa6].copy_from_slice(b"X.dll\0");
+    rdata[0xb0..0xb6].copy_from_slice(b"Y.dll\0");
+    put64(&mut rdata, 0x100, BY_ORDINAL | 5);
+    let p = load(pe(&with_rdata(rdata), &[(IMPORT_DIR, RDATA, 60)]));
+    let first = "the import table: the address table of X.dll maps nowhere";
+    assert!(damaged(&p, first, 2), "{:?}", p.headers.lenient);
+    assert_eq!(of_kind(&p, SymbolKind::Import), []);
+}
+
 /// Returns a PE32 image of one `.text` named `name`, its optional header
 /// `optional` bytes long, the section table moved to where that length ends.
 fn short_optional_header(name: &'static str, optional: usize) -> Vec<u8> {

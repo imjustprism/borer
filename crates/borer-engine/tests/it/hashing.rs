@@ -759,10 +759,9 @@ fn a_signer_s_name_cannot_reorder_its_line() {
 /// A parser's refusal cannot forge a line of the summary through a name
 /// it quotes.
 ///
-/// The strict parse refuses an import whose address table maps nowhere,
-/// and its message quotes the DLL's name as the file states it; the
-/// warning that the headers were read leniently quoted the message, line
-/// break and all.
+/// The import walk notes a descriptor whose address table maps nowhere,
+/// and the note quotes the DLL's name as the file states it; the warning
+/// that the headers were read leniently quoted it, line break and all.
 #[test]
 fn a_refusal_that_quotes_a_name_cannot_forge_a_warning() {
     let mut r = vec![0u8; 0x400];
