@@ -465,6 +465,39 @@ impl Headers {
         }
     }
 
+    /// Writes the `tls:` line of [`Headers::render`] to `out`: the callbacks
+    /// counted, then at most sixteen distinct ones in slot order, saying how
+    /// many are distinct when some repeat; nothing when there are none.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - The summary being written.
+    fn tls_line(&self, out: &mut String) {
+        /// Most distinct TLS callbacks listed before `, ... N more`: every
+        /// list seen in real PEs, seven at most, shows whole.
+        const TLS_SHOWN: usize = 16;
+        if !self.tls_callbacks.is_empty() {
+            let mut seen = BTreeSet::new();
+            let mut shown = Vec::with_capacity(TLS_SHOWN);
+            for &c in &self.tls_callbacks {
+                if seen.insert(c) && shown.len() < TLS_SHOWN {
+                    shown.push(c);
+                }
+            }
+            let repeats = if seen.len() < self.tls_callbacks.len() {
+                format!(", {} distinct", seen.len())
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "tls:     {} callbacks{repeats} [{}]",
+                self.tls_callbacks.len(),
+                first_of(shown, seen.len(), TLS_SHOWN, |c| format!("{c:#x}"))
+            );
+        }
+    }
+
     /// Renders the facts as summary lines; empty for a raw file.
     ///
     /// Lines: `image:` (kind, link time, linker, subsystem, interpreter,
@@ -485,9 +518,6 @@ impl Headers {
         const LIBS_SHOWN: usize = 12;
         /// Most Rich header entries listed before `, ... N more`.
         const RICH_SHOWN: usize = 6;
-        /// Most distinct TLS callbacks listed before `, ... N more`: every
-        /// list seen in real PEs, seven at most, shows whole.
-        const TLS_SHOWN: usize = 16;
         let mut out = String::new();
         let mut image: Vec<String> = Vec::new();
         if let Some(k) = self.kind {
@@ -522,26 +552,7 @@ impl Headers {
         if let Some(d) = &self.debug_id {
             let _ = writeln!(out, "debug:   {d}");
         }
-        if !self.tls_callbacks.is_empty() {
-            let mut seen = BTreeSet::new();
-            let distinct: Vec<u64> = self
-                .tls_callbacks
-                .iter()
-                .copied()
-                .filter(|&c| seen.insert(c))
-                .collect();
-            let repeats = if distinct.len() < self.tls_callbacks.len() {
-                format!(", {} distinct", distinct.len())
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "tls:     {} callbacks{repeats} [{}]",
-                self.tls_callbacks.len(),
-                first_of(&distinct, TLS_SHOWN, |c| format!("{c:#x}"))
-            );
-        }
+        self.tls_line(&mut out);
         let mut notes: Vec<String> = Vec::new();
         match self.signed {
             Some(true) => notes.push(self.signed_note(bytes)),
@@ -606,9 +617,12 @@ impl Headers {
                 out,
                 "rich:    {} tools (product.build x objects): {}",
                 self.rich.len(),
-                first_of(&self.rich, RICH_SHOWN, |(id, build, count)| {
-                    format!("{id:#x}.{build} x{count}")
-                })
+                first_of(
+                    &self.rich,
+                    self.rich.len(),
+                    RICH_SHOWN,
+                    |(id, build, count)| { format!("{id:#x}.{build} x{count}") }
+                )
             );
         }
         if !self.resources.is_empty() {
@@ -667,25 +681,32 @@ fn join_or_dash(names: &[&str]) -> String {
 }
 
 /// Spells the first `shown` of `items` joined with `, `, then `, ... N more`
-/// when there are more.
+/// when `count` passes `shown`.
 ///
 /// # Arguments
 ///
-/// * `items` - The items, in the order they are listed.
+/// * `items` - The items, in the order they are listed; only the first
+///   `shown` are read.
+/// * `count` - How many items there are in all.
 /// * `shown` - Most items spelled.
 /// * `spell` - Spells one item.
 ///
 /// # Returns
 ///
 /// The list, empty for no items.
-fn first_of<T>(items: &[T], shown: usize, spell: impl Fn(&T) -> String) -> String {
+fn first_of<T>(
+    items: impl IntoIterator<Item = T>,
+    count: usize,
+    shown: usize,
+    spell: impl Fn(T) -> String,
+) -> String {
     let list = items
-        .iter()
+        .into_iter()
         .take(shown)
         .map(spell)
         .collect::<Vec<_>>()
         .join(", ");
-    match items.len().checked_sub(shown) {
+    match count.checked_sub(shown) {
         Some(more) if more > 0 => format!("{list}, ... {more} more"),
         _ => list,
     }

@@ -129,7 +129,7 @@ crates/borer-engine/src/emulate/mod.rs::run#1	105
 crates/borer-engine/src/emulate/mod.rs::step#1	572
 crates/borer-engine/src/emulate/sse.rs::vector_step#1	137
 crates/borer-engine/src/headers.rs::from_pe#1	197
-crates/borer-engine/src/headers.rs::render#1	167
+crates/borer-engine/src/headers.rs::render#1	150
 crates/borer-engine/src/isa/a32/fmt.rs::text#1	437
 crates/borer-engine/src/isa/a32/mod.rs::registers#1	234
 crates/borer-engine/src/isa/a32/thumb.rs::narrow#1	254
