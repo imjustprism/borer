@@ -954,3 +954,59 @@ fn an_entangled_export_entry_in_a_long_file_is_hidden() {
         p.headers.lenient
     );
 }
+
+/// The TLS directory's slot.
+const TLS_DIR: usize = 9;
+
+/// Returns the `tls:` line of `p`'s summary, empty when it has none.
+fn tls_line(p: &Program) -> String {
+    p.headers
+        .render(&p.bytes)
+        .lines()
+        .find(|l| l.starts_with("tls:"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Returns a PE32+ image whose TLS directory starts `.rdata`, naming its
+/// index at `+0x28` and its callbacks `words` from `+0x40`, then a zero word.
+fn tls_list(words: &[u64]) -> Vec<u8> {
+    let mut rdata = vec![0u8; 0x40 + 8 * (words.len() + 1)];
+    put64(&mut rdata, 0x10, va(RDATA + 0x28));
+    put64(&mut rdata, 0x18, va(RDATA + 0x40));
+    for (k, &w) in words.iter().enumerate() {
+        put64(&mut rdata, 0x40 + 8 * k, w);
+    }
+    pe(&with_rdata(rdata), &[(TLS_DIR, RDATA, 40)])
+}
+
+/// The `tls:` line names sixteen callbacks and counts the rest.
+///
+/// It spelled every callback the list held, whatever its length.
+#[test]
+fn the_tls_line_names_sixteen_callbacks_and_counts_the_rest() {
+    let _serial = serial();
+    let words: Vec<u64> = (0..17).map(|k| va(0x1000) + k).collect();
+    let sixteen = "0x140001000, 0x140001001, 0x140001002, 0x140001003, 0x140001004, 0x140001005, 0x140001006, 0x140001007, 0x140001008, 0x140001009, 0x14000100a, 0x14000100b, 0x14000100c, 0x14000100d, 0x14000100e, 0x14000100f";
+    assert_eq!(
+        tls_line(&load(tls_list(&words))),
+        format!("tls:     17 callbacks [{sixteen}, ... 1 more]")
+    );
+    assert_eq!(
+        tls_line(&load(tls_list(&words[..16]))),
+        format!("tls:     16 callbacks [{sixteen}]")
+    );
+}
+
+/// The `tls:` line names each callback once, in slot order, and says how
+/// many are distinct.
+#[test]
+fn the_tls_line_names_each_callback_once() {
+    let _serial = serial();
+    let p = load(tls_list(&[va(0x1002), va(0x1000), va(0x1002)]));
+    assert_eq!(p.headers.tls_callbacks.len(), 3);
+    assert_eq!(
+        tls_line(&p),
+        "tls:     3 callbacks, 2 distinct [0x140001002, 0x140001000]"
+    );
+}
