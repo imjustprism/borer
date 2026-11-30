@@ -1333,3 +1333,27 @@ fn an_entangled_tls_entry_left_for_the_parser_stays_within_the_heap_bar() {
         p.headers.lenient
     );
 }
+
+/// A `/` row-name patch over a hidden TLS entry is undone before the entry
+/// is put back, so the file is given back as it was and its checksum summed
+/// over it.
+///
+/// The section table starts at 0x13e: the patch covers 0x13e..0x142 and the
+/// entry 0x140..0x148. Put back last, the patch zeroed 0x140 and 0x141 again.
+/// An independent sum of the file's words gives `0x1_a787`.
+#[test]
+fn a_row_patch_over_a_hidden_tls_entry_is_undone_first() {
+    let _serial = serial();
+    let b = short_optional_header_over("/1ABCDEF", 0xa6, int3_run());
+    assert_eq!(b.len(), 66_560);
+    let original = b.clone();
+    let p = load(b);
+    assert_eq!(&p.bytes[0x13e..0x148], &original[0x13e..0x148]);
+    assert!(p.bytes == original, "the file was not put back");
+    assert_eq!(p.headers.checksum, Some((0, 0x1_a787)));
+    assert!(
+        p.headers.lenient.iter().any(|w| w == TLS_HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}

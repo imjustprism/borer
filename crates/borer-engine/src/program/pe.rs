@@ -109,10 +109,15 @@ impl Patch {
 /// Puts back what [`loosen_pe`] and [`disarm`] changed and refreshes
 /// `checksum` when header bytes were temporarily rewritten during the parse.
 ///
-/// When only data directory entries were, each at an even file offset, the
-/// words of each are added back to the sum in turn ([`checksum_with`]; the
-/// sum does not depend on their order); else the restored file is summed
-/// again.
+/// It undoes in the reverse order of making: the patches, made last, first
+/// and in reverse, then the hidden entries. A patch saved what it saw, so one
+/// whose four bytes reach a hidden entry saved the entry's zeroes, and put
+/// back after the entry it would zero it again.
+///
+/// When only data directory entries were rewritten, each at an even file
+/// offset, the words of each are added back to the sum in turn
+/// ([`checksum_with`]; the sum does not depend on their order); else the
+/// restored file is summed again.
 ///
 /// # Arguments
 ///
@@ -126,14 +131,14 @@ pub(super) fn restore(
     disarmed: Disarmed,
     checksum: &mut Option<(u32, u32)>,
 ) {
+    for p in patches.iter().rev() {
+        if let Some(slot) = bytes.get_mut(p.at..p.at + 4) {
+            slot.copy_from_slice(&p.saved);
+        }
+    }
     for h in disarmed.hidden() {
         if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
             slot.copy_from_slice(&h.saved);
-        }
-    }
-    for p in patches {
-        if let Some(slot) = bytes.get_mut(p.at..p.at + 4) {
-            slot.copy_from_slice(&p.saved);
         }
     }
     let Some((_, computed)) = checksum else {
