@@ -156,6 +156,16 @@ pub(super) fn restore(
 /// is, else the one value in `1..=0xffff` congruent to their sum modulo
 /// `0xffff`. So the words put back join the sum taken without them, and the
 /// file is not summed a second time.
+///
+/// # Arguments
+///
+/// * `checksum` - The checksum taken while the bytes were zero.
+/// * `len` - The file's length in bytes.
+/// * `saved` - The bytes put back, starting at an even file offset.
+///
+/// # Returns
+///
+/// The checksum of the file holding `saved`.
 fn checksum_with(checksum: u32, len: usize, saved: &[u8]) -> u32 {
     let len = u32::try_from(len).unwrap_or(u32::MAX);
     let mut sum = checksum.wrapping_sub(len) & 0xffff;
@@ -512,6 +522,10 @@ impl<'a> ImportWalk<'a> {
     /// up to one whose name or address-table field is zero; each one's
     /// entries up to a zero word.
     ///
+    /// # Arguments
+    ///
+    /// * `visit` - Told each descriptor, entry and damage, in table order.
+    ///
     /// # Returns
     ///
     /// [`Walked::Refused`] once the descriptors and entries pass the limit,
@@ -568,6 +582,15 @@ impl<'a> ImportWalk<'a> {
 
     /// Walks one descriptor's entries, from file offset `table` with the
     /// first slot at virtual address `slot`, spending from `spent`.
+    ///
+    /// # Arguments
+    ///
+    /// * `d` - The descriptor, for the module its damage names.
+    /// * `table` - File offset of its first entry.
+    /// * `slot` - Virtual address of its first entry's slot.
+    /// * `spent` - Descriptors and entries the walk has visited, raised by
+    ///   each entry.
+    /// * `visit` - Told each entry and damage, in table order.
     ///
     /// # Returns
     ///
@@ -645,6 +668,10 @@ impl<'a> ImportWalk<'a> {
 
     /// Returns the descriptor `raw` states.
     ///
+    /// # Arguments
+    ///
+    /// * `raw` - The descriptor's bytes, [`Imports::descriptor_len`] of them.
+    ///
     /// # Returns
     ///
     /// `None` for the one that ends the list: its name or address-table
@@ -710,6 +737,12 @@ struct Damages {
 
 impl Damages {
     /// Records damage `d` that a walk of `kind`'s table met in `bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The table walked.
+    /// * `d` - The damage.
+    /// * `bytes` - The file, where the module's name is read.
     fn note(&mut self, kind: Imports, d: &Damage, bytes: &[u8]) {
         self.count += 1;
         if self.first.is_some() {
