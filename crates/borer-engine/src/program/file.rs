@@ -61,8 +61,7 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 /// # Arguments
 ///
 /// * `bytes` - The file image.
-/// * `hidden` - The data directory entries [`disarm`](super::pe::disarm)
-///   zeroed.
+/// * `loosened` - What [`loosen_pe`](super::pe::loosen_pe) changed.
 ///
 /// # Returns
 ///
@@ -74,10 +73,10 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 ///
 /// When a file whose magic names a format fails both parses, with what
 /// each said.
-pub(super) fn parse_object(
-    bytes: &[u8],
-    hidden: super::pe::Disarmed,
-) -> anyhow::Result<(goblin::Object<'_>, Option<String>)> {
+pub(super) fn parse_object<'b>(
+    bytes: &'b [u8],
+    loosened: &super::pe::Loosened,
+) -> anyhow::Result<(goblin::Object<'b>, Option<String>)> {
     use goblin::pe::options::{ParseMode, ParseOptions};
     if bytes.first_chunk::<2>() == Some(b"MZ") {
         let strict = ParseOptions::default().with_parse_imports(false);
@@ -90,7 +89,7 @@ pub(super) fn parse_object(
                 (pe, Some(strict_err.to_string()))
             }
         };
-        super::pe::give_back(&mut pe, bytes, hidden);
+        super::pe::give_back(&mut pe, bytes, loosened);
         return Ok((goblin::Object::PE(pe), why));
     }
     let strict_err = match caught(|| goblin::Object::parse(bytes))? {

@@ -28,8 +28,8 @@ pub use file::{
 };
 use file::{Take, magic_name, parse_object, read_program_bytes};
 use pe::{
-    SANE_MAX, arm64_pdata, directory_entry, disarm, loosen_pe, name_imports, pe_symbols, restore,
-    rva_to_va, sound_section_table, x64_pdata,
+    SANE_MAX, arm64_pdata, directory_entry, loosen_pe, name_imports, pe_symbols, rva_to_va,
+    sound_section_table, x64_pdata,
 };
 
 /// Container format of the loaded file.
@@ -1069,9 +1069,8 @@ impl Program {
             })?;
             return Ok(dump);
         }
-        let disarmed = disarm(&mut bytes);
-        let (patches, mut lenient) = loosen_pe(&mut bytes);
-        let (obj, strict) = parse_object(&bytes, disarmed).map_err(|e| {
+        let (loosened, mut lenient) = loosen_pe(&mut bytes);
+        let (obj, strict) = parse_object(&bytes, &loosened).map_err(|e| {
             match magic_name(&bytes) {
                 Some(kind) => anyhow!(
                     "the file starts like {kind} but its headers do not parse, even leniently: it is truncated or damaged ({} bytes; {e})",
@@ -1164,7 +1163,7 @@ impl Program {
                             fit.note_cut(rawoff + rawsz);
                         }
                         Some(Section {
-                            name: pe::section_name(pe, &bytes, &patches, idx, s, &mut names),
+                            name: pe::section_name(pe, &bytes, &loosened, idx, s, &mut names),
                             va: Va(va),
                             vsize,
                             file_off: FileOff(rawoff),
@@ -1197,7 +1196,7 @@ impl Program {
                     flat_fallback = true;
                 }
 
-                let tables = pe_symbols(pe, &bytes, disarmed, &sections, &mut names, &mut symbols);
+                let tables = pe_symbols(pe, &bytes, &loosened, &sections, &mut names, &mut symbols);
                 if arch == Arch::X86_64 {
                     let (found, registered, chunks) =
                         caught(|| x64_pdata(pe, &bytes, image_base, &sections)).unwrap_or_default();
@@ -1418,7 +1417,7 @@ impl Program {
             crate::isa::a32::Modes::default()
         };
         phases.mark("load headers+symbols");
-        restore(&mut bytes, &patches, disarmed, &mut headers.checksum);
+        loosened.restore(&mut bytes, &mut headers.checksum);
         let debug = crate::dwarf::read_budgeted(&sections, &unmapped, &bytes, &mut names);
         headers.lenient = lenient.into_iter().chain(debug.note()).collect();
         headers.dropped_sections = fit.dropped;

@@ -10,15 +10,20 @@ use crate::headers::{ImportName, ImportOrigins, OrdinalName};
 use crate::num::{from_usize, u16_le, u32_le, word_le};
 
 /// Loosens PE header fields the Windows loader ignores or goblin copies
-/// unboundedly, for the length of a parse.
+/// unboundedly, and hides the data directory entries goblin walks entry by
+/// entry ([`disarm`]), for the length of a parse.
 ///
 /// The loader never reads the DOS stub, where a linker leaves its Rich
 /// header, and reads at most sixteen data directories whatever
 /// `NumberOfRvaAndSizes` states; the parser refused a whole file for one
 /// flipped bit in the Rich header's `DanS` marker or a count of seventeen.
 /// Section names starting with `/` are also hidden from goblin's unbounded
-/// COFF string-table copy and resolved boundedly by [`section_name`];
-/// [`restore`] puts every patched byte back after the parse.
+/// COFF string-table copy and resolved boundedly by [`section_name`].
+///
+/// It checks, then changes: every range is decided and saved from the file
+/// as it is before any byte is written, so a range that meets another (a
+/// row name over a hidden entry) saves the file's own bytes, and
+/// [`Loosened::restore`] puts every one back after the parse.
 ///
 /// # Arguments
 ///
@@ -26,19 +31,52 @@ use crate::num::{from_usize, u16_le, u32_le, word_le};
 ///
 /// # Returns
 ///
-/// What was patched, in ascending file-offset order, and a note for each
-/// damaged header field.
-pub(super) fn loosen_pe(bytes: &mut [u8]) -> (Vec<Patch>, Vec<String>) {
+/// What was changed, and a note for each damaged header field.
+pub(super) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>) {
+    let (writes, notes) = loosening(bytes);
+    let entries = disarm(bytes);
+    let patches = writes
+        .iter()
+        .filter_map(|&(at, _)| {
+            let saved = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+            Some(Patch { at, saved })
+        })
+        .collect();
+    for (at, value) in writes {
+        if let Some(slot) = bytes.get_mut(at..at.saturating_add(4)) {
+            slot.copy_from_slice(&value);
+        }
+    }
+    for h in entries.iter().flatten().filter(|h| h.fate.zeroed()) {
+        if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
+            slot.fill(0);
+        }
+    }
+    (Loosened { patches, entries }, notes)
+}
+
+/// Returns the four-byte writes [`loosen_pe`] makes, decided on the file as
+/// it is, and a note for each damaged header field.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file.
+///
+/// # Returns
+///
+/// Each write's file offset and the bytes it puts there, in ascending
+/// offset order.
+fn loosening(bytes: &[u8]) -> (Vec<(usize, [u8; 4])>, Vec<String>) {
     /// The data directories a PE optional header has room for.
     const DIRECTORIES_MAX: u32 = 16;
     /// The Rich header's end marker.
     const RICH: [u8; 4] = *b"Rich";
     /// Bytes of the DOS header; the stub, and any Rich header, follow it.
     const DOS_HEADER: usize = 0x40;
-    let mut patches = Vec::new();
+    let mut writes = Vec::new();
     let mut notes = Vec::new();
     let Some(pe) = pe_signature(bytes) else {
-        return (patches, notes);
+        return (writes, notes);
     };
     let damaged = caught(|| goblin::pe::header::RichHeader::parse(bytes).is_err()).unwrap_or(true);
     if damaged
@@ -46,9 +84,8 @@ pub(super) fn loosen_pe(bytes: &mut [u8]) -> (Vec<Patch>, Vec<String>) {
             .get(DOS_HEADER..pe)
             .and_then(|stub| stub.windows(4).position(|w| w == RICH))
             .map(|k| DOS_HEADER + k)
-        && let Some(slot) = bytes.get_mut(at..at + 4)
     {
-        patches.push(Patch::zeroed(at, slot));
+        writes.push((at, [0; 4]));
         notes.push("the Rich header in the DOS stub is damaged; it is not read".to_owned());
     }
     let opt = pe + 24;
@@ -60,11 +97,8 @@ pub(super) fn loosen_pe(bytes: &mut [u8]) -> (Vec<Patch>, Vec<String>) {
     };
     if let Some(count_at) = count_at.filter(|&at| at + 4 <= table)
         && let Some(count) = u32_le(bytes, count_at).filter(|&c| c > DIRECTORIES_MAX)
-        && let Some(slot) = bytes.get_mut(count_at..count_at + 4)
     {
-        let saved = Patch::zeroed(count_at, slot);
-        slot.copy_from_slice(&DIRECTORIES_MAX.to_le_bytes());
-        patches.push(saved);
+        writes.push((count_at, DIRECTORIES_MAX.to_le_bytes()));
         notes.push(format!(
             "the header states {count} data directories; the loader reads {DIRECTORIES_MAX}"
         ));
@@ -73,83 +107,77 @@ pub(super) fn loosen_pe(bytes: &mut [u8]) -> (Vec<Patch>, Vec<String>) {
     let rows = count.min(bytes.len().saturating_sub(table) / SECTION_ROW);
     for i in 0..rows {
         let row_at = table + i * SECTION_ROW;
-        if bytes.get(row_at) == Some(&b'/')
-            && let Some(slot) = bytes.get_mut(row_at..row_at + 4)
-        {
-            patches.push(Patch::zeroed(row_at, slot));
+        if bytes.get(row_at) == Some(&b'/') && row_at + 4 <= bytes.len() {
+            writes.push((row_at, [0; 4]));
         }
     }
-    (patches, notes)
+    (writes, notes)
 }
 
 /// Four bytes of the file changed for the length of a parse.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Patch {
+struct Patch {
     /// File offset of the first byte.
-    pub(super) at: usize,
-    /// What the bytes held.
-    pub(super) saved: [u8; 4],
+    at: usize,
+    /// What the file held there before any change.
+    saved: [u8; 4],
 }
 
-impl Patch {
-    /// Saves four bytes and zeroes them.
+/// What [`loosen_pe`] changed in the file for the length of a parse, each
+/// range saved from the file as it was before any change, and what
+/// [`disarm`] decided for each data directory entry of [`HIDDEN`].
+#[must_use]
+#[derive(Debug)]
+pub(super) struct Loosened {
+    /// The four-byte patches, in ascending file-offset order.
+    patches: Vec<Patch>,
+    /// One per slot of [`HIDDEN`], in its order; `None` for a slot whose
+    /// entry the file leaves zero or does not reach.
+    entries: [Option<Entry>; HIDDEN.len()],
+}
+
+impl Loosened {
+    /// Returns the data directory entries zeroed for the parse, in slot
+    /// order.
+    fn hidden(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().flatten().filter(|h| h.fate.zeroed())
+    }
+
+    /// Puts back every byte [`loosen_pe`] changed and refreshes `checksum`,
+    /// which was taken over the changed bytes during the parse.
+    ///
+    /// Every range holds what the file held before any change, so they go
+    /// back in any order. When only data directory entries were zeroed, each
+    /// at an even file offset, the words of each are added back to the sum
+    /// in turn ([`checksum_with`]; the sum does not depend on their order);
+    /// else the restored file is summed again.
     ///
     /// # Arguments
     ///
-    /// * `at` - The bytes' file offset.
-    /// * `slot` - The four bytes, zeroed in place.
-    pub(super) fn zeroed(at: usize, slot: &mut [u8]) -> Patch {
-        let mut saved = [0u8; 4];
-        saved.copy_from_slice(slot);
-        slot.fill(0);
-        Patch { at, saved }
-    }
-}
-
-/// Puts back what [`loosen_pe`] and [`disarm`] changed and refreshes
-/// `checksum` when header bytes were temporarily rewritten during the parse.
-///
-/// It undoes in the reverse order of making: the patches, made last, first
-/// and in reverse, then the hidden entries. A patch saved what it saw, so one
-/// whose four bytes reach a hidden entry saved the entry's zeroes, and put
-/// back after the entry it would zero it again.
-///
-/// When only data directory entries were rewritten, each at an even file
-/// offset, the words of each are added back to the sum in turn
-/// ([`checksum_with`]; the sum does not depend on their order); else the
-/// restored file is summed again.
-///
-/// # Arguments
-///
-/// * `bytes` - The whole file.
-/// * `patches` - What [`loosen_pe`] changed.
-/// * `disarmed` - The data directory entries [`disarm`] zeroed.
-/// * `checksum` - Declared and computed PE checksum to refresh on restored bytes.
-pub(super) fn restore(
-    bytes: &mut [u8],
-    patches: &[Patch],
-    disarmed: Disarmed,
-    checksum: &mut Option<(u32, u32)>,
-) {
-    for p in patches.iter().rev() {
-        if let Some(slot) = bytes.get_mut(p.at..p.at + 4) {
-            slot.copy_from_slice(&p.saved);
+    /// * `bytes` - The whole file.
+    /// * `checksum` - Declared and computed PE checksum to refresh on
+    ///   restored bytes.
+    pub(super) fn restore(self, bytes: &mut [u8], checksum: &mut Option<(u32, u32)>) {
+        for p in &self.patches {
+            if let Some(slot) = bytes.get_mut(p.at..p.at.saturating_add(4)) {
+                slot.copy_from_slice(&p.saved);
+            }
         }
-    }
-    for h in disarmed.hidden() {
-        if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
-            slot.copy_from_slice(&h.saved);
+        for h in self.hidden() {
+            if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
+                slot.copy_from_slice(&h.saved);
+            }
         }
-    }
-    let Some((_, computed)) = checksum else {
-        return;
-    };
-    if patches.is_empty() && disarmed.hidden().all(|h| h.at % 2 == 0) {
-        for h in disarmed.hidden() {
-            *computed = checksum_with(*computed, bytes.len(), &h.saved);
+        let Some((_, computed)) = checksum else {
+            return;
+        };
+        if self.patches.is_empty() && self.hidden().all(|h| h.at % 2 == 0) {
+            for h in self.hidden() {
+                *computed = checksum_with(*computed, bytes.len(), &h.saved);
+            }
+        } else if let Some(sig) = pe_signature(bytes) {
+            *computed = crate::headers::pe_checksum(bytes, sig.saturating_add(88));
         }
-    } else if let Some(sig) = pe_signature(bytes) {
-        *computed = crate::headers::pe_checksum(bytes, sig.saturating_add(88));
     }
 }
 
@@ -1069,7 +1097,7 @@ pub(super) struct PeTables {
 ///
 /// * `pe` - The parsed PE image.
 /// * `bytes` - The file goblin parsed.
-/// * `hidden` - The data directory entries [`disarm`] zeroed.
+/// * `hidden` - What [`loosen_pe`] changed.
 /// * `sections` - borer's sections of the image, in declaration order.
 /// * `names` - Per-load name budget.
 /// * `symbols` - Output symbol table.
@@ -1080,7 +1108,7 @@ pub(super) struct PeTables {
 pub(super) fn pe_symbols(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
-    hidden: Disarmed,
+    hidden: &Loosened,
     sections: &[super::Section],
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
@@ -1358,47 +1386,55 @@ fn tls_slot(
 /// nowhere. No option turns either off.
 const HIDDEN: [(usize, &str); 2] = [(0, "export"), (9, "TLS")];
 
-/// One data directory entry zeroed for the length of a parse.
+/// What [`disarm`] decided for a data directory entry the file states.
 #[derive(Debug, Clone, Copy)]
-struct Hidden {
+enum Fate {
+    /// Zeroed for the length of the parse.
+    Hidden,
+    /// Left in place: it overlaps the headers it describes in a file whose
+    /// walks are cheap.
+    Kept,
+}
+
+impl Fate {
+    /// Tells whether the entry is zeroed for the parse.
+    fn zeroed(self) -> bool {
+        match self {
+            Fate::Hidden => true,
+            Fate::Kept => false,
+        }
+    }
+}
+
+/// A non-zero data directory entry of [`HIDDEN`], as the file states it.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
     /// Its slot.
     slot: usize,
     /// The noun its warning names its table by ([`HIDDEN`]).
     noun: &'static str,
     /// File offset of the entry.
     at: usize,
-    /// What the entry held.
+    /// What the entry holds in the file.
     saved: [u8; DIRECTORY_ENTRY],
     /// Whether the entry overlaps the headers it describes
-    /// ([`entangled`]), so that zeroing it changed what they state.
+    /// ([`entangled`]), so that zeroing it changes what they state.
     entangled: bool,
+    /// Whether it is zeroed for the parse.
+    fate: Fate,
 }
 
-/// The data directory entries zeroed for the length of a parse.
-#[must_use]
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Disarmed {
-    /// One per slot of [`HIDDEN`], in its order; `None` for a slot left as
-    /// the file states it.
-    entries: [Option<Hidden>; HIDDEN.len()],
-}
-
-impl Disarmed {
-    /// Returns the entries zeroed, in slot order.
-    fn hidden(&self) -> impl Iterator<Item = &Hidden> {
-        self.entries.iter().flatten()
-    }
-}
-
-/// Zeroes each data directory entry of [`HIDDEN`] a PE states, so the parser
-/// skips its table, unless the entry overlaps the headers it describes and
-/// the parser's walks are cheap.
+/// Decides, for each data directory entry of [`HIDDEN`] a PE states,
+/// whether it is zeroed for the parse.
+///
+/// A zeroed entry makes the parser skip its table; each is, unless it
+/// overlaps the headers it describes and the parser's walks are cheap.
 ///
 /// The parser walks those tables inside its parse ([`HIDDEN`]); borer reads
 /// them itself ([`pe_symbols`]) and never uses the parser's. The parsed
 /// header gets each entry back right after the parse ([`give_back`]), so it
 /// states what the file states, and the bytes once the load is done
-/// ([`restore`]); the computed checksum in
+/// ([`Loosened::restore`]); the computed checksum in
 /// [`Headers`](crate::headers::Headers) is taken over the zeroed bytes
 /// meanwhile.
 ///
@@ -1408,47 +1444,44 @@ impl Disarmed {
 /// reader sees the file's own bytes, unless the file is longer than
 /// [`ENTANGLED_LEN_MAX`] or the parser's walk of whatever tables the entries
 /// name could cost more than [`WALK_MAX`] ([`walk_cost`]); then it is hidden
-/// all the same, and [`pe_symbols`] says so. Every entry is decided on the
-/// file as it is before any is zeroed.
+/// all the same, and [`pe_symbols`] says so. An entry that overlaps nothing
+/// is hidden whatever the others are.
 ///
 /// # Arguments
 ///
-/// * `bytes` - The whole file, patched in place.
+/// * `bytes` - The whole file, as it is before any change.
 ///
 /// # Returns
 ///
-/// What was zeroed; nothing when the file states none of the entries.
-pub(super) fn disarm(bytes: &mut [u8]) -> Disarmed {
-    let mut d = Disarmed::default();
-    for (entry, &(slot, noun)) in d.entries.iter_mut().zip(&HIDDEN) {
+/// One per slot of [`HIDDEN`], `None` where the entry is zero or past the
+/// directories the header counts.
+fn disarm(bytes: &[u8]) -> [Option<Entry>; HIDDEN.len()] {
+    let mut entries = [None; HIDDEN.len()];
+    for (entry, &(slot, noun)) in entries.iter_mut().zip(&HIDDEN) {
         *entry = directory_entry(bytes, slot).and_then(|(at, _)| {
             let saved: [u8; DIRECTORY_ENTRY] = bytes
                 .get(at..at.checked_add(DIRECTORY_ENTRY)?)?
                 .try_into()
                 .ok()?;
-            (saved != [0; DIRECTORY_ENTRY]).then(|| Hidden {
+            (saved != [0; DIRECTORY_ENTRY]).then(|| Entry {
                 slot,
                 noun,
                 at,
                 saved,
                 entangled: entangled(bytes, at),
+                fate: Fate::Hidden,
             })
         });
     }
-    let cheap = d.hidden().any(|h| h.entangled)
+    let cheap = entries.iter().flatten().any(|h| h.entangled)
         && bytes.len() <= ENTANGLED_LEN_MAX
         && walk_cost(bytes) <= WALK_MAX;
-    for entry in &mut d.entries {
-        if cheap && entry.is_some_and(|h| h.entangled) {
-            *entry = None;
+    for h in entries.iter_mut().flatten() {
+        if cheap && h.entangled {
+            h.fate = Fate::Kept;
         }
     }
-    for h in d.hidden() {
-        if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
-            slot.fill(0);
-        }
-    }
-    d
+    entries
 }
 
 /// Longest file, in bytes (256 KiB), whose entangled data directory entries
@@ -1597,25 +1630,28 @@ fn walk_cost(bytes: &[u8]) -> u64 {
     from_usize(bytes.len()).saturating_mul(rows.saturating_add(from_usize(run)).saturating_add(1))
 }
 
-/// Puts each data directory entry [`disarm`] zeroed back into the parsed
-/// header, and into the section rows parsed over it.
+/// Puts each data directory entry of [`HIDDEN`] the file states back into
+/// the parsed header as the file states it, and into the section rows
+/// parsed over it.
 ///
-/// The header's entry holds what the file states and, beside it, the file
-/// offset just past the entry (the parser's own entries hold that offset
-/// relative to the optional header; nothing reads it). The parser reads the
-/// data directories `NumberOfRvaAndSizes` long whatever
-/// `SizeOfOptionalHeader` states, and the section table from where that size
-/// ends, so a short optional header puts an entry inside the section table:
-/// each row parsed over it gets its own bytes back.
+/// A hidden entry was zeroed for the parse, and a kept one may have met a
+/// row-name patch ([`loosen_pe`]), so both are given back. The header's
+/// entry holds what the file states and, beside it, the file offset just
+/// past the entry (the parser's own entries hold that offset relative to the
+/// optional header; nothing reads it). The parser reads the data directories
+/// `NumberOfRvaAndSizes` long whatever `SizeOfOptionalHeader` states, and
+/// the section table from where that size ends, so a short optional header
+/// puts an entry inside the section table: each row parsed over it gets its
+/// own bytes back.
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed image.
 /// * `bytes` - The file goblin parsed.
-/// * `d` - The entries zeroed.
-pub(super) fn give_back(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], d: Disarmed) {
+/// * `l` - What [`loosen_pe`] changed.
+pub(super) fn give_back(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], l: &Loosened) {
     let table = section_table(bytes);
-    for h in d.hidden() {
+    for h in l.entries.iter().flatten() {
         for (k, &b) in h.saved.iter().enumerate() {
             if let Some(rel) = table.and_then(|t| h.at.checked_add(k)?.checked_sub(t))
                 && let Some(row) = pe.sections.get_mut(rel / SECTION_ROW)
@@ -2026,7 +2062,7 @@ fn unwind_rva(
 ///
 /// * `pe` - The parsed PE object.
 /// * `bytes` - The file image (with `/` section headers zeroed by [`loosen_pe`]).
-/// * `patches` - Saved 4-byte patches from [`loosen_pe`], sorted by offset.
+/// * `loosened` - What [`loosen_pe`] changed, its patches sorted by offset.
 /// * `idx` - Index of `s` in `pe.sections`.
 /// * `s` - The parsed section row.
 /// * `names` - Per-load name budget.
@@ -2038,7 +2074,7 @@ fn unwind_rva(
 pub(super) fn section_name(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
-    patches: &[Patch],
+    loosened: &Loosened,
     idx: usize,
     s: &goblin::pe::section_table::SectionTable,
     names: &mut crate::text::Names,
@@ -2048,9 +2084,10 @@ pub(super) fn section_name(
         && let Some(row_at) = idx
             .checked_mul(SECTION_ROW)
             .and_then(|off| table.checked_add(off))
-        && let Ok(k) = patches.binary_search_by_key(&row_at, |p| p.at)
+        && let Ok(k) = loosened.patches.binary_search_by_key(&row_at, |p| p.at)
+        && let Some(p) = loosened.patches.get(k)
     {
-        raw[..4].copy_from_slice(&patches[k].saved);
+        raw[..4].copy_from_slice(&p.saved);
     }
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     let inline = &raw[..end];

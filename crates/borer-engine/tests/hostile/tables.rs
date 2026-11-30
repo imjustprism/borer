@@ -1357,3 +1357,50 @@ fn a_row_patch_over_a_hidden_tls_entry_is_undone_first() {
         p.headers.lenient
     );
 }
+
+/// A `/` row name whose bytes reach a hidden TLS entry keeps the name the
+/// file spells.
+///
+/// The row-name patch saved its bytes after the entry was zeroed, and the
+/// name read those zeroes: `/1` and `/4`.
+#[test]
+fn a_row_name_over_a_hidden_tls_entry_is_spelled_as_the_file_spells_it() {
+    let _serial = serial();
+    for name in ["/1ABCDEF", "/40"] {
+        let p = load(short_optional_header_over(name, 0xa6, int3_run()));
+        assert_eq!(p.sections[0].name, name);
+    }
+}
+
+/// A TLS entry left in place for the parser, whose address a row-name
+/// patch reaches, is read as the file states it, not as the patch left it.
+///
+/// The section table starts at 0x13d, so the patch over the row's name
+/// zeroes the low byte of the entry's address: 0x2040 read as 0x2000, a
+/// decoy directory naming another callback.
+#[test]
+fn a_kept_tls_entry_under_a_row_name_patch_reads_the_files_list() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x200];
+    put32(&mut rdata, 12, 0x40_2100);
+    put32(&mut rdata, 0x100, 0x40_1002);
+    put32(&mut rdata, 0x40 + 12, 0x40_2180);
+    put32(&mut rdata, 0x180, 0x40_1000);
+    let secs = [
+        Sec::sound("/1A@ \0\0\u{18}", 0x1000, text(), CODE),
+        Sec::sound(".rdata", RDATA, rdata, DATA),
+    ];
+    let mut b = pe32(&secs, &[]);
+    let opt = PE_AT + 24;
+    b.copy_within(opt + 224..opt + 224 + 80, opt + 0xa5);
+    put16(&mut b, PE_AT + 20, 0xa5);
+    put32(&mut b, opt + 92, 10);
+    assert_eq!(get32(&b, opt + 96 + 72), 0x2040);
+    let p = load(b);
+    assert_eq!(p.headers.tls_callbacks, [0x40_1000]);
+    assert!(
+        !p.headers.lenient.iter().any(|w| w == TLS_HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}
