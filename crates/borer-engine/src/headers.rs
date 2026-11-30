@@ -197,9 +197,10 @@ pub struct Headers {
     /// Linked libraries: PE import DLLs or ELF `DT_NEEDED` entries, in file order.
     pub libraries: Vec<String>,
     /// The PE import directory was not read because its descriptors and
-    /// entries reach this count, more than fit in the file or than any module
-    /// imports: a rewritten or shifted directory, whose every word read as an
-    /// import, or a list of empty descriptors.
+    /// entries reach this count, one past their limit: one per word of the
+    /// file and at most 65,536, more than any module imports. A rewritten or
+    /// shifted directory, whose every word read as an import, or a list of
+    /// empty descriptors.
     pub implausible_imports: Option<u64>,
     /// The PE export directory was not read because it claims this many
     /// entries, more than a sixteen-bit ordinal reaches: a damaged header.
@@ -539,9 +540,7 @@ impl Headers {
             ));
         }
         if let Some(n) = self.implausible_imports {
-            notes.push(format!(
-                "import table implausible ({n}+ entries, more than fit): not read"
-            ));
+            notes.push(crate::program::pe::refused("import table", n));
         }
         if let Some(n) = self.implausible_exports {
             notes.push(format!(

@@ -976,10 +976,12 @@ impl Program {
     /// as its zero-filled tail; when that leaves nothing and the header names
     /// an entry point, the whole file becomes one readable, writable,
     /// executable `<flat>` section and [`Program::flat_fallback`] is set. An
-    /// import or delay-load table whose descriptors and entries number more
-    /// than fit in the file, or an export table that claims more than an
-    /// ordinal reaches, is not read
-    /// ([`Headers::implausible_imports`], [`Headers::implausible_exports`]).
+    /// import table whose descriptors and entries pass their limit, one per
+    /// word of the file and at most 65,536, or an export table that claims
+    /// more than an ordinal reaches, is not read
+    /// ([`Headers::implausible_imports`], [`Headers::implausible_exports`]);
+    /// nor is a delay-load table past the same limit, named in a warning
+    /// ([`Headers::lenient`]).
     /// Imports record their IAT
     /// slot address, exports their entry; x64 exception-table entries whose
     /// unwind info is not chained, and ARM64 `.pdata` entries that are not

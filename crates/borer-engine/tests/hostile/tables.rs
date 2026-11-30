@@ -90,7 +90,9 @@ fn many_empty_import_descriptors_behind_many_rows_are_refused_within_the_bound()
     assert!(p.headers.libraries.is_empty());
     let summary = p.summary();
     assert!(
-        summary.contains("import table implausible (65537+ entries"),
+        summary.contains(
+            "import table implausible (65537+ descriptors and entries, past the limit of 65536, the most a table may name): not read"
+        ),
         "{summary}"
     );
 }
@@ -750,4 +752,37 @@ fn an_entangled_export_table_of_short_runs_behind_many_rows_is_hidden() {
     );
     entangle(&mut b);
     hidden_within_the_bound(b);
+}
+
+/// An import table refused for naming more descriptors and entries than the
+/// file has words says that limit.
+///
+/// Eight descriptors share one lookup table of 94 words in a file of 2,560
+/// bytes, 320 words.
+#[test]
+fn an_import_table_past_the_words_of_its_file_names_that_limit() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    for k in 0..8 {
+        descriptor(
+            &mut rdata,
+            20 * k,
+            RDATA + 0x100,
+            RDATA + 0xc0,
+            RDATA + 0x100,
+        );
+    }
+    rdata[0xc0..0xc6].copy_from_slice(b"X.dll\0");
+    for k in 0..94 {
+        put64(&mut rdata, 0x100 + 8 * k, BY_ORDINAL | 1);
+    }
+    let b = pe(&with_rdata(rdata), &[(IMPORT_DIR, RDATA, 180)]);
+    assert_eq!(b.len(), 2_560);
+    let summary = load(b).summary();
+    assert!(
+        summary.contains(
+            "import table implausible (321+ descriptors and entries, past the limit of 320, one per word the file holds): not read"
+        ),
+        "{summary}"
+    );
 }

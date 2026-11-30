@@ -1056,9 +1056,7 @@ pub(super) fn pe_symbols(
         let first = symbols.len();
         let delay = walk(Imports::Delay);
         if let Some(n) = read_imports(&delay, names, symbols, &mut tables, &mut damage) {
-            tables.notes.push(format!(
-                "the delay-load table names {n}+ entries, more than fit: not read"
-            ));
+            tables.notes.push(refused("delay-load table", n));
         }
         tables.delay_slots = symbols
             .get(first..)
@@ -1116,6 +1114,31 @@ fn libraries(
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// Returns the summary's note on an import or delay-load table refused
+/// whole: what the walk counted and the limit it passed.
+///
+/// # Arguments
+///
+/// * `table` - The table, as the note names it.
+/// * `reached` - The descriptors and entries counted when the walk stopped,
+///   one past its limit.
+///
+/// # Returns
+///
+/// The note, saying which limit applied: [`IMPORTS_MAX`] or one per word of
+/// the file, whichever is less.
+pub(crate) fn refused(table: &str, reached: u64) -> String {
+    let limit = reached.saturating_sub(1);
+    let why = if limit == IMPORTS_MAX {
+        "the most a table may name"
+    } else {
+        "one per word the file holds"
+    };
+    format!(
+        "{table} implausible ({reached}+ descriptors and entries, past the limit of {limit}, {why}): not read"
+    )
 }
 
 /// A data directory entry zeroed for the length of a parse.
