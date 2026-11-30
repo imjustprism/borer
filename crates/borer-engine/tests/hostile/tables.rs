@@ -918,3 +918,39 @@ fn a_hidden_export_entry_at_an_odd_offset_is_summed_again() {
     assert!(p.bytes == original, "the file was not put back");
     assert_eq!(p.headers.checksum, Some((0, 0xd1a9)));
 }
+
+/// An entangled export entry in a file just past the length an entry is
+/// left in place for is hidden.
+///
+/// The parser's walk would be quick: the file is zeroes but for its headers
+/// and one `ret`, so its runs are short, and its rows are two. The
+/// directory states as many functions and names as the file has bytes, which
+/// the parser reserves tables for, so the load must hold none.
+#[test]
+fn an_entangled_export_entry_in_a_long_file_is_hidden() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x4_0000];
+    let len = 0x400 + 0x200 + rdata.len();
+    let count = u32::try_from(len).expect("fits");
+    put32(&mut rdata, 20, count);
+    put32(&mut rdata, 24, count);
+    let mut code = vec![0u8; 0x200];
+    code[0] = 0xc3;
+    let secs = [
+        Sec::sound(".text", 0x1000, code, CODE),
+        Sec::sound(".rdata", RDATA, rdata, DATA),
+    ];
+    let mut b = pe(&secs, &[(EXPORT_DIR, RDATA, 40)]);
+    assert_eq!(b.len(), len);
+    entangle(&mut b);
+    let (p, extra) = measured(|| load(b));
+    assert!(
+        extra <= 8 * len,
+        "a {len}-byte file held {extra} bytes beyond it"
+    );
+    assert!(
+        p.headers.lenient.iter().any(|w| w == HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}

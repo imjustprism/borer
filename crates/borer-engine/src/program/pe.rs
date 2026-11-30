@@ -1212,10 +1212,10 @@ impl Disarmed {
 /// An entry inside the section table, or in bytes a section maps, is part of
 /// what the parser and the header readers read, and zeroed it would change
 /// their answers ([`entangled`]). Such an entry is left in place, so every
-/// reader sees the file's own bytes, unless the parser's walk of whatever
-/// table it names could cost more than [`EXPORT_WALK_MAX`]
-/// ([`export_walk_cost`]); then it is hidden all the same, and
-/// [`pe_symbols`] says so.
+/// reader sees the file's own bytes, unless the file is longer than
+/// [`ENTANGLED_LEN_MAX`] or the parser's walk of whatever table it names
+/// could cost more than [`EXPORT_WALK_MAX`] ([`export_walk_cost`]); then it
+/// is hidden all the same, and [`pe_symbols`] says so.
 ///
 /// # Arguments
 ///
@@ -1233,7 +1233,7 @@ pub(super) fn disarm_exports(bytes: &mut [u8]) -> Option<Disarmed> {
         return None;
     }
     let entangled = entangled(bytes, at);
-    if entangled && export_walk_cost(bytes) <= EXPORT_WALK_MAX {
+    if entangled && bytes.len() <= ENTANGLED_LEN_MAX && export_walk_cost(bytes) <= EXPORT_WALK_MAX {
         return None;
     }
     bytes.get_mut(at..end)?.fill(0);
@@ -1243,6 +1243,19 @@ pub(super) fn disarm_exports(bytes: &mut [u8]) -> Option<Disarmed> {
         entangled,
     })
 }
+
+/// Longest file, in bytes (256 KiB), whose entangled export entry is left in
+/// place for the parser ([`disarm_exports`]).
+///
+/// goblin 0.10.7 (`pe/export.rs`) reserves its tables at the counts the
+/// directory states, each limited only by the file's length: four bytes per
+/// name pointer, two per ordinal and eight per address entry, then about 88
+/// per export for the names it read, at most a quarter of the file's bytes.
+/// That is up to about 36 bytes per file byte, so a file under this cap can
+/// pass the 8 bytes of heap per file byte bar for the length of the parse;
+/// the cap holds that reservation to about 9 MiB. Every entangled file a test
+/// builds to keep its entry is a few kilobytes.
+const ENTANGLED_LEN_MAX: usize = 256 << 10;
 
 /// Most section-row checks and name bytes the parser's walk of an export
 /// table may cost before an entangled entry is hidden from it all the same
