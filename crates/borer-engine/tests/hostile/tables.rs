@@ -879,3 +879,42 @@ fn an_import_table_past_the_words_of_its_file_names_that_limit() {
         "{summary}"
     );
 }
+
+/// A hidden export entry whose words carry the checksum's sixteen-bit sum
+/// when added back gives the checksum of the file as it is.
+///
+/// An independent sum of the file's words with the entry zeroed is `0xd928`;
+/// the entry adds `0x2000` and `0x3000`, `0x1_2928`, folded `0x2929`, and
+/// the length `0xa00`.
+#[test]
+fn a_hidden_export_entry_that_carries_the_sum_is_summed_back() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    export_directory(&mut rdata, 0, RDATA, 1, 1);
+    let p = load(pe(&with_rdata(rdata), &[(EXPORT_DIR, RDATA, 0x3000)]));
+    assert_eq!(p.headers.checksum, Some((0, 0x3329)));
+}
+
+/// A hidden export entry at an odd file offset gives the checksum of the
+/// file as it is, the file summed again.
+///
+/// The headers sit one byte later than [`pe`] puts them; an independent sum
+/// of the file's words, those at even offsets inside the checksum field left
+/// out, is `0xc7a9`, and with the length `0xd1a9`.
+#[test]
+fn a_hidden_export_entry_at_an_odd_offset_is_summed_again() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    export_directory(&mut rdata, 0, RDATA, 1, 1);
+    let mut b = pe(&with_rdata(rdata), &[(EXPORT_DIR, RDATA, 0x100)]);
+    b.copy_within(PE_AT..0x300, PE_AT + 1);
+    put32(&mut b, 0x3c, u32::try_from(PE_AT + 1).expect("fits"));
+    let original = b.clone();
+    let p = load(b);
+    assert_eq!(
+        of_kind(&p, SymbolKind::Export),
+        [("Exp".to_owned(), va(0x1000))]
+    );
+    assert!(p.bytes == original, "the file was not put back");
+    assert_eq!(p.headers.checksum, Some((0, 0xd1a9)));
+}
