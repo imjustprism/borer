@@ -13,7 +13,10 @@
 //! The passes after the emitter rewrite that text as strings, so every
 //! driver that runs one ([`Traced::map`], which [`super::Passes::apply`]
 //! runs, and the cleanup rounds through [`Lines`]) carries the origins over
-//! the rewrite. The lines both texts begin and end with keep theirs; the
+//! the rewrite. A pass that reports which old line each of its lines was
+//! written from ([`LineMap`], [`Traced::map_lines`]) is carried through that
+//! map, a line it added standing for none; the other passes are diffed.
+//! The lines both texts begin and end with keep theirs; the
 //! lines between are matched by the shortest edit script
 //! ([`crate::text::edit_script`]), indentation aside. A line the script
 //! keeps keeps its origin. A label the script writes stands for the block
@@ -219,6 +222,34 @@ pub(super) fn spell(spelled: &mut Spelled, block: u64, out: &BlockOut) {
     }
 }
 
+/// For each line of a text a rewrite made, the line of the text before it
+/// that the rewrite wrote it from, from 0: `None` for a line it added.
+///
+/// A pass that knows its own lines reports this map, and the origins are
+/// carried through it exactly ([`Traced::map_lines`]) with no diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LineMap(pub(super) Vec<Option<usize>>);
+
+impl LineMap {
+    /// Returns the map of a rewrite that kept every line in its place and
+    /// added `n` lines before old line `at`.
+    ///
+    /// # Arguments
+    ///
+    /// * `old` - How many lines the text had.
+    /// * `at` - The old line the added lines go before, from 0.
+    /// * `n` - How many lines were added.
+    pub(super) fn inserted(old: usize, at: usize, n: usize) -> Self {
+        let kept = |r: Range<usize>| r.map(Some);
+        Self(
+            kept(0..at.min(old))
+                .chain(std::iter::repeat_n(None, n))
+                .chain(kept(at.min(old)..old))
+                .collect(),
+        )
+    }
+}
+
 /// The block each line of a function's text stands for, in the order
 /// [`str::lines`] reads them: the start address of the one block whose
 /// lifted code spells the line, or `None` when unknown.
@@ -333,6 +364,36 @@ impl Origins {
         let old: Vec<&str> = old.lines().collect();
         let new: Vec<&str> = new.lines().collect();
         self.stepped(&old, &new)
+    }
+
+    /// Returns the origins of the lines of a text a rewrite made of the
+    /// lines these are the origins of: a label stands for the block it
+    /// starts, and every other line takes the origin of the line the
+    /// rewrite's map names.
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The rewrite's own map of its lines.
+    /// * `text` - The text the rewrite made.
+    ///
+    /// # Returns
+    ///
+    /// One origin per line; every line is unknown when the map is not of
+    /// as many lines as `text`, which is a bug a debug build stops on.
+    fn through(&self, map: &LineMap, text: &str) -> Self {
+        let n = text.lines().count();
+        debug_assert_eq!(map.0.len(), n, "the map of another text");
+        if map.0.len() != n {
+            return Self::unknown(n);
+        }
+        let each = text
+            .lines()
+            .zip(&map.0)
+            .map(|(line, o)| match label_name(line) {
+                Some(name) => label_address(name),
+                None => o.and_then(|i| self.line(i)),
+            });
+        Self(each.collect())
     }
 
     /// Returns the origins of the lines a rewrite made of the lines these
@@ -538,6 +599,28 @@ impl Traced {
     #[must_use]
     pub(super) fn map_if(self, run: bool, rewrite: impl FnOnce(&str) -> String) -> Self {
         if run { self.map(rewrite) } else { self }
+    }
+
+    /// Returns the text a rewrite that reports its own lines makes of this
+    /// one when `run` holds, the origins carried through its map, else this
+    /// text.
+    ///
+    /// # Arguments
+    ///
+    /// * `run` - Whether the rewrite runs.
+    /// * `rewrite` - The rewrite, giving its text and its [`LineMap`].
+    #[must_use]
+    pub(super) fn map_lines(
+        self,
+        run: bool,
+        rewrite: impl FnOnce(&str) -> (String, LineMap),
+    ) -> Self {
+        if !run {
+            return self;
+        }
+        let (text, map) = rewrite(&self.text);
+        let origins = self.origins.map(|o| o.through(&map, &text));
+        Self { text, origins }
     }
 
     /// Returns the text a rewrite makes of this one, the origins carried
@@ -1008,6 +1091,56 @@ mod tests {
         let t = Traced::new("x = a1 + 4;\ny = x;\nreturn;\n".into(), start);
         let folded = t.map(|_| "y = a1 + 4;\nreturn;\n".into());
         assert_eq!(origins(&folded), [None, None]);
+    }
+
+    /// A label the layout pass keeps stands for the block it starts, though
+    /// its origin was unknown before the pass, as a label any rewrite
+    /// writes does; a line beside it whose origin was unknown stays so.
+    ///
+    /// # Panics
+    ///
+    /// When the label stands for no block or another line takes one.
+    #[test]
+    fn a_label_the_layout_pass_keeps_stands_for_its_block() {
+        let text = "// signature: uint32_t f(void *a1)\nL_20:\nx = *(uint32_t*)(a1 + 8);\n*(uint32_t*)(a1 + 0x10) = x;\nreturn *(uint32_t*)(a1 + 0x18);\n";
+        let start = Some(super::Origins(vec![
+            None,
+            None,
+            Some(0x10),
+            None,
+            Some(0x10),
+        ]));
+        let laid = Traced::new(text.into(), start).map_lines(true, super::super::apply_layouts);
+        assert_eq!(
+            origins(&laid),
+            [None, None, Some(0x20), Some(0x10), None, Some(0x10)],
+            "{}",
+            laid.text
+        );
+    }
+
+    /// The layout pass carries each line through its own map: a line whose
+    /// loads became fields keeps its block, and a layout line it inserts
+    /// takes none, though every line around it has one.
+    ///
+    /// # Panics
+    ///
+    /// When a rewritten line loses its block or a layout line takes one.
+    #[test]
+    fn a_layout_line_takes_no_block_and_its_fields_keep_theirs() {
+        let text = "// signature: uint32_t f(void *a1)\nx = *(uint32_t*)(a1 + 8);\n*(uint32_t*)(a1 + 0x10) = x;\nreturn *(uint32_t*)(a1 + 0x18);\n";
+        let known = Some(super::Origins(vec![Some(0x10); 4]));
+        let t = Traced::new(text.into(), known);
+        let laid = t.map_lines(true, super::super::apply_layouts);
+        assert!(laid.text.contains("x = a1->field_0x8;"), "{}", laid.text);
+        assert_eq!(
+            origins(&laid),
+            [Some(0x10), None, Some(0x10), Some(0x10), Some(0x10)],
+            "{}",
+            laid.text
+        );
+        let skipped = Traced::new(text.into(), None).map_lines(false, super::super::apply_layouts);
+        assert_eq!((skipped.text.as_str(), skipped.origins), (text, None));
     }
 
     /// Lines rewritten in place carry their origins over what changed

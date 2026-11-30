@@ -2,6 +2,7 @@
 //! the user applied to globals, and `this` rendered through them.
 
 use super::ctext::{Base, CTy};
+use super::origin::LineMap;
 use super::*;
 
 mod lower;
@@ -502,8 +503,10 @@ pub(super) fn offset_text(off: u64) -> String {
 ///
 /// # Returns
 ///
-/// The text with layouts applied.
-pub(super) fn apply_layouts(text: &str) -> String {
+/// The text with layouts applied, and the line of `text` each of its lines
+/// was rewritten from: every line keeps its place but the layout lines,
+/// which are new.
+pub(super) fn apply_layouts(text: &str) -> (String, LineMap) {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let mut seen: BTreeMap<&str, BTreeMap<i64, BTreeSet<&str>>> = BTreeMap::new();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -582,7 +585,7 @@ pub(super) fn apply_layouts(text: &str) -> String {
         renames.push(((*base).to_owned(), above, below));
     }
     if renames.is_empty() {
-        return text.to_owned();
+        return (text.to_owned(), LineMap::inserted(lines.len(), 0, 0));
     }
     for line in &mut lines {
         for (base, names, below) in &renames {
@@ -602,13 +605,11 @@ pub(super) fn apply_layouts(text: &str) -> String {
             *line = rename_typed_fields(line, base, below, " - ");
         }
     }
-    let at = header_len(&lines);
-    for (k, h) in headers.into_iter().enumerate() {
-        lines.insert(at + k, h);
-    }
+    let (at, old, new) = (header_len(&lines), lines.len(), headers.len());
+    lines.splice(at..at, headers);
     let mut out = lines.join("\n");
     out.push('\n');
-    out
+    (out, LineMap::inserted(old, at, new))
 }
 
 /// Counts assignments to identifiers in one trimmed line, including each
@@ -1263,7 +1264,7 @@ fn call_args_at(line: &str, open: usize, limit: usize) -> Option<Vec<&str>> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{api_typed, apply_layouts, rename_typed};
+    use super::{LineMap, api_typed, apply_layouts, rename_typed};
     use crate::analysis::decompile::interp::{End, Script};
     use crate::analysis::{Analysis, Overlay};
     use crate::program::{BinaryFormat, Program};
@@ -1292,7 +1293,7 @@ x += *(int32_t*)(a1 + 8) + *(uint64_t*)(a1 + 0x10) + *(uint64_t*)a1;
 return x;
 "
             );
-            let laid = apply_layouts(&text);
+            let (laid, _) = apply_layouts(&text);
             assert!(laid.contains("// layout a1:"), "{laid}");
             let pokes = [(0x5000, mem.clone())];
             let read = |t: &str| Script::read(&p, &a, &o, 0x1000, t).expect("reads");
@@ -1402,12 +1403,42 @@ return 0;
             "for (var1 = 64; var1 != 0x5e0; var1 += 72) {{
 {body}"
         );
-        assert_eq!(apply_layouts(&counted), counted);
+        assert_eq!(apply_layouts(&counted).0, counted);
         let once = format!(
             "var1 = a1;
 while (sub_1(var1) != 0) {{
 {body}"
         );
-        assert!(apply_layouts(&once).contains("// layout var1:"), "{once}");
+        assert!(apply_layouts(&once).0.contains("// layout var1:"), "{once}");
+    }
+
+    /// The layout pass reports each line it wrote from the line it
+    /// replaced, and its layout lines from none: they go under the header,
+    /// one per base, and every other line keeps its place.
+    #[test]
+    fn the_layout_pass_maps_each_line_to_the_line_it_rewrote() {
+        let text = "// signature: uint32_t f(void *a1, void *a2)\nuint32_t x;\n\nx = *(uint32_t*)(a1 + 8) + *(uint32_t*)(a2 + 8);\n*(uint32_t*)(a1 + 0x10) = *(uint32_t*)(a2 + 0x10);\nreturn x + *(uint32_t*)(a1 + 0x18) + *(uint32_t*)(a2 + 0x18);\n";
+        let (laid, map) = apply_layouts(text);
+        let lines: Vec<&str> = laid.lines().collect();
+        assert!(lines[1].starts_with("// layout a1:"), "{laid}");
+        assert!(lines[2].starts_with("// layout a2:"), "{laid}");
+        assert_eq!(lines[4], "", "{laid}");
+        assert_eq!(lines[5], "x = a1->field_0x8 + a2->field_0x8;", "{laid}");
+        let expected = [
+            Some(0),
+            None,
+            None,
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+        ];
+        assert_eq!(map, LineMap(expected.to_vec()), "{laid}");
+        let bare = "// signature: uint32_t f(void *a1)\nreturn a1;\n";
+        assert_eq!(
+            apply_layouts(bare),
+            (bare.to_owned(), LineMap(vec![Some(0), Some(1)]))
+        );
     }
 }

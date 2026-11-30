@@ -272,7 +272,7 @@ puts(\"a1->field_0x8\");
 var1 += *(uint16_t*)(a1 + 0x30) + *(uint32_t*)(a1 + 0x30);
 return var1;
 ";
-        let laid = apply_layouts(text);
+        let (laid, _) = apply_layouts(text);
         assert!(laid.contains("// layout a1: 0x0 u64, 0x8 u32"), "{laid}");
         assert!(laid.contains("a10->field_neg0x40"), "{laid}");
         assert!(laid.contains("g((&a1->field_0x18));"), "{laid}");
@@ -428,7 +428,7 @@ return a1->field_0x8;
 
 return *(uint32_t*)(a1 + 8) + *(uint32_t*)(a1 + 0x10) + *(uint32_t*)(a1 + 0x14);
 ";
-        let laid = apply_layouts(text);
+        let (laid, _) = apply_layouts(text);
         assert!(laid.contains("// layout a1:"), "{laid}");
         let lowered = unlaid(&lower_layouts(&laid));
         let pokes = [(0, vec![1u8; 0x20]), (0x1_0000_0000, vec![2u8; 0x20])];

@@ -4,13 +4,15 @@
 //! stated home, and one addressed through the frame pointer set before it
 //! keeps its offset from the canonical frame address.
 //!
-//! A line two blocks spell stands for none.
+//! A function whose registers became variables keeps each statement line
+//! on the block whose code spells it, and a line two blocks spell stands
+//! for none.
 
-use borer_engine::analysis::decompile::export::records::{Home, Record};
+use borer_engine::analysis::decompile::export::records::{Block, DefLine, Home, Record};
 use borer_engine::analysis::decompile::export::{Library, export, export_recorded};
 use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::Arch;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{common, raw};
 
@@ -62,6 +64,31 @@ fn recorded(arch: Arch, code: &[u8]) -> (String, Record) {
         .find(|r| r.entry == 0x401000)
         .expect("a record of the function");
     (text, r)
+}
+
+/// Returns the lines `from..=to` of a definition, each on `block`.
+///
+/// # Arguments
+///
+/// * `from` - The first line, from 1.
+/// * `to` - The last line.
+/// * `block` - The block's start.
+fn each_on(from: usize, to: usize, block: u64) -> BTreeMap<DefLine, u64> {
+    (from..=to).map(|l| (DefLine(l), block)).collect()
+}
+
+/// Returns one block, listed whole, with its instruction starts.
+///
+/// # Arguments
+///
+/// * `start` - The block's start.
+/// * `starts` - Its instruction starts.
+fn whole(start: u64, starts: &[u64]) -> BTreeMap<u64, Block> {
+    let b = Block {
+        starts: starts.to_vec(),
+        cut: false,
+    };
+    BTreeMap::from([(start, b)])
 }
 
 /// Returns the home of the variable `name` the record declares.
@@ -216,6 +243,53 @@ fn a_recorded_export_writes_the_plain_bytes_over_the_shared_fixture() {
         h.written
     );
     assert_eq!(h.head("t") + traced.as_str(), g.head("t") + plain.as_str());
+}
+
+/// 32-bit x86: a field copy whose loaded register became a variable keeps
+/// its four statement lines and its return on the one block.
+///
+/// The body is `var1 = ...;`, two stores of it, a field copy and
+/// `return a1;`, lines 5 to 9, all spelled by the block at 0x401000.
+#[test]
+fn x86_a_copy_through_a_variable_keeps_its_lines_on_its_block() {
+    let code = [
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+        0x8b, 0x48, 0x14, // ASM: mov ecx, [eax+0x14]
+        0x8b, 0x49, 0x04, // ASM: mov ecx, [ecx+4]
+        0x89, 0x48, 0x0c, // ASM: mov [eax+0xc], ecx
+        0x8b, 0x49, 0x0c, // ASM: mov ecx, [ecx+0xc]
+        0x89, 0x48, 0x30, // ASM: mov [eax+0x30], ecx
+        0x8b, 0x88, 0x84, 0x08, 0x00, 0x00, // ASM: mov ecx, [eax+0x884]
+        0x89, 0x88, 0x7c, 0x08, 0x00, 0x00, // ASM: mov [eax+0x87c], ecx
+        0xc3, // ASM: ret
+    ];
+    let (text, r) = recorded(Arch::X86, &code);
+    assert_eq!(r.lines, each_on(5, 9, 0x401000), "{text}");
+    let starts = [
+        0x401000, 0x401004, 0x401007, 0x40100a, 0x40100d, 0x401010, 0x401013, 0x401019, 0x40101f,
+    ];
+    assert_eq!(r.blocks, whole(0x401000, &starts), "{text}");
+}
+
+/// x86-64: two loads kept in `rax` and stored through `rdi` become two
+/// variables, and their five statement lines stay on the one block.
+///
+/// The body is `var1 = ...;`, its store, `var2 = ...;`, its store and
+/// `return var2;`, lines 6 to 10.
+#[test]
+fn x64_lines_whose_register_became_variables_keep_their_block() {
+    let code = [
+        0x48, 0x8b, 0x47, 0x28, // ASM: mov rax, [rdi+0x28]
+        0x48, 0x8b, 0x40, 0x08, // ASM: mov rax, [rax+8]
+        0x48, 0x89, 0x47, 0x18, // ASM: mov [rdi+0x18], rax
+        0x8b, 0x40, 0x14, // ASM: mov eax, [rax+0x14]
+        0x89, 0x47, 0x60, // ASM: mov [rdi+0x60], eax
+        0xc3, // ASM: ret
+    ];
+    let (text, r) = recorded(Arch::X86_64, &code);
+    assert_eq!(r.lines, each_on(6, 10, 0x401000), "{text}");
+    let starts = [0x401000, 0x401004, 0x401008, 0x40100c, 0x40100f, 0x401012];
+    assert_eq!(r.blocks, whole(0x401000, &starts), "{text}");
 }
 
 /// 32-bit x86: `return sub_401010(1);` is spelled by the call's block and
