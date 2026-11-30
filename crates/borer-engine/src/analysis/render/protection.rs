@@ -1815,7 +1815,7 @@ fn packing_marks(
     if !p.headers.tls_callbacks.is_empty() {
         weak.push(format!(
             "{} TLS callback(s), which run before the entry point",
-            p.headers.tls_callbacks.len()
+            p.headers.tls_count()
         ));
     }
     (strong, weak)

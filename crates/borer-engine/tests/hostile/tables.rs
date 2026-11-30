@@ -8,6 +8,8 @@
 //! the limit is refused whole, and an entry whose name maps nowhere keeps its
 //! own slot.
 
+use borer_engine::analysis::render::{protection_tsv, triage};
+use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::program::{Program, SymbolKind};
 use borer_engine::text::OUTSIDE_MAX;
 
@@ -1131,6 +1133,19 @@ fn a_tls_list_longer_than_the_files_words_is_cut_at_them() {
         tls_notes(&p),
         ["the TLS callback list runs past 4416 entries: the rest is not read"]
     );
+    tls_counted(&p, "at least 4416");
+}
+
+/// Checks that the protection report and the triage of `p` count its TLS
+/// callbacks as `count`.
+fn tls_counted(p: &Program, count: &str) {
+    let a = Analysis::compute(p);
+    let protection = protection_tsv(p, &a);
+    let line = format!("{count} TLS callback(s), which run before the entry point");
+    assert!(protection.contains(&line), "{protection}");
+    let spots = &triage(p, &a, &Overlay::default()).blind_spots;
+    let spot = format!("{count} TLS callbacks run before the entry point");
+    assert!(spots.iter().any(|s| s.starts_with(&spot)), "{spots:?}");
 }
 
 /// Returns a PE32+ image whose TLS callbacks are `words` words that fill
@@ -1175,6 +1190,7 @@ fn a_tls_list_out_of_the_image_keeps_its_first_64() {
             "the TLS callback list ends at slot 512 (0x140004000), which no section holds: only its first 64 callbacks are kept"
         ]
     );
+    tls_counted(&p, "at least 64");
 }
 
 /// A TLS callback list that runs on past its section's memory size, into

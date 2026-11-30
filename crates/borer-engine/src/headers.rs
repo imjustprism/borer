@@ -20,6 +20,18 @@ use crate::num::{from_usize, u16_le, u32_le};
 use crate::program::Section;
 use crate::text::Names;
 
+/// How much of a TLS callback list [`Headers::tls_callbacks`] holds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TlsList {
+    /// Every callback the list names, to its end or to the damage that
+    /// ends it.
+    #[default]
+    Whole,
+    /// Its first callbacks only: the list names more, past the most read or
+    /// kept, and the loader calls those too.
+    Cut,
+}
+
 /// A handler the x64 unwind tables register for one function.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExceptionHandler {
@@ -147,6 +159,9 @@ pub struct Headers {
     /// directory's `AddressOfIndex`, `None` when zero or below the image
     /// base.
     pub tls_index: Option<u64>,
+    /// Whether [`Headers::tls_callbacks`] holds the whole list or only its
+    /// first callbacks.
+    pub tls_list: TlsList,
     /// Whether an Authenticode certificate table is present (its signature
     /// is not verified); `None` for a format that has no such table.
     pub signed: Option<bool>,
@@ -436,6 +451,18 @@ impl Headers {
                 crate::authenticode::note(sig, hash.as_ref())
             },
         )
+    }
+
+    /// Returns how many TLS callbacks the image registers, as a summary
+    /// states it: the count of [`Headers::tls_callbacks`], or `at least`
+    /// that count when the list was cut ([`TlsList::Cut`]).
+    #[must_use]
+    pub fn tls_count(&self) -> String {
+        let n = self.tls_callbacks.len();
+        match self.tls_list {
+            TlsList::Whole => n.to_string(),
+            TlsList::Cut => format!("at least {n}"),
+        }
     }
 
     /// Renders the facts as summary lines; empty for a raw file.

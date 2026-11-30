@@ -1068,11 +1068,10 @@ pub(super) struct PeTables {
     /// Warnings for the summary: the delay-load table refused, the damage
     /// the walks met, where the TLS callback list stops early.
     pub(super) notes: Vec<String>,
-    /// The TLS callbacks, in slot order ([`read_tls`]).
-    pub(super) tls_callbacks: Vec<u64>,
-    /// The TLS directory's `AddressOfIndex`, `None` when zero or below the
-    /// image base.
-    pub(super) tls_index: Option<u64>,
+    /// What [`read_tls`] read of the TLS directory: the callbacks in slot
+    /// order, `AddressOfIndex` (`None` when zero or below the image base),
+    /// and whether the callbacks are the whole list.
+    pub(super) tls: (Vec<u64>, Option<u64>, crate::headers::TlsList),
 }
 
 /// Appends a PE's imports, named exports, ordinal-only exports and
@@ -1289,7 +1288,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
             word,
         )
     };
-    tables.tls_index = field(ADDRESS_OF_INDEX).filter(|&v| v != 0 && v >= layout.base);
+    tables.tls.1 = field(ADDRESS_OF_INDEX).filter(|&v| v != 0 && v >= layout.base);
     let Some(first) = field(ADDRESS_OF_CALLBACKS).filter(|&v| v != 0) else {
         return;
     };
@@ -1309,6 +1308,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
                 tables.notes.push(format!(
                     "the TLS callback list runs past {limit} entries: the rest is not read"
                 ));
+                tables.tls.2 = crate::headers::TlsList::Cut;
                 break limit;
             }
             Slot::Callback(_) => {
@@ -1322,6 +1322,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
             }
         };
         let cut = if k > TLS_DAMAGED_KEPT {
+            tables.tls.2 = crate::headers::TlsList::Cut;
             format!(": only its first {TLS_DAMAGED_KEPT} callbacks are kept")
         } else {
             String::new()
@@ -1333,7 +1334,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
     };
     let mut callbacks = Vec::with_capacity(keep);
     callbacks.extend((0..keep).filter_map(|k| slot(k).callback()));
-    tables.tls_callbacks = callbacks;
+    tables.tls.0 = callbacks;
 }
 
 impl Slot {

@@ -1216,8 +1216,7 @@ impl Program {
                     caught(|| crate::headers::from_pe(pe, &bytes, file_len, &sections, ranges))
                         .unwrap_or_default();
                 headers.libraries = tables.libraries;
-                headers.tls_callbacks = tables.tls_callbacks;
-                headers.tls_index = tables.tls_index;
+                (headers.tls_callbacks, headers.tls_index, headers.tls_list) = tables.tls;
                 headers.exception_handlers = exception_handlers;
                 headers.chained_chunks = chained_chunks;
                 headers.delay_imports = tables.delay_slots;

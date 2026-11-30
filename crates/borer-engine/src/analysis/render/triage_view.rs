@@ -717,7 +717,8 @@ fn blind_spots(p: &Program, a: &Analysis, o: &Overlay, packing: &Packing) -> Vec
     let tls = p.headers.tls_callbacks.len();
     if tls > 0 {
         spots.push(format!(
-            "{tls} TLS callback{} run before the entry point: emulation from the entry (unpack, emulate/<entry>) skips {}",
+            "{} TLS callback{} run before the entry point: emulation from the entry (unpack, emulate/<entry>) skips {}",
+            p.headers.tls_count(),
             plural(tls),
             if tls == 1 { "it" } else { "them" }
         ));
