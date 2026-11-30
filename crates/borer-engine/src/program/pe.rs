@@ -1068,10 +1068,34 @@ pub(super) struct PeTables {
     /// Warnings for the summary: the delay-load table refused, the damage
     /// the walks met, where the TLS callback list stops early.
     pub(super) notes: Vec<String>,
-    /// What [`read_tls`] read of the TLS directory: the callbacks in slot
-    /// order, `AddressOfIndex` (`None` when zero or below the image base),
-    /// and whether the callbacks are the whole list.
-    pub(super) tls: (Vec<u64>, Option<u64>, crate::headers::TlsList),
+    /// What [`read_tls`] read of the TLS directory.
+    pub(super) tls: Tls,
+}
+
+/// What [`read_tls`] read of a PE's TLS directory: the callbacks travel with
+/// whether they are the whole list, so no reader counts them without it.
+#[derive(Debug, Default)]
+pub(super) struct Tls {
+    /// The callbacks, in slot order.
+    callbacks: Vec<u64>,
+    /// Whether `callbacks` is the whole list or only its first callbacks.
+    list: crate::headers::TlsList,
+    /// `AddressOfIndex`, `None` when zero or below the image base.
+    index: Option<u64>,
+}
+
+impl Tls {
+    /// Moves what was read into the header facts `h`.
+    ///
+    /// # Arguments
+    ///
+    /// * `h` - The header facts the callbacks, their cut state and the
+    ///   index go to.
+    pub(super) fn fill(self, h: &mut crate::headers::Headers) {
+        h.tls_callbacks = self.callbacks;
+        h.tls_list = self.list;
+        h.tls_index = self.index;
+    }
 }
 
 /// Appends a PE's imports, named exports, ordinal-only exports and
@@ -1288,7 +1312,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
             word,
         )
     };
-    tables.tls.1 = field(ADDRESS_OF_INDEX).filter(|&v| v != 0 && v >= layout.base);
+    tables.tls.index = field(ADDRESS_OF_INDEX).filter(|&v| v != 0 && v >= layout.base);
     let Some(first) = field(ADDRESS_OF_CALLBACKS).filter(|&v| v != 0) else {
         return;
     };
@@ -1308,7 +1332,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
                 tables.notes.push(format!(
                     "the TLS callback list runs past {limit} entries: the rest is not read"
                 ));
-                tables.tls.2 = crate::headers::TlsList::Cut;
+                tables.tls.list = crate::headers::TlsList::Cut;
                 break limit;
             }
             Slot::Callback(_) => {
@@ -1322,7 +1346,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
             }
         };
         let cut = if k > TLS_DAMAGED_KEPT {
-            tables.tls.2 = crate::headers::TlsList::Cut;
+            tables.tls.list = crate::headers::TlsList::Cut;
             format!(": only its first {TLS_DAMAGED_KEPT} callbacks are kept")
         } else {
             String::new()
@@ -1334,7 +1358,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
     };
     let mut callbacks = Vec::with_capacity(keep);
     callbacks.extend((0..keep).filter_map(|k| slot(k).callback()));
-    tables.tls.0 = callbacks;
+    tables.tls.callbacks = callbacks;
 }
 
 impl Slot {

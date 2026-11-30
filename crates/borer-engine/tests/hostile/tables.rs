@@ -1245,7 +1245,7 @@ fn many_tls_callbacks_behind_many_rows_load_within_the_bound() {
     );
     assert_eq!(
         tls_line(&p),
-        "tls:     65536 callbacks, 1 distinct [0x140002000]"
+        "tls:     at least 65536 callbacks, 1 distinct [0x140002000]"
     );
 }
 

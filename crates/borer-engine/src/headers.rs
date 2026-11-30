@@ -466,7 +466,7 @@ impl Headers {
     }
 
     /// Writes the `tls:` line of [`Headers::render`] to `out`: the callbacks
-    /// counted, then at most sixteen distinct ones in slot order, saying how
+    /// counted ([`Headers::tls_count`]), then at most sixteen distinct ones in slot order, saying how
     /// many are distinct when some repeat; nothing when there are none.
     ///
     /// # Arguments
@@ -492,7 +492,7 @@ impl Headers {
             let _ = writeln!(
                 out,
                 "tls:     {} callbacks{repeats} [{}]",
-                self.tls_callbacks.len(),
+                self.tls_count(),
                 first_of(shown, seen.len(), TLS_SHOWN, |c| format!("{c:#x}"))
             );
         }
