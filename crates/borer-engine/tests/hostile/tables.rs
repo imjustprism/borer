@@ -334,3 +334,99 @@ fn a_hidden_export_directory_is_listed_and_given_back() {
     assert!(p.bytes == original, "the file was not put back");
     assert_eq!(p.headers.checksum, Some((0, 0x1_0428)));
 }
+
+/// Descriptors in the tables that name one long module.
+const NAMING: usize = 65_536;
+
+/// Bytes of a module name read whole: the most a name is read as.
+const MODULE: usize = 1_032;
+
+/// Returns an image of [`NAMING`] descriptors naming one run of text.
+///
+/// `.rdata` holds `run` bytes of U+10000 from 0, a zero word after them,
+/// and from the next word the descriptors, descriptor `k` naming the module
+/// at `name(k)` and the zero word as both its tables, with the import
+/// directory over them.
+fn naming_one_run(run: usize, name: impl Fn(usize) -> u32) -> Vec<u8> {
+    let zero = run.next_multiple_of(8);
+    let first = zero + 8;
+    let mut rdata = vec![0u8; first + (NAMING + 1) * 20];
+    for at in (0..run).step_by(4) {
+        rdata[at..at + 4].copy_from_slice("\u{10000}".as_bytes());
+    }
+    let rva = |off: usize| RDATA + u32::try_from(off).expect("fits");
+    for k in 0..NAMING {
+        descriptor(&mut rdata, first + 20 * k, rva(zero), name(k), rva(zero));
+    }
+    let size = u32::try_from(NAMING * 20).expect("fits");
+    pe(&with_rdata(rdata), &[(IMPORT_DIR, rva(first), size)])
+}
+
+/// Loads `bytes` under [`measured`] and checks the load held at most eight
+/// bytes of heap per file byte beyond the file.
+fn within_the_heap_bar(bytes: Vec<u8>) -> Program {
+    let len = bytes.len();
+    let (p, extra) = measured(|| load(bytes));
+    assert!(
+        extra <= 8 * len,
+        "a {len}-byte file held {extra} bytes beyond it"
+    );
+    p
+}
+
+/// [`NAMING`] descriptors naming one module of [`MODULE`] bytes load within
+/// the heap bar, the module listed once.
+///
+/// Each descriptor's module was copied whole into the list of libraries,
+/// outside the name budget, and the copies were merged only after the walk.
+#[test]
+fn descriptors_naming_one_long_module_load_within_the_heap_bar() {
+    let _serial = serial();
+    let p = within_the_heap_bar(naming_one_run(MODULE, |_| RDATA));
+    assert_eq!(p.headers.implausible_imports, None);
+    assert_eq!(p.headers.libraries.len(), 1);
+}
+
+/// [`NAMING`] descriptors naming places four bytes apart in one long run of
+/// text load within the heap bar: each place is read once, through the
+/// name budget.
+#[test]
+fn descriptors_naming_places_in_one_long_run_load_within_the_heap_bar() {
+    let _serial = serial();
+    let bytes = naming_one_run(4 * NAMING + MODULE, |k| {
+        RDATA + u32::try_from(4 * k).expect("fits")
+    });
+    let p = within_the_heap_bar(bytes);
+    assert_eq!(p.headers.implausible_imports, None);
+    assert_eq!(p.headers.libraries.len(), 1);
+}
+
+/// One module name at two places is one library, spelled as the file
+/// spells it.
+#[test]
+fn one_module_name_at_two_places_is_one_library() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    descriptor(&mut rdata, 0, RDATA + 0x100, RDATA + 0xa0, RDATA + 0x100);
+    descriptor(&mut rdata, 20, RDATA + 0x100, RDATA + 0xc0, RDATA + 0x100);
+    rdata[0xa0..0xa6].copy_from_slice(b"X.dll\0");
+    rdata[0xc0..0xc6].copy_from_slice(b"X.dll\0");
+    let p = load(pe(&with_rdata(rdata), &[(IMPORT_DIR, RDATA, 60)]));
+    assert_eq!(p.headers.libraries, ["X.dll"]);
+}
+
+/// The libraries of a sound import table are listed in byte order, each
+/// once, whatever order the descriptors name them in.
+#[test]
+fn libraries_are_listed_in_byte_order() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x400];
+    for (k, name) in [b"c.dll\0", b"A.dll\0", b"b.dll\0"].into_iter().enumerate() {
+        let at = 0xa0 + 0x10 * k;
+        let rva = RDATA + u32::try_from(at).expect("fits");
+        descriptor(&mut rdata, 20 * k, RDATA + 0x100, rva, RDATA + 0x100);
+        rdata[at..at + 6].copy_from_slice(name);
+    }
+    let p = load(pe(&with_rdata(rdata), &[(IMPORT_DIR, RDATA, 80)]));
+    assert_eq!(p.headers.libraries, ["A.dll", "b.dll", "c.dll"]);
+}

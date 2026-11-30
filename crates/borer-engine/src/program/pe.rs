@@ -323,15 +323,42 @@ pub(crate) fn rva_to_va(image_base: u64, rva: u32) -> Option<u64> {
 /// The name's head, invalid UTF-8 replaced; `None` when the offset is past
 /// the end of the file or the name is empty.
 pub(super) fn c_name(bytes: &[u8], at: usize) -> Option<String> {
+    name_text(name_bytes(bytes, at)?)
+}
+
+/// Returns the name `raw` spells, cut to its [`head`](crate::text::head).
+///
+/// # Arguments
+///
+/// * `raw` - The name's bytes, as [`name_bytes`] reads them.
+///
+/// # Returns
+///
+/// The head, invalid UTF-8 replaced; `None` when `raw` is empty.
+fn name_text(raw: &[u8]) -> Option<String> {
+    (!raw.is_empty()).then(|| crate::text::head(&String::from_utf8_lossy(raw)).to_owned())
+}
+
+/// Returns the bytes [`c_name`] reads at a file offset: up to the first NUL,
+/// at most enough for [`crate::text::OUTSIDE_MAX`] + 2 four-byte UTF-8
+/// scalars, borrowed from the file.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file.
+/// * `at` - The offset of the name's first byte.
+///
+/// # Returns
+///
+/// The bytes, empty for an empty name; `None` when the offset is past the
+/// end of the file.
+fn name_bytes(bytes: &[u8], at: usize) -> Option<&[u8]> {
     /// Bytes covering [`crate::text::OUTSIDE_MAX`] + 2 four-byte UTF-8 scalars.
     const NAME_MAX: usize = (crate::text::OUTSIDE_MAX + 2) * 4;
     let rest = bytes.get(at..)?;
-    let len = rest
-        .iter()
-        .take(NAME_MAX)
-        .position(|&b| b == 0)
-        .unwrap_or(rest.len().min(NAME_MAX));
-    (len > 0).then(|| crate::text::head(&String::from_utf8_lossy(&rest[..len])).to_owned())
+    let window = rest.get(..NAME_MAX).unwrap_or(rest);
+    let len = window.iter().position(|&b| b == 0).unwrap_or(window.len());
+    window.get(..len)
 }
 
 /// Which of a PE's two import directories a walk reads.
@@ -732,8 +759,8 @@ impl Damages {
 /// * `walk` - The directory's walk.
 /// * `names` - The load's name budget.
 /// * `symbols` - The symbol table, appended to.
-/// * `tables` - Receives the marks and, from the import directory, each
-///   module read.
+/// * `tables` - Receives the marks and, from the import directory, where
+///   each module's name is.
 /// * `damage` - Receives the damage the walk met.
 ///
 /// # Returns
@@ -753,11 +780,11 @@ fn read_imports(
     let mut module = (String::new(), false);
     walk.walk(&mut |step| match step {
         Step::Module(at) => {
-            let read = at.map(|o| c_name(bytes, o).unwrap_or_default());
             match walk.kind {
-                Imports::Load => tables.libraries.push(read.clone().unwrap_or_default()),
+                Imports::Load => tables.modules.push(at),
                 Imports::Delay => {}
             }
+            let read = at.map(|o| c_name(bytes, o).unwrap_or_default());
             module = read.map_or_else(
                 || ("(unnamed)".to_owned(), true),
                 |name| {
@@ -971,9 +998,12 @@ pub(super) struct PeTables {
     /// [`EXPORTS_MAX`] and the table was refused.
     pub(super) refused_exports: Option<u32>,
     /// The modules of the import descriptors read, sorted, each once, as the
-    /// file spells them: the empty string for one whose name is empty or
-    /// reads nowhere.
+    /// file spells them and taken through the name budget: the empty string
+    /// for one whose name is empty or reads nowhere.
     pub(super) libraries: Vec<String>,
+    /// File offset of each import descriptor's module name, in table order;
+    /// `None` for one that maps nowhere. [`libraries()`] reads them.
+    modules: Vec<Option<usize>>,
     /// Warnings for the summary: the delay-load table refused, the damage
     /// the walks met.
     pub(super) notes: Vec<String>,
@@ -985,7 +1015,8 @@ pub(super) struct PeTables {
 /// The import and delay-load tables are walked through one sorted index of
 /// `sections` ([`Layout`]) against their limit ([`ImportWalk`]); a table past
 /// it is refused whole, and a refused import table skips the delay-load one.
-/// The export table is read through the same index ([`read_exports`]).
+/// The export table is read through the same index ([`read_exports`]), and
+/// the modules' names last, each place once ([`libraries()`]).
 ///
 /// # Arguments
 ///
@@ -1033,10 +1064,48 @@ pub(super) fn pe_symbols(
             .collect();
         tables.delay_slots.sort_unstable();
     }
-    tables.libraries.sort_unstable();
-    tables.libraries.dedup();
+    tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(damage.line());
     tables
+}
+
+/// Returns the modules of the import descriptors whose names lie at
+/// `modules`, sorted, each once, every distinct name read once through the
+/// budget.
+///
+/// Each place's name is read once as the bytes it spans, borrowed from the
+/// file, and those are sorted and merged before any is taken: many
+/// descriptors naming one name, at one place or many, cost one take, and
+/// distinct names each cost one the budget bounds.
+///
+/// # Arguments
+///
+/// * `bytes` - The file.
+/// * `modules` - File offset of each module's name, `None` for one that maps
+///   nowhere.
+/// * `names` - The load's name budget.
+///
+/// # Returns
+///
+/// The names, the empty string for one that is empty or maps nowhere.
+fn libraries(
+    bytes: &[u8],
+    modules: &[Option<usize>],
+    names: &mut crate::text::Names,
+) -> Vec<String> {
+    let mut raw: Vec<&[u8]> = modules
+        .iter()
+        .map(|at| at.and_then(|o| name_bytes(bytes, o)).unwrap_or_default())
+        .collect();
+    raw.sort_unstable();
+    raw.dedup();
+    let mut out: Vec<String> = raw
+        .into_iter()
+        .map(|r| names.take(&name_text(r).unwrap_or_default()))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// A data directory entry zeroed for the length of a parse.

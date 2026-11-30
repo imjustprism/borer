@@ -1213,7 +1213,7 @@ impl Program {
                 headers =
                     caught(|| crate::headers::from_pe(pe, &bytes, file_len, &sections, ranges))
                         .unwrap_or_default();
-                headers.libraries = tables.libraries.iter().map(|l| names.take(l)).collect();
+                headers.libraries = tables.libraries;
                 headers.exception_handlers = exception_handlers;
                 headers.chained_chunks = chained_chunks;
                 headers.delay_imports = tables.delay_slots;
