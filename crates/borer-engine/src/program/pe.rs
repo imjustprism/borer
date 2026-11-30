@@ -1626,7 +1626,8 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 /// parsed over it.
 ///
 /// A hidden entry was zeroed for the parse, and a kept one may have met a
-/// row-name patch ([`loosen_pe`]), so both are given back. The header's
+/// row-name patch ([`loosen_pe`]), so both are given back. The TLS list the
+/// parser read for a kept entry is dropped: borer reads its own ([`read_tls`]). The header's
 /// entry holds what the file states and, beside it, the file offset just
 /// past the entry (the parser's own entries hold that offset relative to the
 /// optional header; nothing reads it). The parser reads the data directories
@@ -1641,6 +1642,7 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 /// * `bytes` - The file goblin parsed.
 /// * `l` - What [`loosen_pe`] changed.
 pub(super) fn give_back(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], l: &Loosened) {
+    pe.tls_data = None;
     let table = section_table(bytes);
     for h in l.entries.iter().flatten() {
         for (k, &b) in h.saved.iter().enumerate() {
