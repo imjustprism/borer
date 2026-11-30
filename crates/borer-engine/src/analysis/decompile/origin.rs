@@ -19,10 +19,12 @@
 //! keeps keeps its origin. A label the script writes stands for the block
 //! it starts. Another line it writes takes the origin of the one line it
 //! deleted with the same text (a moved line); one whose text two deleted
-//! lines spell takes none; one that replaced exactly one line that is no
-//! label, keeping its tokens apart from its identifiers and numbers
-//! ([`shape`]), takes that line's (the pass renamed, renumbered or
-//! dropped a cast in place); every other written line takes none. A script
+//! lines spell takes none. In a run that replaced as many lines as it
+//! wrote, none of them a label, the i-th line written takes the origin of
+//! the i-th deleted when it keeps that line's tokens apart from its
+//! identifiers and numbers ([`shape`]) and, in a run of two or more, its
+//! literals in order ([`in_place`]): the pass renamed, renumbered or
+//! dropped a cast in place. Every other written line takes none. A script
 //! longer than [`EDITS_MAX`] steps or [`WORK_MAX`] comparisons, a span of changed lines
 //! too long for those, and a rewrite after the caller's cancel flag was
 //! raised leave the changed lines unknown. A span whose old lines are all
@@ -42,6 +44,7 @@ use std::sync::Arc;
 
 use super::decompile_with;
 use super::finish::{finished_traced, named_from};
+use super::lexer::{Lex, lex};
 use super::lift::BlockOut;
 use super::line::{label_address, label_name};
 use crate::analysis::{Analysis, Overlay, decompiled_kept};
@@ -166,6 +169,37 @@ fn cast_len(rest: &str) -> Option<usize> {
         && !KEYWORDS.contains(&ty)
         && after.starts_with(|c: char| w(c) || c == '('))
     .then(|| close.saturating_add(2))
+}
+
+/// Tells whether `new` is `old` rewritten in place, as one of a run of
+/// `run` lines a rewrite replaced one for one.
+///
+/// A lone line keeps its place between unchanged lines, so its [`shape`]
+/// is enough; inside a longer run nothing but its content ties it to its
+/// partner, so its literals ([`Lex::Number`], [`Lex::Literal`]) must also
+/// read the same, in order: a rename, a renumbering or a cast keeps them.
+///
+/// # Arguments
+///
+/// * `old` - The deleted line.
+/// * `new` - The written line in its place.
+/// * `run` - How many lines the run replaced.
+fn in_place(old: &str, new: &str, run: usize) -> bool {
+    shape(old) == shape(new) && (run < 2 || literals(old) == literals(new))
+}
+
+/// Returns the text of each number and each string or character literal
+/// of a line, in order.
+///
+/// # Arguments
+///
+/// * `line` - The line.
+fn literals(line: &str) -> Vec<&str> {
+    lex(line)
+        .into_iter()
+        .filter(|t| matches!(t.lex, Lex::Number | Lex::Literal))
+        .filter_map(|t| line.get(t.at..t.end))
+        .collect()
 }
 
 /// Records the statement texts one block's lift spells ([`Spelled`]).
@@ -394,16 +428,21 @@ impl Origins {
                 }
                 i += 1;
             }
-            let was = (cx - hx == 1 && cy - hy == 1)
-                .then(|| a.get(hx).copied())
-                .flatten()
-                .filter(|l| label_name(l).is_none());
-            for &line in b.iter().take(cy).skip(hy) {
+            let (cut, put) = (
+                a.get(hx..cx).unwrap_or_default(),
+                b.get(hy..cy).unwrap_or_default(),
+            );
+            let paired =
+                cut.len() == put.len() && cut.iter().chain(put).all(|l| label_name(l).is_none());
+            for (k, &line) in put.iter().enumerate() {
                 out.push(match (label_name(line), deleted.get(line)) {
                     (Some(name), _) => label_address(name),
                     (None, Some(Some(j))) => at(*j),
                     (None, Some(None)) => None,
-                    (None, None) => was.filter(|w| shape(w) == shape(line)).and(at(hx)),
+                    (None, None) => cut
+                        .get(k)
+                        .filter(|&&w| paired && in_place(w, line, cut.len()))
+                        .and_then(|_| at(hx + k)),
                 });
             }
             x = cx;
@@ -899,6 +938,76 @@ mod tests {
         let case = Traced::new("L_10:\ncase 3: goto L_20;\n".into(), known(2));
         let ret = case.map(|_| "L_10:\ncase 3: return eax;\n".into());
         assert_eq!(origins(&ret), [Some(0x10), None]);
+    }
+
+    /// A run of lines a pass rewrote in place, renaming its registers into
+    /// variables, keeps each line's origin: the i-th written line pairs
+    /// with the i-th deleted one, keeping its shape and its literals.
+    ///
+    /// # Panics
+    ///
+    /// When a renamed line loses its origin.
+    #[test]
+    fn a_run_of_lines_renamed_in_place_keeps_their_origins() {
+        let start = Some(super::Origins(vec![
+            Some(0x10),
+            Some(0x10),
+            Some(0x20),
+            Some(0x20),
+        ]));
+        let t = Traced::new(
+            "ecx = a1;\n*(a1 + 4) = ecx;\nedx = *(ecx + 8);\nreturn edx;\n".into(),
+            start,
+        );
+        let renamed =
+            t.map(|_| "var1 = a1;\n*(a1 + 4) = var1;\nvar2 = *(var1 + 8);\nreturn var2;\n".into());
+        assert_eq!(
+            origins(&renamed),
+            [Some(0x10), Some(0x10), Some(0x20), Some(0x20)]
+        );
+    }
+
+    /// A line of a run rewritten in place keeps its partner's origin only
+    /// while it keeps that line's shape and its literals in order.
+    ///
+    /// # Panics
+    ///
+    /// When a reshaped line or one with another literal keeps an origin.
+    #[test]
+    fn a_run_pairs_only_lines_of_one_shape_and_the_same_literals() {
+        let start = Some(super::Origins(vec![Some(0x10), Some(0x20), Some(0x30)]));
+        let t = Traced::new("x = 1;\ny = 2;\nz = 3;\n".into(), start);
+        let rewritten = t.map(|_| "v = 1;\n*w = 2;\nu = 4;\n".into());
+        assert_eq!(origins(&rewritten), [Some(0x10), None, None]);
+    }
+
+    /// A run that holds a label pairs nothing: the written label stands
+    /// for its own block, and the lines around it for none.
+    ///
+    /// # Panics
+    ///
+    /// When a line of the run takes its partner's origin.
+    #[test]
+    fn a_run_holding_a_label_pairs_nothing() {
+        let start = Some(super::Origins(vec![Some(0x10), Some(0x20), Some(0x20)]));
+        let t = Traced::new("x = 1;\nL_20:\ny = 2;\n".into(), start);
+        let rewritten = t.map(|_| "v = 1;\nL_30:\nw = 2;\n".into());
+        assert_eq!(origins(&rewritten), [None, Some(0x30), None]);
+    }
+
+    /// Two lines folded into one place nothing, though the folded line
+    /// keeps the first line's shape and literals: spans of unequal length
+    /// never pair.
+    ///
+    /// # Panics
+    ///
+    /// When the folded line takes an origin.
+    #[test]
+    fn a_fold_of_two_lines_places_nothing() {
+        let start = Some(super::Origins(vec![Some(0x10), Some(0x20), None]));
+        let t = Traced::new("x = a1 + 4;\ny = x;\nreturn;\n".into(), start);
+        let folded = t.map(|_| "y = a1 + 4;\nreturn;\n".into());
+        assert_eq!(origins(&folded), [None, None]);
     }
 
     /// Lines rewritten in place carry their origins over what changed

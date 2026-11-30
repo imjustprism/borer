@@ -3,6 +3,8 @@
 //! A slot addressed through the stack pointer after the rounding has no
 //! stated home, and one addressed through the frame pointer set before it
 //! keeps its offset from the canonical frame address.
+//!
+//! A line two blocks spell stands for none.
 
 use borer_engine::analysis::decompile::export::records::{Home, Record};
 use borer_engine::analysis::decompile::export::{Library, export, export_recorded};
@@ -18,14 +20,25 @@ use crate::{common, raw};
 ///
 /// * `arch` - The instruction set.
 /// * `code` - The function's bytes.
+fn record(arch: Arch, code: &[u8]) -> Record {
+    recorded(arch, code).1
+}
+
+/// Returns the text an export of `code` writes and the record of its
+/// function at 0x401000.
+///
+/// # Arguments
+///
+/// * `arch` - The instruction set.
+/// * `code` - The function's bytes.
 #[expect(
     clippy::expect_used,
     reason = "a test that has no record has nothing to check"
 )]
-fn record(arch: Arch, code: &[u8]) -> Record {
+fn recorded(arch: Arch, code: &[u8]) -> (String, Record) {
     let p = raw::image(arch, code, &[]);
     let a = Analysis::compute(&p);
-    let mut records = Vec::new();
+    let (mut text, mut records) = (String::new(), Vec::new());
     let mut each = |_, r: Record| {
         records.push(r);
         Ok(())
@@ -37,14 +50,18 @@ fn record(arch: Arch, code: &[u8]) -> Record {
         &o,
         Library::Include,
         None,
-        &mut |_| Ok(()),
+        &mut |t| {
+            text.push_str(t);
+            Ok(())
+        },
         &mut each,
     )
     .expect("the sinks take everything");
-    records
+    let r = records
         .into_iter()
         .find(|r| r.entry == 0x401000)
-        .expect("a record of the function")
+        .expect("a record of the function");
+    (text, r)
 }
 
 /// Returns the home of the variable `name` the record declares.
@@ -199,4 +216,24 @@ fn a_recorded_export_writes_the_plain_bytes_over_the_shared_fixture() {
         h.written
     );
     assert_eq!(h.head("t") + traced.as_str(), g.head("t") + plain.as_str());
+}
+
+/// 32-bit x86: `return sub_401010(1);` is spelled by the call's block and
+/// by the return's, so it stands for neither and the record names no
+/// block.
+#[test]
+fn x86_a_return_of_a_call_two_blocks_spell_stands_for_none() {
+    let code = [
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x09, 0x00, 0x00, 0x00, // ASM: call 0x401010
+        0x83, 0xc4, 0x04, // ASM: add esp, 4
+        0xc3, // ASM: ret
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, // ASM: int3 padding
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax, [esp+4]
+        0x40, // ASM: inc eax
+        0xc3, // ASM: ret
+    ];
+    let (text, r) = recorded(Arch::X86, &code);
+    assert!(text.contains("return sub_401010(1);"), "{text}");
+    assert!(r.lines.is_empty() && r.blocks.is_empty(), "{text}\n{r:?}");
 }
