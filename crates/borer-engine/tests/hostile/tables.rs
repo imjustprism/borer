@@ -591,13 +591,28 @@ fn an_export_entry_over_a_rows_addresses_leaves_them() {
 #[test]
 fn an_export_entry_a_section_holds_reads_as_the_file_states_it() {
     let _serial = serial();
-    reads_as_the_file_states_it(EXPORT_DIR);
+    reads_as_the_file_states_it(EXPORT_DIR, 0);
 }
 
-/// Checks that the data directory entry of `slot`, spelling `K.dll` and
-/// held by a section over the headers, names the module of an import
-/// descriptor as the file states it.
-fn reads_as_the_file_states_it(slot: usize) {
+/// Bytes appended to a file to take it past the length up to which an
+/// entangled entry is left for the parser, so the entry is hidden.
+const PAST_KEPT: usize = 256 << 10;
+
+/// A hidden export entry a section's bytes hold reads as stated.
+///
+/// The file is too long for the entry to be left for the parser; hidden
+/// from the parse, the import walk reads the file's own bytes.
+#[test]
+fn a_hidden_export_entry_a_section_holds_reads_as_the_file_states_it() {
+    let _serial = serial();
+    reads_as_the_file_states_it(EXPORT_DIR, PAST_KEPT);
+}
+
+/// Checks that the entry of `slot` names an import's module as stated.
+///
+/// The entry spells `K.dll`, a section over the headers holds it, and
+/// `overlay` bytes are appended to the file.
+fn reads_as_the_file_states_it(slot: usize, overlay: usize) {
     let mut rdata = vec![0u8; 0x400];
     let entry = PE_AT + 24 + 112 + 8 * slot;
     let name = 0x5000 + u32::try_from(entry).expect("fits");
@@ -613,6 +628,7 @@ fn reads_as_the_file_states_it(slot: usize) {
     ];
     let mut b = pe(&secs, &dirs);
     put32(&mut b, PE_AT + 24 + OPTIONAL + 2 * 40 + 20, 0);
+    b.resize(b.len() + overlay, 0);
     let p = load(b);
     assert_eq!(
         of_kind(&p, SymbolKind::Import),
@@ -660,6 +676,23 @@ fn an_export_entry_over_a_rows_address_leaves_the_load_configuration_found() {
 #[test]
 fn a_tls_callback_at_the_export_entry_is_kept() {
     let _serial = serial();
+    tls_callback_at_the_export_entry(0);
+}
+
+/// A TLS callback list at a hidden export entry keeps its callback.
+///
+/// The file is too long for the entry to be left for the parser; hidden
+/// from the parse, the list reads the file's own bytes.
+#[test]
+fn a_tls_callback_at_a_hidden_export_entry_is_kept() {
+    let _serial = serial();
+    tls_callback_at_the_export_entry(PAST_KEPT);
+}
+
+/// Checks that a TLS list at the export entry holds its one callback.
+///
+/// `overlay` bytes are appended to the file.
+fn tls_callback_at_the_export_entry(overlay: usize) {
     const TLS_DIR: usize = 9;
     let entry = u32::try_from(PE_AT + 24 + 96).expect("fits");
     let mut rdata = vec![0u8; 0x200];
@@ -672,6 +705,7 @@ fn a_tls_callback_at_the_export_entry_is_kept() {
     ];
     let mut b = pe32(&secs, &[(EXPORT_DIR, 0x40_1000, 0), (TLS_DIR, RDATA, 24)]);
     put32(&mut b, PE_AT + 24 + 224 + 2 * 40 + 20, 0);
+    b.resize(b.len() + overlay, 0);
     let p = load(b);
     assert_eq!(p.headers.tls_callbacks, [0x40_1000]);
 }
@@ -1338,7 +1372,16 @@ fn hidden_export_and_tls_entries_are_summed_back() {
 #[test]
 fn a_tls_entry_a_section_holds_reads_as_the_file_states_it() {
     let _serial = serial();
-    reads_as_the_file_states_it(TLS_DIR);
+    reads_as_the_file_states_it(TLS_DIR, 0);
+}
+
+/// A hidden TLS entry a section's bytes hold reads as stated.
+///
+/// The file is too long for the entry to be left for the parser.
+#[test]
+fn a_hidden_tls_entry_a_section_holds_reads_as_the_file_states_it() {
+    let _serial = serial();
+    reads_as_the_file_states_it(TLS_DIR, PAST_KEPT);
 }
 
 /// An entangled TLS entry left in place for the parser, naming a list of

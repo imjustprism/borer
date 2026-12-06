@@ -5,6 +5,8 @@
 //! The data directory entries whose tables goblin walks entry by entry are
 //! hidden from its parse and given back after it ([`disarm`]).
 
+use std::borrow::Cow;
+
 use super::{Symbol, SymbolKind, caught};
 use crate::headers::{ImportName, ImportOrigins, OrdinalName};
 use crate::num::{from_usize, u16_le, u32_le, word_le};
@@ -158,16 +160,7 @@ impl Loosened {
     /// * `checksum` - Declared and computed PE checksum to refresh on
     ///   restored bytes.
     pub(super) fn restore(self, bytes: &mut [u8], checksum: &mut Option<(u32, u32)>) {
-        for p in &self.patches {
-            if let Some(slot) = bytes.get_mut(p.at..p.at.saturating_add(4)) {
-                slot.copy_from_slice(&p.saved);
-            }
-        }
-        for h in self.hidden() {
-            if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
-                slot.copy_from_slice(&h.saved);
-            }
-        }
+        self.put_back(bytes);
         let Some((_, computed)) = checksum else {
             return;
         };
@@ -178,6 +171,47 @@ impl Loosened {
         } else if let Some(sig) = pe_signature(bytes) {
             *computed = crate::headers::pe_checksum(bytes, sig.saturating_add(88));
         }
+    }
+
+    /// Puts back every byte [`loosen_pe`] changed.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The whole file.
+    fn put_back(&self, bytes: &mut [u8]) {
+        for p in &self.patches {
+            if let Some(slot) = bytes.get_mut(p.at..p.at.saturating_add(4)) {
+                slot.copy_from_slice(&p.saved);
+            }
+        }
+        for h in self.hidden() {
+            if let Some(slot) = bytes.get_mut(h.at..h.at.saturating_add(DIRECTORY_ENTRY)) {
+                slot.copy_from_slice(&h.saved);
+            }
+        }
+    }
+
+    /// Returns the file as it was before [`loosen_pe`] changed it.
+    ///
+    /// borer's own table readers ([`pe_symbols`]) read it while the parse
+    /// still holds the changed bytes.
+    ///
+    /// Only an entry hidden although it overlaps the headers it describes
+    /// ([`Entry::entangled`]) lies in bytes a section maps, where those
+    /// readers can land; then the file is copied once and given its own
+    /// bytes back. Otherwise every byte they read is the file's own, and
+    /// `bytes` is borrowed.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The whole file, as the parse holds it.
+    fn original<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        if !self.hidden().any(|h| h.entangled) {
+            return Cow::Borrowed(bytes);
+        }
+        let mut own = bytes.to_vec();
+        self.put_back(&mut own);
+        Cow::Owned(own)
     }
 }
 
@@ -1109,8 +1143,9 @@ impl Tls {
 /// directory last ([`read_tls`]).
 ///
 /// Each data directory entry hidden although it overlaps the headers it
-/// describes ([`disarm`]) is named in a warning: what reads through its bytes
-/// before the load ends reads zeroes. The TLS directory is read from the
+/// describes ([`disarm`]) is named in a warning, since the header parse read
+/// zeroes there; the readers here read the file's own bytes
+/// ([`Loosened::original`]). The TLS directory is read from the
 /// entry the parsed header states, given back after the parse
 /// ([`give_back`]).
 ///
@@ -1134,6 +1169,8 @@ pub(super) fn pe_symbols(
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
 ) -> PeTables {
+    let original = hidden.original(bytes);
+    let bytes = &*original;
     let layout = Layout::new(pe, bytes, pe.image_base, sections);
     let walk = |kind| ImportWalk::new(kind, bytes, &layout, pe.is_64);
     let mut tables = PeTables::default();
