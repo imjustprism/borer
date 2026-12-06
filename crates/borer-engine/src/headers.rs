@@ -467,7 +467,8 @@ impl Headers {
 
     /// Writes the `tls:` line of [`Headers::render`] to `out`: the callbacks
     /// counted ([`Headers::tls_count`]), then at most sixteen distinct ones in slot order, saying how
-    /// many are distinct when some repeat; nothing when there are none.
+    /// many are distinct when some repeat (at least that many for a cut
+    /// list, whose unread slots may hold others); nothing when there are none.
     ///
     /// # Arguments
     ///
@@ -484,10 +485,10 @@ impl Headers {
                     shown.push(c);
                 }
             }
-            let repeats = if seen.len() < self.tls_callbacks.len() {
-                format!(", {} distinct", seen.len())
-            } else {
-                String::new()
+            let repeats = match (seen.len() < self.tls_callbacks.len(), self.tls_list) {
+                (false, _) => String::new(),
+                (true, TlsList::Whole) => format!(", {} distinct", seen.len()),
+                (true, TlsList::Cut) => format!(", at least {} distinct", seen.len()),
             };
             let _ = writeln!(
                 out,
