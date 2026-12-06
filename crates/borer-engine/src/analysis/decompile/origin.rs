@@ -26,7 +26,7 @@
 //! wrote, none of them a label, the i-th line written takes the origin of
 //! the i-th deleted when it keeps that line's tokens apart from its
 //! identifiers and numbers ([`shape`]) and, in a run of two or more, its
-//! literals in order ([`in_place`]): the pass renamed, renumbered or
+//! literals in order and one of its tokens ([`in_place`]): the pass renamed, renumbered or
 //! dropped a cast in place. Every other written line takes none. A script
 //! longer than [`EDITS_MAX`] steps or [`WORK_MAX`] comparisons, a span of changed lines
 //! too long for those, and a rewrite after the caller's cancel flag was
@@ -180,7 +180,9 @@ fn cast_len(rest: &str) -> Option<usize> {
 /// A lone line keeps its place between unchanged lines, so its [`shape`]
 /// is enough; inside a longer run nothing but its content ties it to its
 /// partner, so its literals ([`Lex::Number`], [`Lex::Literal`]) must also
-/// read the same, in order: a rename, a renumbering or a cast keeps them.
+/// read the same, in order, and it must keep at least one name, number or
+/// literal of that line ([`shares_token`]): a rename, a renumbering or a
+/// cast keeps them, while two lines swapped and renamed at once share none.
 ///
 /// # Arguments
 ///
@@ -188,7 +190,26 @@ fn cast_len(rest: &str) -> Option<usize> {
 /// * `new` - The written line in its place.
 /// * `run` - How many lines the run replaced.
 fn in_place(old: &str, new: &str, run: usize) -> bool {
-    shape(old) == shape(new) && (run < 2 || literals(old) == literals(new))
+    shape(old) == shape(new)
+        && (run < 2 || literals(old) == literals(new) && shares_token(old, new))
+}
+
+/// Tells whether a line keeps a token of another: a name, number or
+/// literal both spell.
+///
+/// # Arguments
+///
+/// * `old` - The deleted line.
+/// * `new` - The written line.
+fn shares_token(old: &str, new: &str) -> bool {
+    let kept = |line| {
+        lex(line)
+            .into_iter()
+            .filter(|t| matches!(t.lex, Lex::Name | Lex::Number | Lex::Literal))
+            .filter_map(move |t| line.get(t.at..t.end))
+    };
+    let was: BTreeSet<&str> = kept(old).collect();
+    kept(new).any(|t| was.contains(t))
 }
 
 /// Returns the text of each number and each string or character literal
@@ -1048,6 +1069,20 @@ mod tests {
             origins(&renamed),
             [Some(0x10), Some(0x10), Some(0x20), Some(0x20)]
         );
+    }
+
+    /// Two lines swapped and renamed in one rewrite share no token with the
+    /// line each replaced by place, so neither takes that line's origin.
+    ///
+    /// # Panics
+    ///
+    /// When a swapped line takes its neighbour's origin.
+    #[test]
+    fn a_run_swapped_and_renamed_places_nothing() {
+        let start = Some(super::Origins(vec![Some(0x10), Some(0x20)]));
+        let t = Traced::new("ecx = a1;\nedx = a2;\n".into(), start);
+        let swapped = t.map(|_| "var2 = a2;\nvar1 = a1;\n".into());
+        assert_eq!(origins(&swapped), [None, None]);
     }
 
     /// A line of a run rewritten in place keeps its partner's origin only
