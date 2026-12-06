@@ -399,12 +399,14 @@ impl Origins {
     ///
     /// # Returns
     ///
-    /// One origin per line; every line is unknown when the map is not of
-    /// as many lines as `text`, which is a bug a debug build stops on.
+    /// One origin per line; every line is unknown once every origin is or
+    /// the caller's cancel flag is raised ([`Cancel`]), as
+    /// [`Self::carried`] answers, and when the map is not of as many lines
+    /// as `text`, which is a bug a debug build stops on.
     fn through(&self, map: &LineMap, text: &str) -> Self {
         let n = text.lines().count();
         debug_assert_eq!(map.0.len(), n, "the map of another text");
-        if map.0.len() != n {
+        if map.0.len() != n || !self.known() || Cancel::raised() {
             return Self::unknown(n);
         }
         let each = text
@@ -1083,6 +1085,21 @@ mod tests {
         let t = Traced::new("ecx = a1;\nedx = a2;\n".into(), start);
         let swapped = t.map(|_| "var2 = a2;\nvar1 = a1;\n".into());
         assert_eq!(origins(&swapped), [None, None]);
+    }
+
+    /// Once every origin is unknown, the layout pass's map gives no line
+    /// one back, its labels included.
+    ///
+    /// # Panics
+    ///
+    /// When a label takes its block after every origin was lost.
+    #[test]
+    fn the_layout_map_keeps_unknown_origins_unknown() {
+        let text = "// signature: uint32_t f(void *a1)\nL_20:\nx = *(uint32_t*)(a1 + 8);\n*(uint32_t*)(a1 + 0x10) = x;\nreturn *(uint32_t*)(a1 + 0x18);\n";
+        let lost = Some(super::Origins(vec![None; 5]));
+        let laid = Traced::new(text.into(), lost).map_lines(true, super::super::apply_layouts);
+        assert!(laid.text.contains("// layout a1:"), "{}", laid.text);
+        assert_eq!(origins(&laid), [None; 6], "{}", laid.text);
     }
 
     /// A line of a run rewritten in place keeps its partner's origin only
