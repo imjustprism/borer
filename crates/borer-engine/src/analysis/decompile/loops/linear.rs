@@ -898,6 +898,34 @@ pub(super) fn is_gpr(name: &str) -> bool {
         || numbered_register(name, 'x', 30)
 }
 
+/// Tells whether a name is a general register the lifters print for an
+/// image of `word` bits, the stack, frame and link registers left out.
+///
+/// A 32-bit image's are x86's `eax` to `edi`, arm32's `r0` to `r12` but
+/// its frame pointers, `r11` in A32 and `r7` in T32, and RISC-V's
+/// argument registers `x10` to `x17`. A 64-bit image's are x64's `rax` to `r15` and arm64's `x0` to
+/// `x28`. Any other word has none.
+///
+/// # Arguments
+///
+/// * `name` - The name.
+/// * `word` - The image's word in bits.
+pub(super) fn is_word_gpr(name: &str, word: u8) -> bool {
+    let fits = match word {
+        32 => {
+            name.starts_with('e')
+                || numbered_register(name, 'r', 12) && !matches!(name, "r7" | "r11")
+                || numbered_register(name, 'x', 17) && !numbered_register(name, 'x', 9)
+        }
+        64 => {
+            name.starts_with('r') && !numbered_register(name, 'r', 7)
+                || numbered_register(name, 'x', 28)
+        }
+        _ => false,
+    };
+    fits && is_gpr(name) && !matches!(name, "rsp" | "esp" | "rbp" | "ebp")
+}
+
 /// Tells whether a name is the register `<letter><n>` for `n` up to `max`.
 ///
 /// # Arguments

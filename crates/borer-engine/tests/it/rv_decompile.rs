@@ -1290,3 +1290,32 @@ fn an_rv64_jump_through_a_function_table_is_a_tail_call() {
     let out = rv64_table(["printf", "sprintf"], &Overlay::default());
     assert!(out.contains("goto *"), "{out}");
 }
+
+/// The register a second result comes back in keeps its first value under
+/// the loop's guard.
+///
+/// The `return` does not name it, but the caller reads `a1` after the
+/// call, and the text spells that register `x11`.
+#[test]
+fn a_second_result_register_keeps_its_init_under_its_guard() {
+    let code = [
+        (0x0000_0013, 4), // ASM: nop
+        (0x01c0_00ef, 4), // ASM: jal 0x10020
+        (0x0005_8613, 4), // ASM: mv a2, a1
+        (0x0000_0513, 4), // ASM: li a0, 0
+        (0x0000_8067, 4), // ASM: ret
+        (0x0000_0013, 4), // ASM: nop
+        (0x0000_0013, 4), // ASM: nop
+        (0x0000_0013, 4), // ASM: nop
+        (0x0005_0863, 4), // ASM: beqz a0, 0x10030
+        (0x0000_0593, 4), // ASM: li a1, 0
+        (0x0015_8593, 4), // ASM: addi a1, a1, 1
+        (0xfeb5_1ee3, 4), // ASM: bne a0, a1, 0x10028
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let texts = decompiled(&code, Arch::RiscV32);
+    assert_eq!(
+        texts.get(1).map_or("", String::as_str),
+        "// sub_10020 @ 0x10020: 5 instructions, 4 blocks\n// signature: uint32_t sub_10020(uint32_t a1)\n// hands back x11: a caller reads it after the call\nuint32_t x11;\n\nif (a1 != 0) {\n  x11 = 0;\n  do {\n    x11 += 1;\n  } while (a1 != x11);\n}\nreturn a1;\n"
+    );
+}

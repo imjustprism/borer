@@ -27,11 +27,14 @@ use super::*;
 /// # Arguments
 ///
 /// * `text` - A decompiled function, webs already split.
+/// * `word` - The image's word in bits, for the loops recovered after.
+/// * `seen` - The names a reader outside the function sees
+///   ([`Shown::seen`]).
 ///
 /// # Returns
 ///
 /// The text with those locals declared at the width their writes used.
-pub(super) fn lane_locals(text: &str) -> String {
+pub(super) fn lane_locals(text: &str, word: u8, seen: &BTreeSet<String>) -> String {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let declared = uint64_names(&lines);
     let uses = word_lines(&lines);
@@ -98,7 +101,7 @@ pub(super) fn lane_locals(text: &str) -> String {
     strip_widths(&mut lines, &typed, |l| {
         !l.starts_with("//") && !is_declaration(l)
     });
-    loops::recover_loops(&mut lines);
+    loops::recover_loops(&mut lines, Some(word), seen);
     sugar_gap(&mut lines);
     let mut out = lines.join("\n");
     out.push('\n');
@@ -1235,6 +1238,8 @@ fn top_op(expr: &str) -> Option<(&str, &str, &str)> {
 
 #[cfg(test)]
 mod lane_tests {
+    use std::collections::BTreeSet;
+
     use super::lane_locals;
 
     /// Reads under a 32-bit mask inside a condition, an index or a `for`
@@ -1268,7 +1273,7 @@ mod lane_tests {
             "var3 = var3 + (var4 >> 3);\n",
             "return var3;\n",
         );
-        let out = lane_locals(text);
+        let out = lane_locals(text, 64, &BTreeSet::new());
         assert!(out.contains("uint32_t var1, var2;"), "{out}");
         assert!(out.contains("uint64_t var3, var4;"), "{out}");
         assert!(out.contains("var2 = var3 - 1;"), "{out}");
@@ -1295,7 +1300,7 @@ mod lane_tests {
             "}\n",
             "return var1;\n",
         );
-        let out = lane_locals(text);
+        let out = lane_locals(text, 64, &BTreeSet::new());
         assert!(out.contains("int32_t var2;"), "{out}");
         assert!(out.contains("uint32_t var1;"), "{out}");
         assert!(out.contains("for (var2 = 0; var2 < 5; var2 += 1)"), "{out}");
@@ -1319,7 +1324,7 @@ mod lane_tests {
             "var1 <<= 4;\n",
             "return var1;\n",
         );
-        let out = lane_locals(text);
+        let out = lane_locals(text, 64, &BTreeSet::new());
         assert!(out.contains("uint64_t var1;"), "{out}");
         assert!(out.contains("0xffffffff"), "{out}");
         assert!(out.contains("var1 <<= 4;"), "{out}");
@@ -1344,7 +1349,7 @@ mod lane_tests {
             "} while ((uint32_t)var1 < a3);\n",
             "return 65;\n",
         );
-        let out = lane_locals(text);
+        let out = lane_locals(text, 64, &BTreeSet::new());
         assert!(out.contains("uint32_t var1;"), "{out}");
         assert_eq!(out.matches("var1 += 1;").count(), 1, "{out}");
         assert!(out.contains("while (var1 < a3);"), "{out}");
@@ -1378,7 +1383,7 @@ mod lane_tests {
             "  return;\n",
             "}\n",
         );
-        let out = lane_locals(text);
+        let out = lane_locals(text, 64, &BTreeSet::new());
         assert!(out.contains("int32_t var2;"), "{out}");
         assert!(out.contains("var2 -= 1;"), "{out}");
         assert!(out.contains("if (var2 == 0 && "), "{out}");
@@ -1424,7 +1429,7 @@ mod lane_tests {
             "return sizeof(var3) + var2;
 ",
         );
-        let out = lane_locals(text);
+        let out = lane_locals(text, 64, &BTreeSet::new());
         assert!(out.contains("uint32_t var1;"), "{out}");
         assert!(out.contains("var1 += 1;"), "{out}");
         assert!(out.contains("if ((int32_t)var1 > 3) {"), "{out}");
@@ -1454,7 +1459,7 @@ mod lane_tests {
             "return var2 & 0xff;
 ",
         );
-        let lanes = lane_locals(text);
+        let lanes = lane_locals(text, 64, &BTreeSet::new());
         assert!(lanes.contains("uint64_t var2;"), "{lanes}");
         let out = super::type_locals(&lanes);
         assert!(out.contains("uint8_t var2;"), "{out}");

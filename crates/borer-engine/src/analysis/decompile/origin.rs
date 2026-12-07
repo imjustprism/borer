@@ -798,11 +798,11 @@ pub(super) fn traced(
             analysis,
             overlay,
             entry,
-            &d.wide,
+            &d.shown,
         ))
     };
     let text = (d.text.as_str(), d.origins.as_ref());
-    let traced = named_from(program, analysis, overlay, entry, text, laid, &d.wide)?.1?;
+    let traced = named_from(program, analysis, overlay, entry, text, laid, &d.shown)?.1?;
     Some((traced, d.realigned.clone()))
 }
 

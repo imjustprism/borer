@@ -18,12 +18,20 @@ use crate::analysis::protos::local_depth;
 ///
 /// * `text` - A decompiled function, header lines first.
 /// * `word` - The image's word in bits (32 or 64).
+/// * `seen` - The names a reader outside the function sees
+///   ([`Shown::seen`]).
 ///
 /// # Returns
 ///
 /// The text with those loops rewritten.
-pub(in crate::analysis::decompile) fn guarded_loops(text: String, word: u8) -> String {
-    sweep(text, |lines, k, declared| proved(lines, k, word, declared))
+pub(in crate::analysis::decompile) fn guarded_loops(
+    text: String,
+    word: u8,
+    seen: &BTreeSet<String>,
+) -> String {
+    sweep(text, |lines, k, declared| {
+        proved(lines, k, word, seen, declared)
+    })
 }
 
 /// Rewrites the guarded loop at line `k` when its guard and its test after
@@ -45,12 +53,19 @@ pub(in crate::analysis::decompile) fn guarded_loops(text: String, word: u8) -> S
 /// * `lines` - The body lines.
 /// * `k` - The line of the `if`.
 /// * `word` - The image's word in bits.
+/// * `seen` - The names a reader outside the function sees.
 /// * `declared` - The declarations looked up so far.
 ///
 /// # Returns
 ///
 /// Whether the `if` became a `while` or a `for`.
-fn proved(lines: &mut Vec<String>, k: usize, word: u8, declared: &mut Declared) -> bool {
+fn proved(
+    lines: &mut Vec<String>,
+    k: usize,
+    word: u8,
+    seen: &BTreeSet<String>,
+    declared: &mut Declared,
+) -> bool {
     let Some(parts) = guarded_parts(lines, k) else {
         return false;
     };
@@ -82,7 +97,7 @@ fn proved(lines: &mut Vec<String>, k: usize, word: u8, declared: &mut Declared) 
                 .iter()
                 .any(|l| l.contains(&amp) && takes_address(l, t))
     });
-    if !distinct || aliased || !hoistable(lines, &parsed, &parts.guard) {
+    if !distinct || aliased || !hoistable(lines, &parsed, &parts.guard, Some(word), seen) {
         return false;
     }
     let counted = parsed.iter().enumerate().rev().find_map(|(at, (v, _))| {

@@ -11,6 +11,50 @@ use super::*;
 use crate::analysis::protos::{CType, Proto, Var, VarKey};
 use crate::dwarf::Parameter;
 
+/// What a function's code shows that its text alone does not say, which
+/// the finishing passes read.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Shown {
+    /// The signature's parameters, by place, the code shows to be a whole
+    /// machine word ([`wide_params`]), which no narrow use makes narrower.
+    pub(crate) wide: BTreeSet<usize>,
+    /// The names a reader outside the function sees: each global's the text
+    /// reads or writes, and the register a second result comes back in.
+    pub(crate) seen: BTreeSet<String>,
+}
+
+/// Returns what a reader outside the function sees of its registers and
+/// globals.
+///
+/// The register a second result comes back in is first, where the cleanup
+/// keeps it live at a `return`. The set is [`Shown::seen`]: each global
+/// the lift read or wrote, whatever its spelling, an import's and a TLS
+/// slot's included, and the second result's register whenever the function
+/// hands one back, though its `return` lines do not name it.
+///
+/// # Arguments
+///
+/// * `ctx` - The lift's context, for the globals and their names.
+/// * `f` - The function, for whether it hands a second result back.
+/// * `bitness` - The image's word in bits.
+/// * `second` - The register a second result comes back in.
+pub(super) fn outside<'s>(
+    ctx: &Ctx<'_>,
+    f: &Function,
+    bitness: u32,
+    second: &'s str,
+) -> (Option<&'s str>, BTreeSet<String>) {
+    let live = ctx.ret_rdx || (bitness == 32 && f.hands_back_rdx);
+    let names = ctx.names();
+    let seen = ctx
+        .globals
+        .iter()
+        .map(|(a, ty)| names.key(Key::Global(*a, ty.bits())))
+        .chain(f.hands_back_rdx.then(|| second.to_owned()))
+        .collect();
+    (live.then_some(second), seen)
+}
+
 /// The parameters a function's text names, in order: a stated prototype's,
 /// else the debug information's, each stated variable's name and type over
 /// its position.

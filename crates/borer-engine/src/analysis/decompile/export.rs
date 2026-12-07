@@ -1088,17 +1088,17 @@ fn export_with(
 /// The text, `None` when the function does not decompile.
 fn named(program: &Program, analysis: &Analysis, overlay: &Overlay, entry: u64) -> Option<String> {
     let read = analysis.function(entry)?.instr_count <= super::finish::CALLEE_INSTRUCTIONS_MAX;
-    let (text, wide) = if read {
+    let (text, shown) = if read {
         let key = overlay.fingerprint();
         let d = crate::analysis::decompiled_cached(program, analysis, overlay, key, entry);
         let d = d.as_ref().as_ref()?;
-        (d.text.clone(), d.wide.clone())
+        (d.text.clone(), d.shown.clone())
     } else {
         let d = super::decompile_plain_full(program, analysis, overlay, entry)?;
-        (d.text, d.wide)
+        (d.text, d.shown)
     };
     super::name_fields(program, analysis, overlay, entry, &text)
-        .map(|out| super::finished(&out, program, analysis, overlay, entry, &wide))
+        .map(|out| super::finished(&out, program, analysis, overlay, entry, &shown))
 }
 
 /// Declares each function of the image a text names by that function's

@@ -32,8 +32,10 @@ mod words;
 /// For callers that assemble the text themselves; [`decompile`] and
 /// [`decompile_named`] already apply it. A text with no decompilation
 /// behind it carries no machine facts, so no parameter is held at the
-/// word; inside the engine a [`Decompiled`] is polished with
-/// [`polish_decompiled`], which keeps them.
+/// word and no name is known to be one a reader outside the function sees
+/// (a global, a second result's register), which a loop could move a
+/// store to out of its guard; inside the engine a [`Decompiled`] is
+/// polished with [`polish_decompiled`], which keeps them.
 ///
 /// # Arguments
 ///
@@ -50,11 +52,11 @@ mod words;
 #[must_use]
 pub fn polish(text: &str, bitness: u32, packs: &crate::pack::Packs) -> String {
     let text = Traced::new(text.to_owned(), None);
-    polish_skipping(text, bitness, packs, Passes::NONE, None, &BTreeSet::new()).into_text()
+    polish_skipping(text, bitness, packs, Passes::NONE, None, &Shown::default()).into_text()
 }
 
-/// [`polish`] of a decompilation's own text, with the parameters its code
-/// shows to be a whole word ([`Decompiled::wide`]).
+/// [`polish`] of a decompilation's own text, with what its code shows that
+/// the text does not say ([`Decompiled::shown`]).
 ///
 /// # Arguments
 ///
@@ -71,7 +73,7 @@ pub(super) fn polish_decompiled(
     packs: &crate::pack::Packs,
 ) -> String {
     let text = Traced::new(d.text.clone(), None);
-    polish_skipping(text, bitness, packs, Passes::NONE, None, &d.wide).into_text()
+    polish_skipping(text, bitness, packs, Passes::NONE, None, &d.shown).into_text()
 }
 
 /// [`polish_skipping`] with the caller literals and the callees of `entry`
@@ -87,8 +89,8 @@ pub(super) fn polish_decompiled(
 /// * `overlay` - The names in force, which the callees' texts are built
 ///   under.
 /// * `entry` - The function's entry.
-/// * `wide` - The signature places the code shows a whole word
-///   ([`Decompiled::wide`]).
+/// * `shown` - What the code shows that the text does not say
+///   ([`Shown`]).
 ///
 /// # Returns
 ///
@@ -100,7 +102,7 @@ pub(super) fn polish_at(
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
-    wide: &BTreeSet<usize>,
+    shown: &Shown,
 ) -> Traced {
     polish_skipping(
         text,
@@ -108,7 +110,7 @@ pub(super) fn polish_at(
         &analysis.packs,
         skip,
         Some((program, analysis, overlay, entry)),
-        wide,
+        shown,
     )
 }
 
@@ -127,8 +129,9 @@ pub(super) fn polish_at(
 ///   literals the callers pass, and a parameter passed whole to another
 ///   function the type that function's text gives it ([`callee::noted`]).
 ///   `None` leaves that evidence out.
-/// * `wide` - The signature places the code shows a whole word, which no
-///   narrow use narrows ([`type_parameters`]).
+/// * `shown` - What the code shows that the text does not say: the
+///   signature places it shows a whole word, which no narrow use narrows
+///   ([`type_parameters`]), and the names a reader outside sees.
 ///
 /// # Returns
 ///
@@ -139,7 +142,7 @@ pub(super) fn polish_skipping(
     packs: &crate::pack::Packs,
     skip: Passes,
     callers: Option<callee::Scope<'_>>,
-    wide: &BTreeSet<usize>,
+    shown: &Shown,
 ) -> Traced {
     let streams = packs.list("types", "stream");
     let word = word_type(bitness);
@@ -153,15 +156,17 @@ pub(super) fn polish_skipping(
         loops::decided_loops(t.to_owned(), word_bits)
     });
     let text = skip.apply(Pass::GuardedLoops, text, |t| {
-        loops::guarded_loops(t.to_owned(), word_bits)
+        loops::guarded_loops(t.to_owned(), word_bits, &shown.seen)
     });
     let text = text.map_lines(skip.runs(Pass::ApplyLayouts), apply_layouts);
     let text = skip.apply(Pass::FloatLanes, text, float_lanes);
-    let text = skip.apply(Pass::LaneLocals, text, lane_locals);
+    let text = skip.apply(Pass::LaneLocals, text, |t| {
+        lane_locals(t, word_bits, &shown.seen)
+    });
     let text = if skip.runs(Pass::TypeParameters) {
         let t = skip.apply(Pass::CalleeTypes, text, |t| callee::noted(t, word, callers));
         let callers = callers.map(|(program, analysis, _, entry)| (program, analysis, entry));
-        t.map(|t| type_parameters(&callfmt::noted(t, callers), word, wide))
+        t.map(|t| type_parameters(&callfmt::noted(t, callers), word, &shown.wide))
     } else {
         text
     };
@@ -322,8 +327,8 @@ fn stated_types(callers: Option<callee::Scope<'_>>) -> words::Stated {
 /// * `analysis` - Discovery results, for the packs and the callees.
 /// * `overlay` - User names, and the passes left out.
 /// * `entry` - The function's entry address.
-/// * `wide` - The signature places the code shows a whole word
-///   ([`Decompiled::wide`]).
+/// * `shown` - What the code shows that the text does not say
+///   ([`Shown`]).
 ///
 /// # Returns
 ///
@@ -334,10 +339,10 @@ pub(super) fn finished(
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
-    wide: &BTreeSet<usize>,
+    shown: &Shown,
 ) -> String {
     let text = Traced::new(text.to_owned(), None);
-    finished_traced(text, program, analysis, overlay, entry, wide).into_text()
+    finished_traced(text, program, analysis, overlay, entry, shown).into_text()
 }
 
 /// [`finished`], carrying the origins of the text's lines over each pass.
@@ -350,8 +355,8 @@ pub(super) fn finished(
 /// * `analysis` - Discovery results, for the packs and the callees.
 /// * `overlay` - User names, and the passes left out.
 /// * `entry` - The function's entry address.
-/// * `wide` - The signature places the code shows a whole word
-///   ([`Decompiled::wide`]).
+/// * `shown` - What the code shows that the text does not say
+///   ([`Shown`]).
 ///
 /// # Returns
 ///
@@ -362,12 +367,12 @@ pub(super) fn finished_traced(
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
-    wide: &BTreeSet<usize>,
+    shown: &Shown,
 ) -> Traced {
     use crate::timing::{Step, timed};
     let skip = overlay.passes;
     let text = timed(Step::Polish, || {
-        polish_at(text, skip, program, analysis, overlay, entry, wide)
+        polish_at(text, skip, program, analysis, overlay, entry, shown)
     });
     let text = timed(Step::InlineTables, || {
         skip.apply(Pass::InlineTables, text, |t| {
@@ -416,7 +421,7 @@ pub(super) fn laid_out(
             decompiled_cached(program, analysis, overlay, names, entry)
                 .as_ref()
                 .as_ref()
-                .map(|d| finished(&d.text, program, analysis, overlay, entry, &d.wide))
+                .map(|d| finished(&d.text, program, analysis, overlay, entry, &d.shown))
         },
         |text| text.as_ref().map_or(0, String::capacity),
     )
@@ -460,7 +465,7 @@ pub(super) fn named(
                 entry,
                 (&d.text, None),
                 laid,
-                &d.wide,
+                &d.shown,
             )?
             .1
             .map(Traced::into_text)
@@ -489,8 +494,8 @@ pub(super) fn named(
 ///   decompilation holds).
 /// * `laid` - The finished `text` itself, which a text naming leaves as it
 ///   was is.
-/// * `wide` - The signature places the code shows a whole word
-///   ([`Decompiled::wide`]).
+/// * `shown` - What the code shows that the text does not say
+///   ([`Shown`]).
 ///
 /// # Returns
 ///
@@ -504,7 +509,7 @@ pub(super) fn named_from(
     entry: u64,
     text: (&str, Option<&Origins>),
     laid: impl FnOnce() -> Option<Traced>,
-    wide: &BTreeSet<usize>,
+    shown: &Shown,
 ) -> Option<(String, Option<Traced>)> {
     let out = name_fields(program, analysis, overlay, entry, text.0)?;
     if out == text.0 {
@@ -516,7 +521,7 @@ pub(super) fn named_from(
         analysis,
         overlay,
         entry,
-        wide,
+        shown,
     );
     Some((out, Some(named)))
 }

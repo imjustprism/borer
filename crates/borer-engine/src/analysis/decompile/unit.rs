@@ -790,7 +790,7 @@ fn defined_body(
             analysis,
             overlay,
             entry,
-            &d.wide,
+            &d.shown,
         ),
         program,
     );

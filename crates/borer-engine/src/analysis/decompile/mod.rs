@@ -109,6 +109,7 @@ use arch::Lifter;
 pub use asserts::*;
 pub use checked::{checked_header, decompile_checked_all, text_check};
 pub use choice::{Choices, Site};
+use declared::Shown;
 use emit::*;
 pub use enums::*;
 use fields::*;
@@ -530,11 +531,10 @@ pub fn decompile_swept_all(
 ) -> Vec<Option<Swept>> {
     render_all(program, analysis, overlay, entries, |p, a, o, e| {
         let d = decompile_with(p, a, o, e, true, &[], Kept::ORIGINS.and(Kept::SPELLED))?;
-        let text = finished_traced(d.traced(), p, a, o, e, &d.wide);
+        let text = finished_traced(d.traced(), p, a, o, e, &d.shown);
         let laid = || Some(text.clone());
-        let named = named_from(p, a, o, e, (&d.text, d.origins.as_ref()), laid, &d.wide);
-        let (fields, named) = named.unzip();
-        let named = named.flatten();
+        let named = named_from(p, a, o, e, (&d.text, d.origins.as_ref()), laid, &d.shown);
+        let (fields, named) = named.map_or((None, None), |(f, n)| (Some(f), n));
         Some(Swept {
             text: text.into_text(),
             settle: d.settle,
@@ -714,7 +714,7 @@ fn decompile_afresh(
     entry: u64,
 ) -> Option<String> {
     decompile_plain_full(program, analysis, overlay, entry)
-        .map(|d| finished(&d.text, program, analysis, overlay, entry, &d.wide))
+        .map(|d| finished(&d.text, program, analysis, overlay, entry, &d.shown))
 }
 
 /// The source file and line each PDB-named function starts at, read once
@@ -1058,7 +1058,7 @@ fn decompile_named_afresh(
 ) -> Option<String> {
     let d = decompile_plain_full(program, analysis, overlay, entry)?;
     name_fields(program, analysis, overlay, entry, &d.text)
-        .map(|out| finished(&out, program, analysis, overlay, entry, &d.wide))
+        .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
 }
 
 /// Renders the fields of class-typed objects in a plain decompilation by
@@ -1229,9 +1229,8 @@ pub(crate) struct Decompiled {
     /// The stack offsets the lift addressed through a realigned stack
     /// pointer, whose true place it does not know ([`Ctx::realigned`]).
     pub(crate) realigned: BTreeSet<i64>,
-    /// The signature's parameters, by place, the code shows to be a whole
-    /// machine word ([`wide_params`]), which no narrow use makes narrower.
-    pub(crate) wide: BTreeSet<usize>,
+    /// What the code shows that the text alone does not say.
+    pub(crate) shown: Shown,
 }
 
 impl Decompiled {
@@ -1717,11 +1716,11 @@ fn decompile_in<L: Lifter>(
             |s| s.ret == "void",
         ),
     };
-    let (result_reg, second_reg) = L::result_names(bitness);
-    let live_out = ctx.ret_rdx || (bitness == 32 && f.hands_back_rdx);
+    let [result_reg, second_reg] = L::result_keys(bitness).map(|k| ctx.names().key(k));
+    let (live_out, seen) = declared::outside(&ctx, f, bitness, &second_reg);
     lap.end(crate::timing::Step::Structure);
     let (body, settle) = if cleanup {
-        cleanup_traced(body, live_out.then_some(second_reg), skip)
+        cleanup_traced(body, live_out, skip, Some(word), &seen)
     } else {
         (body, Settle::default())
     };
@@ -1737,7 +1736,7 @@ fn decompile_in<L: Lifter>(
         (body, Vec::new())
     };
     let body = body.map_if(returns_nothing && skip.runs(Pass::DropDeadResults), |b| {
-        drop_dead_results(b, result_reg)
+        drop_dead_results(b, &result_reg, &seen)
     });
     let own = declared_names(&ctx, analysis, overlay, f.entry, shape.count);
     let body = skip.apply(Pass::ApplyEnums, body, |b| {
@@ -2220,7 +2219,7 @@ fn decompile_in<L: Lifter>(
         settle,
         sites: ctx.sites.iter().copied().collect(),
         realigned: ctx.realigned.borrow().clone(),
-        wide,
+        shown: Shown { wide, seen },
     })
 }
 

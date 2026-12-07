@@ -227,12 +227,15 @@ pub(super) fn drop_returned_values(body: &str) -> String {
 /// # Arguments
 ///
 /// * `body` - The emitted body.
-/// * `reg` - The return register's name, `rax` or `eax`.
+/// * `reg` - The result register as the text prints it.
+/// * `seen` - The names a reader outside the function sees
+///   ([`super::Shown::seen`]): a global spelled like `reg` keeps its
+///   store.
 ///
 /// # Returns
 ///
 /// The body with the dead assignments dropped, newline-terminated.
-pub(super) fn drop_dead_results(body: &str, reg: &str) -> String {
+pub(super) fn drop_dead_results(body: &str, reg: &str, seen: &BTreeSet<String>) -> String {
     let mut lines: Vec<&str> = body.lines().collect();
     if let [ref earlier @ .., before, last] = lines[..]
         && last == "return;"
@@ -273,7 +276,9 @@ pub(super) fn drop_dead_results(body: &str, reg: &str) -> String {
             .get(i + 1)
             .is_some_and(|n| n.trim() == "return;" && indent_of(n) == indent_of(line));
         match line.trim().strip_prefix(&prefix) {
-            Some(rhs) if before_return && rhs.ends_with(';') && impure(rhs) => {
+            Some(rhs)
+                if before_return && rhs.ends_with(';') && impure(rhs) && !seen.contains(reg) =>
+            {
                 let _ = writeln!(out, "{}{rhs}", pad_of(line));
             }
             _ => {
@@ -760,7 +765,9 @@ pub fn cleanup(body: &str) -> String {
 /// The cleaned body, newline-terminated.
 pub(super) fn cleanup_text(body: &str, live_out: Option<&str>) -> String {
     let body = Traced::new(body.to_owned(), None);
-    cleanup_traced(body, live_out, Passes::NONE).0.into_text()
+    cleanup_traced(body, live_out, Passes::NONE, None, &BTreeSet::new())
+        .0
+        .into_text()
 }
 
 /// [`cleanup_text`] over a body that may be traced, with how its passes
@@ -773,6 +780,9 @@ pub(super) fn cleanup_text(body: &str, live_out: Option<&str>) -> String {
 ///   origins when traced.
 /// * `live_out` - The register a second result comes back in, if any.
 /// * `skip` - The passes left out ([`Passes`]).
+/// * `word` - The image's word in bits, `None` where it is not known.
+/// * `seen` - The names a reader outside the function sees
+///   ([`super::Shown::seen`]).
 ///
 /// # Returns
 ///
@@ -781,16 +791,18 @@ pub(super) fn cleanup_traced(
     body: Traced,
     live_out: Option<&str>,
     skip: Passes,
+    word: Option<u8>,
+    seen: &BTreeSet<String>,
 ) -> (Traced, Settle) {
     match body.into_parts() {
         (text, Some(origins)) => {
             let mut lines = Shadowed::new(&text, origins);
-            let settle = cleanup_settled(&mut lines, live_out, skip);
+            let settle = cleanup_settled(&mut lines, live_out, skip, word, seen);
             (lines.into_traced(), settle)
         }
         (text, None) => {
             let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-            let settle = cleanup_settled(&mut lines, live_out, skip);
+            let settle = cleanup_settled(&mut lines, live_out, skip, word, seen);
             let mut text = lines.join("\n");
             text.push('\n');
             (Traced::new(text, None), settle)
@@ -823,11 +835,19 @@ fn jumps_back(lines: &[String]) -> bool {
 /// * `lines` - The body lines as the emitter writes them.
 /// * `live_out` - The register a second result comes back in, if any.
 /// * `skip` - The passes left out ([`Passes`]).
+/// * `word` - The image's word in bits, `None` where it is not known.
+/// * `seen` - The names a reader outside the function sees.
 ///
 /// # Returns
 ///
 /// How the passes ended ([`Settle`]).
-fn cleanup_settled(lines: &mut impl Lines, live_out: Option<&str>, skip: Passes) -> Settle {
+fn cleanup_settled(
+    lines: &mut impl Lines,
+    live_out: Option<&str>,
+    skip: Passes,
+    word: Option<u8>,
+    seen: &BTreeSet<String>,
+) -> Settle {
     let fuel = CLEANUP_PASSES.saturating_add(lines.lines().len());
     let mut settle = cleanup_passes(lines, fuel, live_out, skip);
     let left = fuel.saturating_sub(settle.passes);
@@ -847,7 +867,7 @@ fn cleanup_settled(lines: &mut impl Lines, live_out: Option<&str>, skip: Passes)
             churn: again.churn,
         };
     }
-    if skip.runs(Pass::RecoverLoops) && loops::recover_loops(lines.lines()) {
+    if skip.runs(Pass::RecoverLoops) && loops::recover_loops(lines.lines(), word, seen) {
         lines.rewrote();
     }
     settle
@@ -1511,6 +1531,8 @@ mod dead_tests {
 
 #[cfg(test)]
 mod refold_tests {
+    use std::collections::BTreeSet;
+
     use super::refold_jumps;
 
     /// Arms a later pass left ending in the same jump, one braced and one
@@ -1572,11 +1594,36 @@ mod refold_tests {
             "L_2:",
             "return;",
         ];
-        let out =
-            super::drop_dead_results(&super::cleanup_text(&lines.join("\n"), Some("void")), "rax");
+        let out = super::drop_dead_results(
+            &super::cleanup_text(&lines.join("\n"), Some("void")),
+            "rax",
+            &BTreeSet::new(),
+        );
         assert!(out.contains("\"goto L_1;\""), "{out}");
         assert!(!out.contains("L_1:"), "{out}");
         assert!(!out.trim_end().ends_with("return;"), "{out}");
+    }
+
+    /// A dead result is dropped by the name the text prints the result
+    /// register by, RISC-V's `x10` too, but a global spelled like it keeps
+    /// its store.
+    #[test]
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "assertions are the point of a test"
+    )]
+    fn a_dead_result_drops_unless_a_global_is_spelled_like_it() {
+        let body = "if (a1 != 0) {\n  x10 = sub_1();\n  return;\n}\nsub_2();\nreturn;\n";
+        let none = BTreeSet::new();
+        assert_eq!(
+            super::drop_dead_results(body, "x10", &none),
+            "if (a1 != 0) {\n  sub_1();\n  return;\n}\nsub_2();\n"
+        );
+        let global = BTreeSet::from(["x10".to_owned()]);
+        assert_eq!(
+            super::drop_dead_results(body, "x10", &global),
+            "if (a1 != 0) {\n  x10 = sub_1();\n  return;\n}\nsub_2();\n"
+        );
     }
 }
 

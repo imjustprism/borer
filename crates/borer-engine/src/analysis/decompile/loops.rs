@@ -44,16 +44,24 @@ const DEAD_SCAN_MAX: usize = 200;
 /// # Arguments
 ///
 /// * `lines` - The body lines, rewritten in place.
+/// * `word` - The image's word in bits, `None` where the caller does not
+///   know it.
+/// * `seen` - The names a reader outside the function sees
+///   ([`Shown::seen`]).
 ///
 /// # Returns
 ///
 /// Whether anything was rewritten.
-pub(super) fn recover_loops(lines: &mut Vec<String>) -> bool {
+pub(super) fn recover_loops(
+    lines: &mut Vec<String>,
+    word: Option<u8>,
+    seen: &BTreeSet<String>,
+) -> bool {
     let mut changed = false;
     let mut k = 0;
     while k < lines.len() {
-        if guarded_loop(lines, k)
-            || positive_guarded_for(lines, k)
+        if guarded_loop(lines, k, word, seen)
+            || positive_guarded_for(lines, k, word, seen)
             || counted_while(lines, k)
             || returning_while(lines, k)
             || exit_arm(lines, k)
@@ -140,11 +148,18 @@ pub(super) fn guarded_parts(lines: &[String], k: usize) -> Option<Guarded> {
 ///
 /// * `lines` - The body lines.
 /// * `k` - The line of the `if`.
+/// * `word` - The image's word in bits, `None` where it is not known.
+/// * `seen` - The names a reader outside the function sees.
 ///
 /// # Returns
 ///
 /// Whether the `if` was a guarded loop and became a `while` or a `for`.
-fn guarded_loop(lines: &mut Vec<String>, k: usize) -> bool {
+fn guarded_loop(
+    lines: &mut Vec<String>,
+    k: usize,
+    word: Option<u8>,
+    seen: &BTreeSet<String>,
+) -> bool {
     let Some(parts) = guarded_parts(lines, k) else {
         return false;
     };
@@ -172,7 +187,7 @@ fn guarded_loop(lines: &mut Vec<String>, k: usize) -> bool {
                 || !same
                 || !apart(&parsed, at)
                 || !dead_after(lines, close + 1, pad, v)
-                || !hoistable(lines, &parsed, &parts.guard)
+                || !hoistable(lines, &parsed, &parts.guard, word, seen)
             {
                 return false;
             }
@@ -229,10 +244,9 @@ pub(super) fn apart(parsed: &[(&str, &str)], at: usize) -> bool {
 /// where the guard was false: each must be proved unobservable there and
 /// unable to trap.
 ///
-/// An init's variable must be a local of this function no address reaches:
-/// a numbered variable, a register, a frame slot or a parameter whose
-/// address no line takes; a global or a name of unknown kind stays under
-/// the `if`, since a callee or a caller sees the store. Its value may not
+/// An init's variable must be a local of this function no address reaches
+/// ([`hoist_local`]); a global or a name of unknown kind stays under the
+/// `if`, since a callee or a caller sees the store. Its value may not
 /// divide (a zero divisor traps), and every read of memory in it must be
 /// one the guard makes on every path ([`linear::always_reads`]), through
 /// names no earlier init sets: under `if (a1 != 0)`, an init `v =
@@ -243,25 +257,24 @@ pub(super) fn apart(parsed: &[(&str, &str)], at: usize) -> bool {
 /// * `lines` - The function's lines, for the addresses taken.
 /// * `parsed` - Each init's variable and value.
 /// * `guard` - The guard.
-pub(super) fn hoistable(lines: &[String], parsed: &[(&str, &str)], guard: &str) -> bool {
+/// * `word` - The image's word in bits, `None` where it is not known.
+/// * `seen` - The names a reader outside the function sees.
+pub(super) fn hoistable(
+    lines: &[String],
+    parsed: &[(&str, &str)],
+    guard: &str,
+    word: Option<u8>,
+    seen: &BTreeSet<String>,
+) -> bool {
     let Some(g) = linear::read(guard, 64) else {
         return false;
     };
     let mut made = Vec::new();
     linear::always_reads(&g, &mut made);
     parsed.iter().enumerate().all(|(i, (t, value))| {
-        let local = vars::is_var_name(t)
-            || linear::is_gpr(t)
-            || is_param_name(t)
-            || crate::analysis::protos::local_depth(t).is_some();
-        let amp = format!("&{t}");
-        let Some(v) = linear::read(value, 64).filter(|v| {
-            local
-                && !lines
-                    .iter()
-                    .any(|l| l.contains(&amp) && takes_address(l, t))
-                && !linear::divides(v)
-        }) else {
+        let Some(v) = linear::read(value, 64)
+            .filter(|v| hoist_local(lines, t, word, seen) && !linear::divides(v))
+        else {
             return false;
         };
         let mut reads = Vec::new();
@@ -283,6 +296,39 @@ pub(super) struct Counted {
     pub(super) idx: usize,
     /// The step's text.
     pub(super) step: String,
+}
+
+/// Tells whether a name is a variable of this function only: one a store
+/// to on the path that skipped a loop no reader outside the function sees.
+///
+/// That is a numbered variable, a parameter, a frame slot or a general
+/// register of the image's word ([`linear::is_word_gpr`]; none where the
+/// word is not known), with no address taken anywhere. A name a reader
+/// outside the function sees (a global, the register a second result
+/// comes back in) is none, whatever its spelling.
+///
+/// # Arguments
+///
+/// * `lines` - The function's lines.
+/// * `t` - The name.
+/// * `word` - The image's word in bits, `None` where it is not known.
+/// * `seen` - The names a reader outside the function sees
+///   ([`Shown::seen`]).
+pub(super) fn hoist_local(
+    lines: &[String],
+    t: &str,
+    word: Option<u8>,
+    seen: &BTreeSet<String>,
+) -> bool {
+    let kind = vars::is_var_name(t)
+        || is_param_name(t)
+        || crate::analysis::protos::local_depth(t).is_some()
+        || word.is_some_and(|w| linear::is_word_gpr(t, w));
+    let amp = format!("&{t}");
+    kind && !seen.contains(t)
+        && !lines
+            .iter()
+            .any(|l| l.contains(&amp) && takes_address(l, t))
 }
 
 /// Returns the lines that replace a guarded loop.
@@ -343,15 +389,25 @@ pub(super) fn guarded_lines(
 /// Rewrites `if ((int32_t)n > 0) { v = 0; do { B; v += 1; } while ((uint32_t)n != v); }`
 /// at line `k` as `for (v = 0; (int32_t)v < (int32_t)n; v += 1) { B }`.
 ///
+/// The counter's first value moves out of the guard, so the counter must
+/// be a name [`hoist_local`] takes.
+///
 /// # Arguments
 ///
 /// * `lines` - The body lines.
 /// * `k` - The line of the `if`.
+/// * `word` - The image's word in bits, `None` where it is not known.
+/// * `seen` - The names a reader outside the function sees.
 ///
 /// # Returns
 ///
 /// Whether the guarded loop became a `for`.
-fn positive_guarded_for(lines: &mut Vec<String>, k: usize) -> bool {
+fn positive_guarded_for(
+    lines: &mut Vec<String>,
+    k: usize,
+    word: Option<u8>,
+    seen: &BTreeSet<String>,
+) -> bool {
     let Some(open) = lines.get(k) else {
         return false;
     };
@@ -381,6 +437,7 @@ fn positive_guarded_for(lines: &mut Vec<String>, k: usize) -> bool {
         .filter(|l| indent_of(l) == inner)
         .and_then(|l| plain_assignment(l))
         .filter(|(lhs, _)| is_register_name(lhs) || vars::is_var_name(lhs))
+        .filter(|(lhs, _)| hoist_local(lines, lhs, word, seen))
     else {
         return false;
     };
@@ -969,9 +1026,11 @@ mod tests {
     //! The loop rewrites on hand-written text, each beside the case that
     //! must keep its form.
 
+    use std::collections::BTreeSet;
+
     use super::{decided_loops, guarded_loops, recover_loops};
 
-    /// Runs the rewrites over a body.
+    /// Runs the rewrites over a body, at a 64-bit word.
     ///
     /// # Arguments
     ///
@@ -981,8 +1040,24 @@ mod tests {
     ///
     /// The text after the rewrites.
     pub(super) fn run(body: &str) -> String {
+        run_at(body, Some(64), &BTreeSet::new())
+    }
+
+    /// Runs the rewrites over a body at a word, with the names a reader
+    /// outside the function sees.
+    ///
+    /// # Arguments
+    ///
+    /// * `body` - The text, one statement per line.
+    /// * `word` - The image's word in bits, `None` where it is not known.
+    /// * `seen` - The names a reader outside the function sees.
+    ///
+    /// # Returns
+    ///
+    /// The text after the rewrites.
+    fn run_at(body: &str, word: Option<u8>, seen: &BTreeSet<String>) -> String {
         let mut lines: Vec<String> = body.lines().map(str::to_owned).collect();
-        recover_loops(&mut lines);
+        recover_loops(&mut lines, word, seen);
         lines.join("\n") + "\n"
     }
 
@@ -1239,7 +1314,7 @@ mod tests {
     ///
     /// The text after the rewrite.
     fn prove(text: &str) -> String {
-        guarded_loops(text.to_owned(), 64)
+        guarded_loops(text.to_owned(), 64, &BTreeSet::new())
     }
 
     /// A guard that is the loop's test after every first value is put in,
@@ -1374,6 +1449,114 @@ mod tests {
         assert_eq!(prove(&text), text);
     }
 
+    /// Returns a function whose guarded loop counts `r` up from 0.
+    ///
+    /// # Arguments
+    ///
+    /// * `r` - The counter's name.
+    fn counting(r: &str) -> String {
+        format!(
+            "void f(uint32_t a2)\n{{\n  if (a2 != 0) {{\n    {r} = 0;\n    do {{\n      sub_1();\n      {r} += 1;\n    }} while (a2 != {r});\n  }}\n  return;\n}}\n"
+        )
+    }
+
+    /// Returns the names a reader outside the function sees, as a set.
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - The names.
+    fn seen(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    /// A register is a hoist target only where the image's word has it and
+    /// it is no stack, frame or link register, and a name a reader outside
+    /// the function sees is none whatever its spelling.
+    #[test]
+    fn only_a_general_register_of_the_word_is_a_hoist_target() {
+        let kept = [
+            ("rbp", &[][..], 64),
+            ("x29", &[], 64),
+            ("x30", &[], 64),
+            ("r1", &[], 64),
+            ("eax", &[], 64),
+            ("r8", &["r8"], 64),
+            ("r11", &[], 32),
+            ("r7", &[], 32),
+            ("lr", &[], 32),
+            ("x5", &[], 32),
+            ("rax", &[], 32),
+            ("r1", &["r1"], 32),
+        ];
+        for (r, outside, word) in kept {
+            let text = counting(r);
+            assert_eq!(
+                guarded_loops(text.clone(), word, &seen(outside)),
+                text,
+                "{r} at {word}"
+            );
+        }
+        assert_eq!(
+            guarded_loops(counting("x12"), 32, &seen(&["r8"])),
+            "void f(uint32_t a2)\n{\n  for (x12 = 0; a2 != x12; x12 += 1) {\n    sub_1();\n  }\n  return;\n}\n"
+        );
+        assert_eq!(
+            guarded_loops(counting("r8"), 64, &seen(&["r1"])),
+            "void f(uint32_t a2)\n{\n  for (r8 = 0; a2 != r8; r8 += 1) {\n    sub_1();\n  }\n  return;\n}\n"
+        );
+    }
+
+    /// The syntactic rule reads a register by the word it is given: arm32's
+    /// `r4` is a local of a 32-bit image and x64's `rax` none of it.
+    #[test]
+    fn the_syntactic_rule_reads_registers_by_the_word() {
+        let body = |r: &str| {
+            format!(
+                "if (a2 != 0) {{\n  {r} = 0;\n  do {{\n    sub_1({r});\n    {r} += 1;\n  }} while (a2 != {r});\n}}\nreturn 0;\n"
+            )
+        };
+        assert_eq!(
+            run_at(&body("r4"), Some(32), &BTreeSet::new()),
+            "for (r4 = 0; a2 != r4; r4 += 1) {\n  sub_1(r4);\n}\nreturn 0;\n"
+        );
+        assert_eq!(
+            run_at(&body("rax"), Some(32), &BTreeSet::new()),
+            body("rax")
+        );
+        assert_eq!(run_at(&body("r4"), None, &BTreeSet::new()), body("r4"));
+    }
+
+    /// The register a second result comes back in stays under its guard:
+    /// the `return` does not name it, and the caller reads it all the same.
+    #[test]
+    fn a_second_result_register_is_no_hoist_target() {
+        let body = "if (a1 != 0) {\n  edx = 0;\n  do {\n    sub_1();\n    edx += 1;\n  } while (a1 != edx);\n}\nreturn eax;\n";
+        assert_eq!(run_at(body, Some(32), &seen(&["edx"])), body);
+        assert_eq!(
+            run_at(body, Some(32), &BTreeSet::new()),
+            "for (edx = 0; a1 != edx; edx += 1) {\n  sub_1();\n}\nreturn eax;\n"
+        );
+        let text = "void f(uint32_t a1)\n{\n  if (a1 != 0) {\n    edx = 0;\n    do {\n      sub_1();\n      edx += 1;\n    } while (a1 != edx);\n  }\n  return;\n}\n";
+        assert_eq!(guarded_loops(text.to_owned(), 32, &seen(&["edx"])), text);
+    }
+
+    /// The positive-count `for` moves its counter's first value out of the
+    /// guard too, so a name a reader outside sees stays under it there.
+    #[test]
+    fn a_positive_count_keeps_an_outside_name_under_its_guard() {
+        let body = |v: &str| {
+            format!(
+                "if ((int32_t)a1 > 0) {{\n  {v} = 0;\n  do {{\n    sub_1();\n    {v} += 1;\n  }} while ({v} != (uint32_t)a1);\n}}\nreturn rax;\n"
+            )
+        };
+        assert_eq!(run_at(&body("rdx"), Some(64), &seen(&["rdx"])), body("rdx"));
+        assert_eq!(run_at(&body("r8"), Some(64), &seen(&["r8"])), body("r8"));
+        assert_eq!(
+            run_at(&body("rdx"), Some(64), &BTreeSet::new()),
+            "for (rdx = 0; (int32_t)rdx < (int32_t)a1; rdx += 1) {\n  sub_1();\n}\nreturn rax;\n"
+        );
+    }
+
     /// An init that divides, or stores to a global, stays under its guard:
     /// moved out it would trap, or a reader outside would see the store.
     #[test]
@@ -1391,8 +1574,8 @@ mod tests {
     /// the guard does not make on every path.
     ///
     /// The skipping path would read it too, and a read in the right side of
-    /// `&&` is one the guard may skip. An arm32 register is a local all the
-    /// same.
+    /// `&&` is one the guard may skip. An arm32 register is a local of a
+    /// 32-bit image and none of a 64-bit one.
     #[test]
     fn an_init_reading_other_memory_stays_under_its_guard() {
         let text = "if (*(uint64_t*)rcx != 0) {\n  rsi = *(uint64_t*)(rdx + 8);\n  rax = *(uint64_t*)rcx;\n  do {\n    sub_1(rax, rsi);\n    rax = *(uint64_t*)rax;\n  } while (rax != 0);\n}\nreturn 0;\n";
@@ -1406,12 +1589,28 @@ mod tests {
 }
 return 0;
 ";
-        assert_eq!(
-            run(arm),
-            "for (r4 = 0; a2 != r4; r4 += 1) {
-  sub_1(r4);
+        assert_eq!(run(arm), arm);
+        let arm32 = "void f(uint32_t a2)
+{
+  if (a2 != 0) {
+    r4 = 0;
+    do {
+      sub_1(r4);
+      r4 += 1;
+    } while (a2 != r4);
+  }
+  return;
 }
-return 0;
+";
+        assert_eq!(
+            guarded_loops(arm32.to_owned(), 32, &BTreeSet::new()),
+            "void f(uint32_t a2)
+{
+  for (r4 = 0; a2 != r4; r4 += 1) {
+    sub_1(r4);
+  }
+  return;
+}
 "
         );
         let short = "if (rcx != 0 && *(uint64_t*)rcx != 0) {\n  rsi = *(uint64_t*)rcx;\n  rax = rcx;\n  do {\n    sub_1(rax, rsi);\n    rax = *(uint64_t*)(rax + 8);\n  } while (rax != 0 && *(uint64_t*)rax != 0);\n}\nreturn 0;\n";

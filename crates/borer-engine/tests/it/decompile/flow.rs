@@ -2038,3 +2038,28 @@ fn a_store_to_a_global_stays_under_its_guard() {
     let store = text.find("counter = 0;").unwrap_or(0);
     assert!(guard < store, "{text}");
 }
+
+/// A global named like a 64-bit register keeps its store under the loop's
+/// guard: the path that skips the loop must not write it.
+///
+/// `test edi,edi; je O; mov dword [rip+r8],0; L: add dword [rip+r8],1;
+/// cmp [rip+r8],edi; jne L; O: ret` with the data symbol `r8` at
+/// `0x140003000`.
+#[test]
+fn a_global_named_like_a_register_keeps_its_store_under_its_guard() {
+    let code = [
+        0x85, 0xff, // ASM: test edi,edi
+        0x74, 0x19, // ASM: je 0x14000101d
+        0xc7, 0x05, 0xf2, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, // ASM: mov dword [rip+0x1ff2],0
+        0x83, 0x05, 0xeb, 0x1f, 0x00, 0x00, 0x01, // ASM: add dword [rip+0x1feb],1
+        0x39, 0x3d, 0xe5, 0x1f, 0x00, 0x00, // ASM: cmp [rip+0x1fe5],edi
+        0x75, 0xf1, // ASM: jne 0x14000100e
+        0xc3, // ASM: ret
+    ];
+    let p = program64_with_globals(&code, false, &[("r8", 0x1_4000_3000)]);
+    assert_eq!(
+        decompiled(&p, 0x1_4000_1000),
+        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint32_t a1)\nuint32_t r8; // @ 0x140003000\n\nif (a1 != 0) {\n  r8 = 0;\n  do {\n    r8 += 1;\n  } while ((uint32_t)r8 != a1);\n}\n"
+    );
+}

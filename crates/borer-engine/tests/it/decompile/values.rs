@@ -1722,3 +1722,83 @@ fn a_typed_pointer_step_keeps_its_byte_count_whole() {
         assert!(out.lines().any(|l| l.trim() == want), "{want}\n{out}");
     }
 }
+
+/// `test rdi,rdi; je O; mov qword [rip+g],0; L: add qword [rip+g],1;
+/// cmp [rip+g],rdi; jne L; O: ret`: a guarded loop that counts the qword
+/// global `g` at `0x140003000` up to `a1`.
+const COUNT_GLOBAL: [u8; 34] = [
+    0x48, 0x85, 0xff, // ASM: test rdi,rdi
+    0x74, 0x1c, // ASM: je 0x140001021
+    0x48, 0xc7, 0x05, 0xf0, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, // ASM: mov qword [rip+0x1ff0],0
+    0x48, 0x83, 0x05, 0xe8, 0x1f, 0x00, 0x00, 0x01, // ASM: add qword [rip+0x1fe8],1
+    0x48, 0x39, 0x3d, 0xe1, 0x1f, 0x00, 0x00, // ASM: cmp [rip+0x1fe1],rdi
+    0x75, 0xef, // ASM: jne 0x140001010
+    0xc3, // ASM: ret
+];
+
+/// A qword global named like a 64-bit register keeps its first value under
+/// the loop's guard in the cleanup's loop recovery too, which runs before
+/// the globals are declared.
+///
+/// [`COUNT_GLOBAL`] with the data symbol `r8` at `0x140003000`.
+#[test]
+fn a_qword_global_named_like_a_register_keeps_its_init_under_its_guard() {
+    let p = program64_with_globals(&COUNT_GLOBAL, false, &[("r8", 0x1_4000_3000)]);
+    assert_eq!(
+        decompiled(&p, 0x1_4000_1000),
+        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint64_t a1)\nuint64_t r8; // @ 0x140003000\n\nif (a1 != 0) {\n  r8 = 0;\n  do {\n    r8 += 1;\n  } while (r8 != a1);\n}\n"
+    );
+}
+
+/// The register a second result comes back in keeps its first value under
+/// the loop's guard.
+///
+/// The `return` does not name it, but the caller reads it after the call.
+///
+/// The caller is `push 5; call F; add esp,4; mov eax,edx; ret`; `F` is
+/// `mov ecx,[esp+4]; test ecx,ecx; je O; xor edx,edx; L: inc edx; cmp
+/// edx,ecx; jne L; O: mov eax,1; ret`.
+#[test]
+fn a_second_result_register_keeps_its_init_under_its_guard() {
+    let mut code = vec![
+        0x6a, 0x05, // ASM: push 5
+        0xe8, 0x19, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x83, 0xc4, 0x04, // ASM: add esp,4
+        0x89, 0xd0, // ASM: mov eax,edx
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(&[
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx,[esp+4]
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x74, 0x07, // ASM: je 0x40102f
+        0x31, 0xd2, // ASM: xor edx,edx
+        0x42, // ASM: inc edx
+        0x39, 0xca, // ASM: cmp edx,ecx
+        0x75, 0xfb, // ASM: jne 0x40102a
+        0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov eax,1
+        0xc3, // ASM: ret
+    ]);
+    let p = program32(&code);
+    assert_eq!(
+        decompiled(&p, 0x40_1020),
+        "// sub_401020 @ 0x401020: 9 instructions, 4 blocks\n// signature: uint32_t sub_401020(uint32_t a1)\n// hands back edx: a caller reads it after the call\nuint32_t edx;\n\nif (a1 != 0) {\n  edx = 0;\n  do {\n    edx += 1;\n  } while (edx != a1);\n}\nreturn 1;\n"
+    );
+}
+
+/// A global the overlay names like a register keeps its first value under
+/// the loop's guard: the name the text spells it by is the overlay's.
+///
+/// [`COUNT_GLOBAL`] with `g` named `rax`.
+#[test]
+fn a_global_the_overlay_names_like_a_register_keeps_its_init_under_its_guard() {
+    let p = program64_with_globals(&COUNT_GLOBAL, false, &[]);
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    o.names.insert(0x1_4000_3000, "rax".to_owned());
+    assert_eq!(
+        decompile(&p, &a, &o, 0x1_4000_1000).unwrap_or_default(),
+        "// sub_140001000 @ 0x140001000: 7 instructions, 4 blocks\n// signature: void sub_140001000(uint64_t a1)\nuint64_t rax; // @ 0x140003000\n\nif (a1 != 0) {\n  rax = 0;\n  do {\n    rax += 1;\n  } while (rax != a1);\n}\n"
+    );
+}

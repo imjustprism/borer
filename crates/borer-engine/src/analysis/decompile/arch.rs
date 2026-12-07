@@ -334,13 +334,13 @@ pub(super) trait Lifter {
     /// * `code` - Each block's instructions.
     fn witness(code: Vec<Vec<Self::Insn>>) -> replay::Code;
 
-    /// Names the registers a result and a second result come back in, as
-    /// the text names them.
+    /// Returns the registers a result and a second result come back in,
+    /// which [`Names::key`] spells as the text does.
     ///
     /// # Arguments
     ///
     /// * `bitness` - The register width: 32 or 64.
-    fn result_names(bitness: u32) -> (&'static str, &'static str);
+    fn result_keys(bitness: u32) -> [Key; 2];
 }
 
 /// x86 and x86-64, decoded by iced-x86 and lifted by [`lift`].
@@ -482,11 +482,11 @@ impl Lifter for X86 {
         replay::Code::X86(code)
     }
 
-    fn result_names(bitness: u32) -> (&'static str, &'static str) {
+    fn result_keys(bitness: u32) -> [Key; 2] {
         if bitness == 64 {
-            ("rax", "rdx")
+            [Key::Reg(Register::RAX), Key::Reg(Register::RDX)]
         } else {
-            ("eax", "edx")
+            [Key::Reg(Register::EAX), Key::Reg(Register::EDX)]
         }
     }
 }
@@ -623,8 +623,8 @@ impl Lifter for A64 {
         replay::Code::A64(code)
     }
 
-    fn result_names(_bitness: u32) -> (&'static str, &'static str) {
-        ("x0", "x1")
+    fn result_keys(_bitness: u32) -> [Key; 2] {
+        [Key::A64(a64::Reg::X(0)), Key::A64(a64::Reg::X(1))]
     }
 }
 
@@ -758,8 +758,8 @@ impl Lifter for A32 {
         replay::Code::A32(code)
     }
 
-    fn result_names(_bitness: u32) -> (&'static str, &'static str) {
-        ("r0", "r1")
+    fn result_keys(_bitness: u32) -> [Key; 2] {
+        [Key::A32(a32::Reg::R(0)), Key::A32(a32::Reg::R(1))]
     }
 }
 
@@ -893,7 +893,7 @@ impl Lifter for Rv {
         replay::Code::Rv(code)
     }
 
-    fn result_names(_bitness: u32) -> (&'static str, &'static str) {
-        ("a0", "a1")
+    fn result_keys(_bitness: u32) -> [Key; 2] {
+        [Key::Rv(rv::Reg::X(10)), Key::Rv(rv::Reg::X(11))]
     }
 }
