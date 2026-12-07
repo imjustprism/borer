@@ -1,5 +1,5 @@
-//! The BMI1 and BMI2 instructions, lifted and checked against the
-//! emulator.
+//! The BMI1 and BMI2 instructions and the AVX lane extract to memory,
+//! lifted and checked against the emulator.
 //!
 //! Each block runs under sixteen seeds of random registers, and again with
 //! the count, index or source at the edges the manual defines apart: a
@@ -154,6 +154,16 @@ fn bmi_in_32_bit_code_agrees_with_the_emulator() {
     ]);
 }
 
+/// A low lane extract to memory is the sixteen-byte store of the `xmm`
+/// register the machine writes.
+#[test]
+fn a_low_lane_extract_to_memory_agrees_with_the_emulator() {
+    agrees_with_the_emulator_64(&[
+        0xc4, 0xe3, 0x7d, 0x19, 0x51, 0x10, 0x00, // ASM: vextractf128 [rcx + 0x10], ymm2, 0
+        0xc3, // ASM: ret
+    ]);
+}
+
 /// The BMI instructions read as the C they compute, not as assembly: a
 /// shift by the count modulo 32, a complement and, and the bits below an
 /// index (the source whole at or past 32).
@@ -170,6 +180,40 @@ fn bmi_instructions_read_as_c() {
             "return (a4 < 32 ? ~(a2 << (a1 & 0x1f)) & a3 & (((uint64_t)1 << a4) - 1) : ~(a2 << \
              (a1 & 0x1f)) & a3);\n"
         ),
+        "{text}"
+    );
+}
+
+/// A low lane extract to memory reads as the sixteen-byte store of the
+/// `xmm` register, and an upper lane extract, whose value the lifter does
+/// not track, stays assembly.
+#[test]
+fn a_lane_extract_to_memory_reads_as_a_store_or_asm() {
+    let low = dc64(&[
+        0xc4, 0xe3, 0x7d, 0x39, 0x01, 0x00, // ASM: vextracti128 xmmword ptr [rcx], ymm0, 0
+        0xc3, // ASM: ret
+    ]);
+    let high = dc64(&[
+        0xc4, 0xe3, 0x7d, 0x39, 0x01, 0x01, // ASM: vextracti128 xmmword ptr [rcx], ymm0, 1
+        0xc3, // ASM: ret
+    ]);
+    assert!(low.ends_with("\n*(uint128_t*)a1 = xmm0;\n"), "{low}");
+    assert!(
+        high.ends_with("\n/* asm: vextracti128 [rcx],ymm0,1 */\n"),
+        "{high}"
+    );
+}
+
+/// An EVEX opmask stays assembly: a merge-masked `vaddss` read as the
+/// unmasked sum would claim a lane the mask may keep.
+#[test]
+fn an_evex_opmask_stays_asm() {
+    let text = dc64(&[
+        0x62, 0xf1, 0x76, 0x09, 0x58, 0xc2, // ASM: vaddss xmm0 {k1}, xmm1, xmm2
+        0xc3, // ASM: ret
+    ]);
+    assert!(
+        text.ends_with("\n/* asm: vaddss xmm0{k1},xmm1,xmm2 */\nreturn xmm0;\n"),
         "{text}"
     );
 }

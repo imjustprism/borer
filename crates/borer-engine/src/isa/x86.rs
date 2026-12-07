@@ -65,9 +65,9 @@ mod regbank;
 
 pub use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, ConditionCode, ConstantOffsets, Decoder,
-    DecoderOptions, FlowControl, Formatter, FormatterOutput, FormatterTextKind, Instruction,
-    InstructionBlock, InstructionInfoFactory, MemorySize, Mnemonic, NasmFormatter, NumberKind,
-    OpAccess, OpKind, PrefixKind, Register, RflagsBits,
+    DecoderOptions, EncodingKind, FlowControl, Formatter, FormatterOutput, FormatterTextKind,
+    Instruction, InstructionBlock, InstructionInfoFactory, MemorySize, Mnemonic, NasmFormatter,
+    NumberKind, OpAccess, OpKind, PrefixKind, Register, RflagsBits,
 };
 pub(crate) use regbank::{
     as_xmm, gpr_bank_index, sized_register, st_depth, st_depth_mod8, st_register, xmm_slot,

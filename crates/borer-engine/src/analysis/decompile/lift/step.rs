@@ -315,7 +315,7 @@ impl Exec<'_, '_> {
         if self.entry {
             self.empty_x87_at_entry();
         }
-        if self.x87(instr) {
+        if self.x87(instr) || self.evex_masked(instr) {
             return;
         }
         match mn {

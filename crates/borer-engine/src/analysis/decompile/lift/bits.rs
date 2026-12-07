@@ -1,9 +1,10 @@
 //! The integer instructions past [`Exec::step`]'s own arms: the BMI1 and
-//! BMI2 bit manipulations.
+//! BMI2 bit manipulations, and a low lane extract to memory.
 //!
 //! Each model is the instruction's exact value at its width; a form whose
 //! value no expression here states (`bextr` with a control no constant
-//! gives) stays unmodeled. The flags the manual leaves undefined after an
+//! gives, an upper lane extract, an EVEX opmask or broadcast) stays
+//! unmodeled. The flags the manual leaves undefined after an
 //! instruction are never claimed for a reader that needs them.
 
 use super::step::widen64;
@@ -36,6 +37,15 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Mulx if gpr && instr.op_count() == 3 => {
                 self.mulx(instr, bits);
+                true
+            }
+            Mnemonic::Vextracti128 | Mnemonic::Vextractf128
+                if instr.op0_kind() == OpKind::Memory
+                    && instr.op_count() == 3
+                    && instr.immediate8() & 1 == 0 =>
+            {
+                let low = self.val(instr, 1);
+                self.store(instr, low);
                 true
             }
             _ => false,
@@ -209,6 +219,25 @@ impl Exec<'_, '_> {
         } else {
             v
         }
+    }
+
+    /// Marks an EVEX instruction with an opmask, zeroing or an embedded
+    /// broadcast unmodeled: no model here reads them.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The instruction.
+    ///
+    /// # Returns
+    ///
+    /// Whether it was one, so the caller lifts nothing more of it.
+    pub(super) fn evex_masked(&mut self, instr: &Instruction) -> bool {
+        let masked =
+            instr.op_mask() != Register::None || instr.zeroing_masking() || instr.is_broadcast();
+        if masked {
+            self.unmodeled(instr);
+        }
+        masked
     }
 
     /// Lifts `mulx hi, lo, src`: the unsigned product of rdx (edx) and

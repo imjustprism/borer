@@ -7,7 +7,7 @@ use super::{
     mem_bytes, reg_bits, seg_slot,
 };
 use crate::isa::x86::{
-    Instruction, Mnemonic, OpKind, Register, gpr_bank_index, sized_register, xmm_slot,
+    EncodingKind, Instruction, Mnemonic, OpKind, Register, gpr_bank_index, sized_register, xmm_slot,
 };
 use crate::num::{from_usize, lo8};
 
@@ -86,6 +86,9 @@ impl Emulator<'_> {
 
     /// Writes a 128-bit vector to operand 0.
     ///
+    /// A VEX or EVEX write to an `xmm` register zeroes the `ymm` half
+    /// above it, as the hardware does; a legacy SSE write leaves it.
+    ///
     /// # Arguments
     ///
     /// * `i` - The instruction.
@@ -100,6 +103,9 @@ impl Emulator<'_> {
             OpKind::Register => match xmm_slot(i.op0_register()) {
                 Some(k) => {
                     self.xmm[k] = v;
+                    if i.encoding() != EncodingKind::Legacy {
+                        self.ymm_hi[k] = Some(0);
+                    }
                     Ok(())
                 }
                 None => Err(Stop::Unmodeled(format!("vector {:?}", i.op0_register()))),

@@ -401,14 +401,13 @@ pub struct Emulator<'a> {
     ///
     /// The ISA's `ymm0..15` are `xmm0..15` plus these halves, so a 256-bit
     /// register read is its register's `xmm` lane and this half above it.
-    /// Only the instructions whose two 128-bit halves compute independently
-    /// touch them; anything that crosses the boundary stays unmodeled. A
-    /// ymm memory access moves the low lane alone (the width the
-    /// decompiler's type tree models and the block verifier compares), so
-    /// these halves ride along in register-to-register moves and never
-    /// reach memory; a VEX.128 write the hardware would zero the upper
-    /// half with leaves the half as the last 256-bit write left it.
-    ymm_hi: [u128; 16],
+    /// `None` is a half not known: at entry, after a 256-bit load (a ymm
+    /// memory access moves the low lane alone, the width the decompiler's
+    /// type tree models and the block verifier compares), or computed from
+    /// an unknown half; reading one out of the register stops the run
+    /// unmodeled. `vzeroupper` and a VEX write to an `xmm` register zero
+    /// a half, a legacy SSE write leaves it.
+    ymm_hi: [Option<u128>; 16],
     /// The x87 register stack, as doubles, with `fpu_top` naming `st(0)`.
     ///
     /// The hardware keeps eighty-bit values. A double is exact for every
@@ -799,7 +798,7 @@ impl<'a> Emulator<'a> {
             ticks: 0,
             stop_at: None,
             xmm: [0; 16],
-            ymm_hi: [0; 16],
+            ymm_hi: [None; 16],
             fpu: [0.0; 8],
             fpu_top: 0,
             segs: [0; 6],
@@ -1059,8 +1058,8 @@ impl<'a> Emulator<'a> {
     ///
     /// # Returns
     ///
-    /// The low 128 bits of each register, which is all the emulator holds:
-    /// an upper `ymm` half reads as zero.
+    /// The low 128 bits of each register; the upper `ymm` halves, known or
+    /// not ([`Emulator::ymm_hi`]), are not part of it.
     #[must_use]
     pub fn xmm(&self) -> [u128; 16] {
         self.xmm

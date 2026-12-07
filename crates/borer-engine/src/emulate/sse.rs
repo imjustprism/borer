@@ -3,9 +3,10 @@
 //! hash routines are built from.
 //!
 //! The 128-bit forms run the models below; the 256-bit forms whose two
-//! 128-bit halves compute independently run as lane pairs over them, and
-//! the ones that cross the boundary between the halves (the cross-lane
-//! shuffles, inserts and gathers) stay unmodeled.
+//! 128-bit halves compute independently run as lane pairs over them, the
+//! extracts, inserts and permutes of whole halves move them, and the rest
+//! that cross the boundary between the halves (the finer cross-lane
+//! shuffles and the gathers) stay unmodeled.
 //!
 //! Measured over eight Windows binaries after the integer instructions were
 //! modeled, these were what stopped the emulator: a C runtime's `strlen`
@@ -16,7 +17,7 @@
 //! not modeled.
 
 use super::{Emulator, Stop, lane_bits, lo64, mask, packed, reg_bits, sign_extend, ymm_index};
-use crate::isa::x86::{Instruction, Mnemonic, OpKind, xmm_slot};
+use crate::isa::x86::{Instruction, Mnemonic, OpKind, Register, xmm_slot};
 use crate::num::lo32;
 
 /// `MXCSR` as the process starts: every exception masked, round to nearest.
@@ -244,23 +245,34 @@ impl Emulator<'_> {
     /// # Returns
     ///
     /// `None` when `m` is not one, so the caller reports it unmodeled: a
-    /// `zmm` form, or a 256-bit form whose halves do not compute
-    /// independently (the cross-lane shuffles and inserts), which only a
-    /// full 256-bit model could answer.
+    /// `zmm` form, or a 256-bit form whose halves neither compute
+    /// independently nor move whole (the finer cross-lane shuffles), which
+    /// only a full 256-bit model could answer.
     pub(super) fn vector_op(
         &mut self,
         i: &Instruction,
         m: Mnemonic,
     ) -> Option<Result<Option<u64>, Stop>> {
+        if i.op_mask() != Register::None || i.zeroing_masking() || i.is_broadcast() {
+            return Some(Err(Stop::Unmodeled(format!(
+                "{m:?} with an opmask or broadcast"
+            ))));
+        }
         let vector = |n: u32| i.op_kind(n) == OpKind::Register;
         if (0..i.op_count()).any(|n| vector(n) && i.op_register(n).is_zmm()) {
             return None;
         }
         if (0..i.op_count()).any(|n| vector(n) && i.op_register(n).is_ymm()) {
-            return self.ymm_pair(i, m).map(|run| run.map(|()| None));
+            return self
+                .ymm_pair(i, m)
+                .or_else(|| self.lane_move(i, m))
+                .map(|run| run.map(|()| None));
         }
         let run = match m {
-            Mnemonic::Vzeroupper => Ok(()),
+            Mnemonic::Vzeroupper => {
+                self.ymm_hi = [Some(0); 16];
+                Ok(())
+            }
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.store(i, MXCSR_DEFAULT),
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => Ok(()),
             _ => self.vector_step(i, m)?,
@@ -327,11 +339,17 @@ impl Emulator<'_> {
     /// The body of [`Emulator::ymm_pair`], once the instruction is known to
     /// be one whose halves compute independently.
     ///
+    /// An xor, and-not or subtract of one register with itself zeroes the
+    /// upper half even where it was not known.
+    ///
     /// # Errors
     ///
     /// When an operand cannot be read or written.
     fn ymm_step(&mut self, i: &Instruction, m: Mnemonic) -> Result<(), Stop> {
         use Mnemonic as M;
+        let same = i.op_count() == 3
+            && i.op_kind(2) == OpKind::Register
+            && i.op_register(1) == i.op_register(2);
         match m {
             M::Vmovdqa | M::Vmovdqu | M::Vmovaps | M::Vmovups | M::Vmovapd | M::Vmovupd => {
                 let (lo, hi) = self.wide_operand(i, 1)?;
@@ -350,13 +368,23 @@ impl Emulator<'_> {
             | M::Vxorps
             | M::Vxorpd => {
                 let ((al, ah), (bl, bh)) = (self.wide_operand(i, 1)?, self.wide_operand(i, 2)?);
-                let f = match m {
+                let f: fn(u128, u128) -> u128 = match m {
                     M::Vpandn | M::Vandnps | M::Vandnpd => |a: u128, b: u128| !a & b,
                     M::Vpor | M::Vorps | M::Vorpd => |a: u128, b: u128| a | b,
                     M::Vpxor | M::Vxorps | M::Vxorpd => |a: u128, b: u128| a ^ b,
                     _ => |a: u128, b: u128| a & b,
                 };
-                self.wide_store(i, f(al, bl), f(ah, bh))
+                let zero = same
+                    && matches!(
+                        m,
+                        M::Vpandn | M::Vandnps | M::Vandnpd | M::Vpxor | M::Vxorps | M::Vxorpd
+                    );
+                let hi = if zero {
+                    Some(0)
+                } else {
+                    ah.zip(bh).map(|(a, b)| f(a, b))
+                };
+                self.wide_store(i, f(al, bl), hi)
             }
             _ => {
                 let ((al, ah), (bl, bh)) = (self.wide_operand(i, 1)?, self.wide_operand(i, 2)?);
@@ -369,19 +397,97 @@ impl Emulator<'_> {
                         packed(a, b, bits, u64::wrapping_add)
                     }
                 };
-                self.wide_store(i, lane_op(al, bl), lane_op(ah, bh))
+                let hi = if same && sub {
+                    Some(0)
+                } else {
+                    ah.zip(bh).map(|(a, b)| lane_op(a, b))
+                };
+                self.wide_store(i, lane_op(al, bl), hi)
+            }
+        }
+    }
+
+    /// A 256-bit instruction that moves whole 128-bit lanes:
+    /// `vextracti128` and `vextractf128`, `vinserti128` and `vinsertf128`,
+    /// `vperm2i128` and `vperm2f128`.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction, with at least one `ymm` register operand.
+    /// * `m` - Its mnemonic.
+    ///
+    /// # Returns
+    ///
+    /// `None` when the instruction is not one of these, so the caller
+    /// reports it unmodeled.
+    fn lane_move(&mut self, i: &Instruction, m: Mnemonic) -> Option<Result<(), Stop>> {
+        use Mnemonic as M;
+        let moves = matches!(
+            m,
+            M::Vextracti128
+                | M::Vextractf128
+                | M::Vinserti128
+                | M::Vinsertf128
+                | M::Vperm2i128
+                | M::Vperm2f128
+        );
+        moves.then(|| self.lane_step(i, m))
+    }
+
+    /// The body of [`Emulator::lane_move`].
+    ///
+    /// SPEC: Intel SDM Vol. 2. An extract writes the lane bit 0 of its
+    /// immediate picks, to memory or to an `xmm` register whose upper half
+    /// it clears ([`Emulator::vector_store`]). An insert copies its first source and replaces the lane
+    /// bit 0 picks with its 128-bit second source. `vperm2i128` fills each
+    /// lane of the destination from the one of the four source lanes its
+    /// immediate's bits 1:0 (low lane) or 5:4 (high lane) name, or with
+    /// zero where bit 3 or bit 7 is set.
+    ///
+    /// # Errors
+    ///
+    /// When an operand cannot be read or written, or unmodeled where a lane
+    /// leaving the register's upper half to an `xmm` register or memory is
+    /// not known ([`Emulator::ymm_hi`]).
+    fn lane_step(&mut self, i: &Instruction, m: Mnemonic) -> Result<(), Stop> {
+        use Mnemonic as M;
+        let imm = i.immediate8();
+        let (lo, hi) = self.wide_operand(i, 1)?;
+        match m {
+            M::Vextracti128 | M::Vextractf128 => {
+                let half = if imm & 1 == 1 { hi } else { Some(lo) };
+                self.vector_store(i, half.ok_or_else(|| unknown_lane(m))?)
+            }
+            M::Vinserti128 | M::Vinsertf128 => {
+                let x = self.vector_operand(i, 2)?;
+                if imm & 1 == 1 {
+                    self.wide_store(i, lo, Some(x))
+                } else {
+                    self.wide_store(i, x, hi)
+                }
+            }
+            _ => {
+                let (lo2, hi2) = self.wide_operand(i, 2)?;
+                let lanes = [Some(lo), hi, Some(lo2), hi2];
+                let pick = |sel: u8| match lanes.get(usize::from(sel & 3)) {
+                    Some(&v) if sel & 8 == 0 => v,
+                    _ => Some(0),
+                };
+                let low = pick(imm).ok_or_else(|| unknown_lane(m))?;
+                self.wide_store(i, low, pick(imm >> 4))
             }
         }
     }
 
     /// Reads operand `n` as the two 128-bit halves of a 256-bit value: an
-    /// `ymm` register's low and upper halves, or the low 128 bits of memory.
+    /// `ymm` register's low and upper halves, or the low 128 bits of memory
+    /// and an unknown upper half.
     ///
     /// The decompiler's expression tree caps a vector access at 128 bits
     /// (`expr::Ty` has no 256-bit type), and the block verifier requires
     /// the emulator to write only what a lifted store covers, so a ymm
-    /// memory access moves the low lane alone and reads the upper half as
-    /// zero; the upper halves ride along in registers.
+    /// memory access moves the low lane alone and leaves the upper half
+    /// unknown; the upper halves ride along in registers.
     ///
     /// # Arguments
     ///
@@ -391,7 +497,7 @@ impl Emulator<'_> {
     /// # Errors
     ///
     /// When the operand is neither an `ymm` register nor memory.
-    fn wide_operand(&mut self, i: &Instruction, n: u32) -> Result<(u128, u128), Stop> {
+    fn wide_operand(&mut self, i: &Instruction, n: u32) -> Result<(u128, Option<u128>), Stop> {
         match i.op_kind(n) {
             OpKind::Register => match ymm_index(i.op_register(n)) {
                 Some(k) => Ok((self.xmm[k], self.ymm_hi[k])),
@@ -401,7 +507,7 @@ impl Emulator<'_> {
                 let addr = self.mem_addr(i)?;
                 let lo = u128::from(self.load(addr, 8)?)
                     | u128::from(self.load(addr.wrapping_add(8), 8)?) << 64;
-                Ok((lo, 0))
+                Ok((lo, None))
             }
             other => Err(Stop::Unmodeled(format!("vector operand {other:?}"))),
         }
@@ -414,14 +520,15 @@ impl Emulator<'_> {
     ///
     /// * `i` - The instruction.
     /// * `lo` - The low half.
-    /// * `hi` - The upper half, kept by a register destination and dropped
-    ///   by a memory one, as [`Emulator::wide_operand`] reads it.
+    /// * `hi` - The upper half, `None` where unknown, kept by a register
+    ///   destination and dropped by a memory one, as
+    ///   [`Emulator::wide_operand`] reads it.
     ///
     /// # Errors
     ///
     /// When operand 0 is neither an `ymm` register nor memory, or memory
     /// would grow past its cap.
-    fn wide_store(&mut self, i: &Instruction, lo: u128, hi: u128) -> Result<(), Stop> {
+    fn wide_store(&mut self, i: &Instruction, lo: u128, hi: Option<u128>) -> Result<(), Stop> {
         match i.op0_kind() {
             OpKind::Register => match ymm_index(i.op0_register()) {
                 Some(k) => {
@@ -1054,6 +1161,16 @@ impl Emulator<'_> {
     }
 }
 
+/// Returns the stop for a lane of a `ymm` register's upper half that
+/// leaves the register while not known ([`Emulator::ymm_hi`]).
+///
+/// # Arguments
+///
+/// * `m` - The instruction's mnemonic.
+fn unknown_lane(m: Mnemonic) -> Stop {
+    Stop::Unmodeled(format!("{m:?} of an unknown upper lane"))
+}
+
 #[cfg(test)]
 #[expect(
     clippy::missing_panics_doc,
@@ -1156,6 +1273,176 @@ mod tests {
         assert_eq!(emu.register("rax"), Some(6));
     }
 
+    /// Runs `code` over the bytes 0 to 31 at 0x2000 and fails unless the
+    /// run stops unmodeled for `what`.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The block, ending in `ret`.
+    /// * `what` - The stop's reason.
+    fn stops_unmodeled(code: &[u8], what: &str) {
+        let data: Vec<u8> = (0u8..32).collect();
+        let p = image(code, &data);
+        let mut emu = super::Emulator::new(&p, 100).expect("emulator");
+        let run = emu.run(0x1000);
+        assert!(
+            matches!(&run.stop, super::Stop::Unmodeled(w) if w == what),
+            "{:?}",
+            run.stop
+        );
+    }
+
+    /// The upper half of a `ymm` register follows the writes the SDM says
+    /// reach it.
+    ///
+    /// Worked by hand over the bytes 0 to 31: `ymm0` gets bytes 16 to 31
+    /// on top; a legacy `xorps` of `xmm0` keeps them (`rax`), a VEX
+    /// `vxorps` of `xmm0` zeroes them (`rcx`), and so does `vzeroupper`
+    /// once they are back (`rdx`).
+    #[test]
+    fn the_upper_half_follows_legacy_and_vex_writes() {
+        let data: Vec<u8> = (0u8..32).collect();
+        let emu = returned(image(
+            &[
+                0xc5, 0xfa, 0x6f, 0x0c, 0x25, 0x10, 0x20, 0x00, 0x00, 0xc4, 0xe3, 0x7d, 0x38, 0xc1,
+                0x01, 0x0f, 0x57, 0xc0, 0xc4, 0xe3, 0x7d, 0x39, 0xc2, 0x01, 0x66, 0x48, 0x0f, 0x7e,
+                0xd0, 0xc5, 0xf8, 0x57, 0xc0, 0xc4, 0xe3, 0x7d, 0x39, 0xc3, 0x01, 0x66, 0x48, 0x0f,
+                0x7e, 0xd9, 0xc4, 0xe3, 0x7d, 0x38, 0xc1, 0x01, 0xc5, 0xf8, 0x77, 0xc4, 0xe3, 0x7d,
+                0x39, 0xc2, 0x01, 0x66, 0x48, 0x0f, 0x7e, 0xd2, 0xc3,
+            ],
+            &data,
+        ));
+        assert_eq!(emu.register("rax"), Some(0x1716_1514_1312_1110));
+        assert_eq!(emu.register("rcx"), Some(0));
+        assert_eq!(emu.register("rdx"), Some(0));
+    }
+
+    /// An extract of the upper half a 256-bit load left unread stops the
+    /// run instead of reading it as zero.
+    ///
+    /// ASM: vmovdqu ymm0, [0x2000]; vextracti128 xmm1, ymm0, 1; ret.
+    #[test]
+    fn an_unknown_upper_half_stops_an_extract() {
+        stops_unmodeled(
+            &[
+                0xc5, 0xfe, 0x6f, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0xc4, 0xe3, 0x7d, 0x39, 0xc1,
+                0x01, 0xc3,
+            ],
+            "Vextracti128 of an unknown upper lane",
+        );
+    }
+
+    /// A zero idiom on a `ymm` register zeroes its upper half with no
+    /// `vzeroupper` before it: `vpxor` and `vpsubd` of a register with
+    /// itself, each read back by an extract of the upper lane.
+    #[test]
+    fn a_ymm_zero_idiom_zeroes_the_upper_half() {
+        let emu = returned(image(
+            &[
+                0xc5, 0xfd, 0xef, 0xc0, 0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01, 0x66, 0x48, 0x0f, 0x7e,
+                0xc8, 0xc5, 0xed, 0xfa, 0xd2, 0xc4, 0xe3, 0x7d, 0x39, 0xd3, 0x01, 0x66, 0x48, 0x0f,
+                0x7e, 0xd9, 0xc3,
+            ],
+            &[],
+        ));
+        assert_eq!(emu.register("rax"), Some(0));
+        assert_eq!(emu.register("rcx"), Some(0));
+    }
+
+    /// An EVEX opmask with zeroing stops the run instead of running the add
+    /// unmasked.
+    ///
+    /// ASM: vpaddd xmm0 {k1} {z}, xmm1, xmm2; ret.
+    #[test]
+    fn an_opmask_stops_the_run() {
+        stops_unmodeled(
+            &[0x62, 0xf1, 0x75, 0x89, 0xfe, 0xc2, 0xc3],
+            "Vpaddd with an opmask or broadcast",
+        );
+    }
+
+    /// An insert into the low lane keeps the source's unknown upper half,
+    /// so an extract of it stops.
+    ///
+    /// ASM: vinserti128 ymm0, ymm3, xmm1, 0; vextracti128 xmm2, ymm0, 1; ret.
+    #[test]
+    fn an_insert_keeps_an_unknown_upper_half() {
+        stops_unmodeled(
+            &[
+                0xc4, 0xe3, 0x65, 0x38, 0xc1, 0x00, 0xc4, 0xe3, 0x7d, 0x39, 0xc2, 0x01, 0xc3,
+            ],
+            "Vextracti128 of an unknown upper lane",
+        );
+    }
+
+    /// A `vperm2i128` whose low lane is the upper half of a memory source,
+    /// which the emulator does not read, stops.
+    ///
+    /// ASM: vperm2i128 ymm0, ymm1, [0x2000], 3; ret.
+    #[test]
+    fn a_permute_of_an_unread_lane_stops() {
+        stops_unmodeled(
+            &[
+                0xc4, 0xe3, 0x75, 0x46, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0x03, 0xc3,
+            ],
+            "Vperm2i128 of an unknown upper lane",
+        );
+    }
+
+    /// The whole-lane moves give the SDM's lanes.
+    ///
+    /// Worked by hand over the bytes 0 to 31: `vinserti128` builds `ymm2` with bytes 16 to 31 on
+    /// top, an extract of its high lane to a register and to memory reads
+    /// them back, `vperm2i128` by 1 swaps the lanes, by `0x83` takes the
+    /// second source's high lane low and zeroes the high lane, and
+    /// `vinsertf128` by 0 replaces the low lane alone.
+    #[test]
+    fn whole_lane_moves_match_the_manual() {
+        let data: Vec<u8> = (0u8..32).collect();
+        let emu = returned(image(
+            &[
+                0xc5, 0xfa, 0x6f, 0x05, 0xf8, 0x0f, 0x00, 0x00, 0xc5, 0xfa, 0x6f, 0x0d, 0x00, 0x10,
+                0x00, 0x00, 0xc4, 0xe3, 0x7d, 0x38, 0xd1, 0x01, 0xc4, 0xe3, 0x7d, 0x39, 0xd3, 0x01,
+                0xc4, 0xe3, 0x7d, 0x39, 0x15, 0xda, 0x10, 0x00, 0x00, 0x01, 0xc4, 0xe3, 0x6d, 0x46,
+                0xe2, 0x01, 0xc4, 0xe3, 0x7d, 0x19, 0xe5, 0x01, 0xc4, 0xe3, 0x6d, 0x46, 0xf4, 0x83,
+                0xc4, 0xe3, 0x7d, 0x39, 0xf7, 0x01, 0xc4, 0x63, 0x5d, 0x18, 0xc3, 0x00, 0xc4, 0x43,
+                0x7d, 0x39, 0xc1, 0x01, 0x66, 0x48, 0x0f, 0x7e, 0xd8, 0xb9, 0x00, 0x21, 0x00, 0x00,
+                0x48, 0x8b, 0x09, 0x66, 0x48, 0x0f, 0x7e, 0xea, 0x66, 0x49, 0x0f, 0x7e, 0xf0, 0x66,
+                0x49, 0x0f, 0x7e, 0xf9, 0x66, 0x4d, 0x0f, 0x7e, 0xca, 0x66, 0x4d, 0x0f, 0x7e, 0xc3,
+                0xc3,
+            ],
+            &data,
+        ));
+        let (low, high) = (0x0706_0504_0302_0100, 0x1716_1514_1312_1110);
+        assert_eq!(
+            emu.register("rax"),
+            Some(high),
+            "the high lane to a register"
+        );
+        assert_eq!(emu.register("rcx"), Some(high), "the high lane to memory");
+        assert_eq!(
+            emu.register("rdx"),
+            Some(low),
+            "the swapped lanes' high one"
+        );
+        assert_eq!(
+            emu.register("r8"),
+            Some(low),
+            "selector 3, the second source's high"
+        );
+        assert_eq!(
+            emu.register("r9"),
+            Some(0),
+            "selector bit 7 zeroes the high lane"
+        );
+        assert_eq!(
+            emu.register("r10"),
+            Some(low),
+            "an insert at 0 keeps the high lane"
+        );
+        assert_eq!(emu.register("r11"), Some(high), "and replaces the low one");
+    }
+
     /// The 256-bit forms whose halves compute independently run instead of
     /// stopping the run.
     ///
@@ -1199,18 +1486,18 @@ mod tests {
             "the doubled qword lane came through the register move"
         );
 
-        // ASM: vmovdqa ymm0,[0x2000]; vinsertf128 ymm4,ymm4,xmm0,1; ret
+        // ASM: vmovdqa ymm0,[0x2000]; vpermq ymm4,ymm0,0x4e; ret
         let p = image(
             &[
-                0xc5, 0xfd, 0x6f, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0xc4, 0xe3, 0x5d, 0x18, 0xe0,
-                0x01, 0xc3,
+                0xc5, 0xfd, 0x6f, 0x04, 0x25, 0x00, 0x20, 0x00, 0x00, 0xc4, 0xe3, 0xfd, 0x00, 0xe0,
+                0x4e, 0xc3,
             ],
             &data,
         );
         let mut emu = super::Emulator::new(&p, 100).expect("emulator");
         let run = emu.run(0x1000);
         assert!(
-            matches!(&run.stop, super::Stop::Unmodeled(what) if what == "Vinsertf128"),
+            matches!(&run.stop, super::Stop::Unmodeled(what) if what == "Vpermq"),
             "{:?}",
             run.stop
         );
