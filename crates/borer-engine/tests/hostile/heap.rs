@@ -18,6 +18,9 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The system allocator with a live-bytes counter and a high-water mark.
+///
+/// A `realloc` is charged both blocks before the old one is let go, since
+/// one that moves holds the two at once.
 struct Counting;
 
 /// Adds `n` live bytes and raises the peak.
@@ -60,8 +63,8 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: `ptr` came from `System` through this allocator with `layout`.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
             bump(new_size);
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
         }
         p
     }
@@ -144,4 +147,21 @@ fn every_test_here_holds_the_serial_lock() {
         }
     }
     assert!(open.is_empty(), "tests without the serial lock: {open:#?}");
+}
+
+/// Growing a 1 `MiB` vector to 2 `MiB` peaks at both blocks.
+///
+/// The counter charged a `realloc` as the new size minus the old, so a
+/// move that held both blocks read as 2 `MiB`.
+#[test]
+fn a_growing_vector_is_charged_both_blocks_at_its_peak() {
+    let _serial = serial();
+    let mib = 1 << 20;
+    let (v, extra) = measured(|| {
+        let mut v = Vec::<u8>::with_capacity(mib);
+        v.reserve_exact(2 * mib);
+        v
+    });
+    assert!(v.capacity() >= 2 * mib);
+    assert!(extra >= 3 * mib, "peak {extra} below 3 MiB");
 }
