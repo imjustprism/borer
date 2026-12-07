@@ -999,13 +999,14 @@ impl Program {
     /// download cuts, which keeps the bytes the file holds and reads the rest
     /// as its zero-filled tail; when that leaves nothing and the header names
     /// an entry point, the whole file becomes one readable, writable,
-    /// executable `<flat>` section and [`Program::flat_fallback`] is set. An
-    /// import table whose descriptors and entries pass their limit, one per
-    /// word of the file and at most 65,536, or an export table that claims
-    /// more than an ordinal reaches, is not read
-    /// ([`Headers::implausible_imports`], [`Headers::implausible_exports`]);
-    /// nor is a delay-load table past the same limit, named in a warning
-    /// ([`Headers::lenient`]). The TLS directory is read through the same
+    /// executable `<flat>` section and [`Program::flat_fallback`] is set. The
+    /// import, export and delay-load tables, read in that order, share one
+    /// allowance of one symbol per 20 file bytes. An import table whose
+    /// descriptors and entries pass it, or 65,536, is not read
+    /// ([`Headers::implausible_imports`]); nor is an export table that
+    /// claims more than an ordinal reaches or would pass what the imports
+    /// left ([`Headers::implausible_exports`]), nor a delay-load table past
+    /// what both left or 65,536, named in a warning ([`Headers::lenient`]). The TLS directory is read through the same
     /// sorted index of the sections, its callback list slot by slot to its
     /// end, at most 65,536 slots and no more than the file has words
     /// ([`Headers::tls_callbacks`]).
