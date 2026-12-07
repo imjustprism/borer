@@ -1243,7 +1243,7 @@ impl Program {
                 headers.exception_handlers = exception_handlers;
                 headers.chained_chunks = chained_chunks;
                 headers.delay_imports = tables.delay_slots;
-                headers.import_names = name_imports(&mut symbols, &tables.marks);
+                headers.import_names = name_imports(&mut symbols, &tables.marks, &mut names);
                 headers.implausible_imports = tables.refused_imports;
                 headers.implausible_exports = tables.refused_exports;
                 lenient.extend(tables.notes);

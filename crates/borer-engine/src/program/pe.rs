@@ -257,12 +257,15 @@ const IMPORTS_MAX: u64 = 1 << 16;
 /// File bytes per symbol the import, delay-load and export tables may add
 /// to a load between them.
 ///
-/// An entry costs the load up to about 130 bytes of heap at its peak: its
-/// [`Symbol`], reserved for the whole table, its name, and an [`ImportName`]
-/// in a vector that holds its old and new blocks at once while it grows. A
-/// load may hold 8 bytes per file byte, and one symbol per 20 file bytes
-/// leaves 160 bytes for each. A real table spends more of the file than
-/// that on an entry.
+/// The names the tables copy come out of the name budget, two bytes per
+/// file byte ([`Names`](crate::text::Names)), an ordinal's new name among
+/// them ([`name_imports`]). Beside its name an entry costs the load at most
+/// about 109 bytes of heap at once: its [`Symbol`], reserved for its table,
+/// held twice while the next table's reservation moves the vector, two marks
+/// ([`ImportMarks`]) and a `<name N>` placeholder; an [`ImportName`] comes
+/// only once the moves are over. One symbol per 20 file bytes keeps a load
+/// to 2 + 109 / 20, about 7.5 bytes of heap per file byte, under the bar of
+/// 8. A real table spends more of the file than that on an entry.
 const SYMBOL_BYTES: usize = 20;
 
 /// Most entries an export table may name before it is refused.
@@ -886,6 +889,8 @@ fn read_imports(
         return Some(n);
     }
     symbols.reserve_exact(entries);
+    tables.marks.made_name.reserve_exact(entries);
+    tables.marks.made_module.reserve_exact(entries);
     let bytes = walk.bytes;
     let mut module = (String::new(), false);
     walk.walk(&mut |step| match step {
@@ -935,12 +940,15 @@ fn read_imports(
 /// Each import by ordinal takes the name of the export it is where a table
 /// of the system DLLs' exports lists it, else `<module>_ord<n>`
 /// ([`crate::hashing::import_ordinal_name`]), so a call to one reads as a
-/// C call to a function (`ldap_initW(..)`, `certcli_ord60000(..)`).
+/// C call to a function (`ldap_initW(..)`, `certcli_ord60000(..)`). The new
+/// name is cut to its [`head`](crate::text::head), and the bytes it adds are
+/// taken from the name budget; past it the import is `<name N>`, made up.
 ///
 /// # Arguments
 ///
 /// * `symbols` - The program's symbols; its ordinal imports are renamed.
 /// * `marks` - Which imports the loader named itself ([`pe_symbols`]).
+/// * `names` - The load's name budget.
 ///
 /// # Returns
 ///
@@ -949,22 +957,41 @@ fn read_imports(
 /// view, which says who named it. An import made up and by ordinal is made
 /// up; every renamed one, a name that spells an ordinal among them, takes
 /// the name's origin from the table.
-pub(super) fn name_imports(symbols: &mut [Symbol], marks: &ImportMarks) -> ImportOrigins {
-    let mut out = Vec::new();
+pub(super) fn name_imports(
+    symbols: &mut [Symbol],
+    marks: &ImportMarks,
+    names: &mut crate::text::Names,
+) -> ImportOrigins {
+    let imports = symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Import)
+        .count();
+    let mut out = Vec::with_capacity(imports);
     for (k, s) in symbols.iter_mut().enumerate() {
         if s.kind != SymbolKind::Import {
             continue;
         }
-        let made = marks.made_name.binary_search(&k).is_ok();
-        let module = marks.made_module.binary_search(&k).is_ok();
+        let mut made = marks.made_name.binary_search(&k).is_ok();
+        let mut module = marks.made_module.binary_search(&k).is_ok();
         let renamed = s.name.rsplit_once('!').and_then(|(dll, func)| {
             let n = func.strip_prefix("ORDINAL ")?.parse::<u16>().ok()?;
             let (name, origin) = crate::hashing::import_ordinal_name(dll, n);
-            Some((format!("{dll}!{name}"), n, origin))
+            Some((
+                crate::text::head(&format!("{dll}!{name}")).to_owned(),
+                n,
+                origin,
+            ))
         });
         let (ordinal, origin) = match renamed {
             Some((name, n, origin)) => {
-                s.name = name;
+                let grow = name.len().saturating_sub(s.name.len());
+                s.name = if grow <= names.left() {
+                    names.spend(grow);
+                    name
+                } else {
+                    (made, module) = (true, true);
+                    names.placeholder()
+                };
                 (Some(n), Some(origin))
             }
             None if made || module => (None, None),

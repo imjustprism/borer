@@ -1780,3 +1780,54 @@ fn tables_sharing_their_words_share_one_allowance_within_the_heap_bar() {
         assert!(notes.contains(&note), "{notes:?}");
     }
 }
+
+/// Returns a PE32 whose `.rdata`, `rdata_len` bytes long, holds one import
+/// descriptor over `thunks` entries from 0x400 and a zero word.
+///
+/// The module `module` is named at 0x40. Each entry imports `name` from
+/// the hint/name entry at 0x240, or ordinal 1 when `name` is `None`.
+fn one_descriptor(module: &[u8], name: Option<&[u8]>, thunks: usize, rdata_len: usize) -> Vec<u8> {
+    let mut rdata = vec![0u8; rdata_len];
+    descriptor(&mut rdata, 0, RDATA + 0x400, RDATA + 0x40, RDATA + 0x400);
+    rdata[0x40..0x40 + module.len()].copy_from_slice(module);
+    let thunk = name.map_or(0x8000_0001, |n| {
+        rdata[0x242..0x242 + n.len()].copy_from_slice(n);
+        RDATA + 0x240
+    });
+    for k in 0..thunks {
+        put32(&mut rdata, 0x400 + 4 * k, thunk);
+    }
+    pe32(&with_rdata(rdata), &[(IMPORT_DIR, RDATA, 40)])
+}
+
+/// Imports by ordinal from a module of 244 characters, as many as the
+/// allowance holds, load within the heap bar in files of 264,192 and
+/// 328,192 bytes.
+///
+/// Each was renamed `{module}!{stem}_ord1`, about 491 bytes outside the name
+/// budget, and its marks and origin grew by doubling: 13.4 heap bytes per
+/// file byte.
+#[test]
+fn a_long_module_imported_by_ordinal_to_the_allowance_loads_within_the_heap_bar() {
+    let _serial = serial();
+    let module = [vec![b'A'; 240], b".dll".to_vec()].concat();
+    for (thunks, rdata_len, len) in [(13_208, 0x4_0200, 264_192), (16_385, 0x4_FC00, 328_192)] {
+        let b = one_descriptor(&module, None, thunks, rdata_len);
+        assert_eq!(b.len(), len);
+        let p = within_the_heap_bar(b);
+        assert_eq!(p.headers.implausible_imports, None);
+        assert_eq!(of_kind(&p, SymbolKind::Import).len(), thunks);
+    }
+}
+
+/// Imports of one name of 250 characters, as many as the allowance of a
+/// 264,192-byte PE32 holds, load within the heap bar.
+#[test]
+fn long_names_to_the_allowance_load_within_the_heap_bar() {
+    let _serial = serial();
+    let b = one_descriptor(b"X.dll", Some(&[b'B'; 250]), 13_208, 0x4_0200);
+    assert_eq!(b.len(), 264_192);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.headers.implausible_imports, None);
+    assert_eq!(of_kind(&p, SymbolKind::Import).len(), 13_208);
+}
