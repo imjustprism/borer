@@ -16,7 +16,7 @@ use goblin::elf::Elf;
 use goblin::pe::PE;
 use goblin::pe::data_directories::DataDirectoryType;
 
-use crate::num::{from_usize, saturating_usize, u16_le, u32_le};
+use crate::num::{from_usize, u16_le, u32_le};
 use crate::program::{Program, Section};
 use crate::text::Names;
 
@@ -973,46 +973,47 @@ const VERSION_FIELDS: [&str; 8] = [
 ];
 
 /// Reads the resource types, the version strings and the manifest of a
-/// loaded PE image into its headers, through the bounded walk of
-/// [`crate::rsrc::resources`].
+/// loaded PE image into its headers.
 ///
-/// The version and the manifest are the first resource of their type; a
-/// type is listed when one of its resources lies in the file.
+/// Every root type is listed; the version and the manifest are the first
+/// resource of their type id ([`crate::rsrc::first`]), and one whose path
+/// is refused says why among the notes.
 ///
 /// # Arguments
 ///
 /// * `p` - The loaded image; any other format is left as it is.
 pub(crate) fn read_resources(p: &mut Program) {
-    let res = crate::rsrc::resources(p);
-    let bytes = p.bytes.as_slice();
-    let h = &mut p.headers;
-    let data = |kind: &str| {
-        let r = res.iter().find(|r| r.kind == kind)?;
-        let off = saturating_usize(r.off);
-        bytes.get(off..off.saturating_add(saturating_usize(r.len)))
-    };
+    use goblin::pe::resource::{RT_MANIFEST, RT_VERSION};
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
-    for r in &res {
-        let name = r.kind.parse::<u32>().map_or("named", |id| {
-            u16::try_from(id).map_or("other", resource_type_name)
-        });
-        if seen.insert(name) {
-            h.resources.push(name);
-        }
-    }
-    if let Some(version) = data(crate::rsrc::VERSION) {
-        for field in VERSION_FIELDS {
-            if let Some(value) = crate::rsrc::version_string(version, field)
-                .map(|v| crate::text::one_line(v.trim_end_matches('\0').trim()))
-                && !value.is_empty()
-            {
-                h.version.push((field, value));
-            }
-        }
-    }
-    if let Some(manifest) = data(crate::rsrc::MANIFEST) {
-        h.manifest = manifest_facts(manifest);
-    }
+    let types: Vec<&'static str> = crate::rsrc::types(p)
+        .map(|id| id.map_or("named", resource_type_name))
+        .filter(|name| seen.insert(name))
+        .collect();
+    let mut notes = Vec::new();
+    let mut first = |id, what| {
+        crate::rsrc::first(p, id).unwrap_or_else(|why| {
+            notes.push(format!("the {what} resource is not read: {}", why.reason()));
+            None
+        })
+    };
+    let version = first(RT_VERSION, "version").map_or_else(Vec::new, |block| {
+        crate::rsrc::version_strings(block, &VERSION_FIELDS)
+            .into_iter()
+            .map(|(field, v)| {
+                (
+                    field,
+                    crate::text::one_line(v.trim_end_matches('\0').trim()),
+                )
+            })
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    });
+    let manifest = first(RT_MANIFEST, "manifest").map_or_else(Vec::new, manifest_facts);
+    let h = &mut p.headers;
+    h.resources = types;
+    h.version = version;
+    h.manifest = manifest;
+    h.lenient.extend(notes);
 }
 
 /// Names a resource type by its `RT_*` id.

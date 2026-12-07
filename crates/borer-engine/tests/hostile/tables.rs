@@ -1637,7 +1637,7 @@ const CHAIN: usize = 4 << 20;
 
 /// A resource tree whose every directory's first entry is a subdirectory
 /// eight bytes on, through a `.rsrc` of [`CHAIN`] bytes, loads within the
-/// bound and the heap bar, with no resource read.
+/// bound and the heap bar, the version said to run too deep.
 ///
 /// The root's one entry is `RT_VERSION`'s. goblin followed each first
 /// entry to the end of the chain, reading every directory's tens of
@@ -1671,6 +1671,13 @@ fn a_resource_chain_through_the_section_loads_within_the_bound() {
         extra <= 8 * len,
         "a {len}-byte file held {extra} bytes beyond it"
     );
-    assert_eq!(p.headers.resources, Vec::<&str>::new());
+    assert_eq!(p.headers.resources, ["version"]);
     assert_eq!(p.headers.version, Vec::new());
+    assert!(
+        p.headers.lenient.iter().any(
+            |l| l == "the version resource is not read: its tree runs deeper than three levels"
+        ),
+        "{:?}",
+        p.headers.lenient
+    );
 }

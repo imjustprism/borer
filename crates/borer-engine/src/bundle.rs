@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use crate::fileinfo::{find, forward, reversed};
 use crate::num::{from_usize, saturating_usize, u32_le, u64_le};
 use crate::program::Program;
-use crate::rsrc::{RCDATA, Resource};
+use crate::rsrc::{Kind, RCDATA, Resource};
 use crate::text::one_line;
 
 /// Most entries one table is read for.
@@ -469,7 +469,7 @@ fn in_resources(bytes: &[u8], res: &[Resource]) -> Vec<Bundle> {
     };
     let mut out = Vec::new();
     let script = res.iter().find(|r| {
-        r.kind == RCDATA && r.name == "SCRIPT" && {
+        r.kind == Kind::Id(RCDATA) && r.name == "SCRIPT" && {
             let start = saturating_usize(r.off);
             let len = saturating_usize(r.len).min(AU3_HEAD);
             bytes
@@ -488,12 +488,16 @@ fn in_resources(bytes: &[u8], res: &[Resource]) -> Vec<Bundle> {
     }
     let py: Vec<Entry> = res
         .iter()
-        .filter(|r| r.kind == "PYTHONSCRIPT" || r.kind.to_ascii_uppercase().ends_with(".DLL"))
+        .filter(|r| {
+            r.kind
+                .name()
+                .is_some_and(|n| n == "PYTHONSCRIPT" || n.to_ascii_uppercase().ends_with(".DLL"))
+        })
         .take(ENTRIES_MAX)
         .map(|r| {
             entry(
                 r,
-                if r.kind == "PYTHONSCRIPT" {
+                if r.kind.name() == Some("PYTHONSCRIPT") {
                     "script"
                 } else {
                     "binary"

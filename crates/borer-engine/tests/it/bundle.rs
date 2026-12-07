@@ -316,53 +316,101 @@ fn a_plain_image_has_no_payload() {
     assert!(bundles(&load(image(vec![0; 0x200], &[]))).is_empty());
 }
 
-/// One `VS_VERSIONINFO` record: its header and key, its text value when
-/// it has one, then its children, each part padded to four bytes.
-fn version_record(key: &str, value: Option<&str>, children: &[Vec<u8>]) -> Vec<u8> {
-    let wide = |s: &str| -> Vec<u8> {
-        s.encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect()
-    };
-    let mut r = vec![0, 0, 0, 0, 1, 0];
+/// A string's UTF-16 bytes and its NUL.
+fn wide(s: &str) -> Vec<u8> {
+    s.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// One `VS_VERSIONINFO` record padded to four bytes: its header (its
+/// `wLength` without the padding, `stated` as `wValueLength`, `kind` as
+/// `wType`), its key and NUL, `value`, then `children`.
+fn version_record(
+    key: &str,
+    kind: u16,
+    stated: u16,
+    value: &[u8],
+    children: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut r = [[0, 0], stated.to_le_bytes(), kind.to_le_bytes()].concat();
     r.extend(wide(key));
     r.resize(r.len().div_ceil(4) * 4, 0);
-    if let Some(v) = value {
-        let units = u16::try_from(v.encode_utf16().count() + 1).expect("short");
-        r[2..4].copy_from_slice(&units.to_le_bytes());
-        r.extend(wide(v));
+    r.extend_from_slice(value);
+    if !children.is_empty() {
         r.resize(r.len().div_ceil(4) * 4, 0);
+        r.extend(children.concat());
     }
-    r.extend(children.concat());
     let len = u16::try_from(r.len()).expect("short");
     r[..2].copy_from_slice(&len.to_le_bytes());
+    r.resize(r.len().div_ceil(4) * 4, 0);
     r
 }
 
-/// A version block's strings are read under its `StringFileInfo`, listed
-/// in the summary's order and trimmed, and a record that states more value
-/// than the block holds ends the walk.
+/// One string record, its `wValueLength` in units as the format states it.
+fn version_string(key: &str, value: &str) -> Vec<u8> {
+    let units = u16::try_from(value.encode_utf16().count() + 1).expect("short");
+    version_record(key, 1, units, &wide(value), &[])
+}
+
+/// A version block's strings are read where `VerQueryValue` reads them,
+/// listed in the summary's order and trimmed.
 ///
 /// The tree is [`with_resources`]'s with its one type entry renamed from
-/// `RCDATA` to `RT_VERSION`. `FileVersion` comes first in the block, and
-/// the last record's `LegalCopyright` claims 255 characters.
+/// `RCDATA` to `RT_VERSION`. The block holds a 52-byte fixed value, then a
+/// `StringFileInfo` of two tables and a `VarFileInfo`. The first table
+/// holds a `CompanyName` whose `wValueLength` counts bytes, a record whose
+/// key runs to its end with no NUL, a `FileVersion` of three units that
+/// ends off the four-byte grid, a `ProductVersion` of five bytes and no
+/// NUL, then a record of zero length, past which its `LegalCopyright` is
+/// not read. The second table's `CompanyName` loses to the first's, and
+/// the `InternalName` under `VarFileInfo` is no string of the file's.
 #[test]
 fn a_version_block_names_its_strings() {
     /// Where the resource directory's first entry states its type id.
     const TYPE_ID_AT: usize = 0x400 + 0x200 + 0x200 + 16;
-    let strings = [
-        ("FileVersion", "1.2.3.4"),
-        ("CompanyName", "Contoso"),
-        ("ProductName", " Widget "),
-    ]
-    .map(|(k, v)| version_record(k, Some(v), &[]));
-    let table = version_record("040904B0", None, &strings);
-    let info = version_record("StringFileInfo", None, &[table]);
-    let mut block = version_record("VS_VERSION_INFO", None, &[info]);
-    let mut cut = version_record("LegalCopyright", Some("(c)"), &[]);
-    cut[2] = 0xff;
-    block.extend(cut);
+    let mut keyless = [[22, 0], [0, 0], [1, 0]].concat();
+    keyless.extend("Comments".encode_utf16().flat_map(u16::to_le_bytes));
+    keyless.resize(24, 0);
+    let first = version_record(
+        "040904B0",
+        1,
+        0,
+        &[],
+        &[
+            version_record("CompanyName", 1, 16, &wide("Contoso"), &[]),
+            keyless,
+            version_string("FileVersion", "12"),
+            version_record("ProductVersion", 0, 5, b"7\08\0x", &[]),
+            vec![0; 4],
+            version_string("LegalCopyright", "hidden"),
+        ],
+    );
+    let second = version_record(
+        "040704B0",
+        1,
+        0,
+        &[],
+        &[
+            version_string("ProductName", " Widget "),
+            version_string("CompanyName", "Other"),
+        ],
+    );
+    let strings = version_record("StringFileInfo", 1, 0, &[], &[first, second]);
+    let vars = version_record(
+        "VarFileInfo",
+        1,
+        0,
+        &[],
+        &[
+            version_record("Translation", 0, 4, &[9, 4, 0xb0, 4], &[]),
+            version_string("InternalName", "not a string"),
+        ],
+    );
+    let mut fixed = vec![0; 52];
+    fixed[..4].copy_from_slice(&0xfeef_04bd_u32.to_le_bytes());
+    let block = version_record("VS_VERSION_INFO", 0, 52, &fixed, &[strings, vars]);
     let mut bytes = with_resources(&[("1", &block)]);
     bytes[TYPE_ID_AT] = 16;
     let p = load(bytes);
@@ -378,7 +426,8 @@ fn a_version_block_names_its_strings() {
         [
             ("CompanyName", "Contoso"),
             ("ProductName", "Widget"),
-            ("FileVersion", "1.2.3.4")
+            ("FileVersion", "12"),
+            ("ProductVersion", "78")
         ]
     );
 }

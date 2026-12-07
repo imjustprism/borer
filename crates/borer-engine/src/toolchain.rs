@@ -1020,7 +1020,8 @@ fn by_structure(p: &Program, res: &[crate::rsrc::Resource], out: &mut Vec<Findin
     let vcl: Vec<String> = res
         .iter()
         .filter(|r| {
-            r.kind == crate::rsrc::RCDATA && matches!(r.name.as_str(), "DVCLAL" | "PACKAGEINFO")
+            r.kind == crate::rsrc::Kind::Id(crate::rsrc::RCDATA)
+                && matches!(r.name.as_str(), "DVCLAL" | "PACKAGEINFO")
         })
         .map(|r| format!("RCDATA {} at {:#x}", r.name, r.off))
         .collect();

@@ -54,6 +54,8 @@ mod pdb;
 mod projects;
 #[path = "hostile/records.rs"]
 mod records;
+#[path = "hostile/rsrc.rs"]
+mod rsrc;
 #[path = "hostile/search.rs"]
 mod search;
 #[path = "hostile/tables.rs"]
@@ -1309,35 +1311,6 @@ fn an_entropy_scan_stops_at_its_cap() {
 const RESOURCE_DIR: usize = 2;
 /// Most heap reading what built a hostile image may take.
 const TOOLCHAIN_HEAP: usize = 16 << 20;
-
-/// A resource tree whose every subdirectory is the root again, each level
-/// declaring the most entries a directory can, is walked in bounded time
-/// and heap and yields nothing.
-#[test]
-fn a_resource_tree_that_loops_stays_small() {
-    let _one = serial();
-    let mut tree = vec![0u8; 16 + 0xffff * 8];
-    put16(&mut tree, 12, 0x7fff);
-    put16(&mut tree, 14, 0x8000);
-    for i in 0..0xffff {
-        put32(&mut tree, 16 + i * 8, 0x8000_0000);
-        put32(&mut tree, 20 + i * 8, 0x8000_0000);
-    }
-    let len = u32::try_from(tree.len()).expect("fits");
-    let p = load(pe(
-        &[
-            Sec::sound(".text", 0x1000, text(), CODE),
-            Sec::sound(".rsrc", 0x2000, tree, DATA),
-        ],
-        &[(RESOURCE_DIR, 0x2000, len)],
-    ));
-    let (res, extra) = measured(|| borer_engine::rsrc::resources(&p));
-    assert!(res.len() <= 4096, "{} leaves", res.len());
-    assert!(
-        extra <= TOOLCHAIN_HEAP,
-        "the walk took {extra} bytes of heap"
-    );
-}
 
 /// Wrapper tables whose counts and offsets point past the file, a cookie
 /// whose lengths overflow, and markers cut off by the end of the file are
