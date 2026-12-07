@@ -11,6 +11,29 @@ use super::{Emulator, Stop, lo64, mask, op_bits, operand_bytes, remainder, sign_
 use crate::isa::x86::{Instruction, Mnemonic, OpKind, Register};
 use crate::num::{lo32, saturating_usize};
 
+/// Whether `m` is one of the BMI1 and BMI2 instructions
+/// [`Emulator::bmi`] runs.
+///
+/// # Arguments
+///
+/// * `m` - The mnemonic.
+pub(super) fn is_bmi(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Shlx
+            | Mnemonic::Shrx
+            | Mnemonic::Sarx
+            | Mnemonic::Rorx
+            | Mnemonic::Andn
+            | Mnemonic::Bzhi
+            | Mnemonic::Bextr
+            | Mnemonic::Blsr
+            | Mnemonic::Blsi
+            | Mnemonic::Blsmsk
+            | Mnemonic::Mulx
+    )
+}
+
 impl Emulator<'_> {
     /// `bt`, `bts`, `btr` and `btc`: copies one bit of operand 0 into the
     /// carry flag, then leaves it, sets it, clears it or flips it.
@@ -183,15 +206,27 @@ impl Emulator<'_> {
         Ok(None)
     }
 
-    /// The BMI shifts and `andn`: `shlx`, `shrx` and `sarx` shift by a
-    /// register taken modulo the width and leave the flags alone, `rorx`
-    /// rotates by an immediate, and `andn` ands the complement of its first
-    /// source and sets the flags of the result.
+    /// The BMI1 and BMI2 instructions ([`is_bmi`]): `shlx`, `shrx` and
+    /// `sarx` shift by a register taken modulo the width and leave the
+    /// flags alone, `rorx` rotates by an immediate, `andn` ands the
+    /// complement of its first source and sets the flags of the result, and
+    /// the rest go to [`Emulator::bit_field`] and [`Emulator::mulx`].
     ///
     /// # Errors
     ///
     /// When an operand cannot be read or written.
     pub(super) fn bmi(&mut self, i: &Instruction, m: Mnemonic) -> Result<Option<u64>, Stop> {
+        match m {
+            Mnemonic::Bzhi
+            | Mnemonic::Bextr
+            | Mnemonic::Blsr
+            | Mnemonic::Blsi
+            | Mnemonic::Blsmsk => {
+                return self.bit_field(i, m);
+            }
+            Mnemonic::Mulx => return self.mulx(i),
+            _ => {}
+        }
         let bits = op_bits(i);
         let a = mask(self.operand(i, 1)?, bits);
         let b = self.operand(i, 2)?;
@@ -216,6 +251,70 @@ impl Emulator<'_> {
             }
         };
         self.store(i, mask(r, bits))?;
+        Ok(None)
+    }
+
+    /// The BMI1 field instructions: `bzhi`, `bextr`, `blsr`, `blsi` and
+    /// `blsmsk`.
+    ///
+    /// SPEC: Intel SDM Vol. 2. `bzhi` clears the bits of operand 1 from the
+    /// index in the low byte of operand 2 up, CF set for an index at or past
+    /// the width, which keeps the source whole. `bextr` takes the field of
+    /// operand 1 starting at the control's low byte and as long as its next
+    /// byte, zero past the operand's top, and clears CF. `blsr` is `x & (x -
+    /// 1)` and `blsmsk` `x ^ (x - 1)`, CF set for a zero source; `blsi` is
+    /// `x & -x`, CF set for a nonzero one. ZF and SF follow the result and
+    /// OF is clear after each; AF and PF (and SF after `bextr`) are
+    /// undefined, left here as the result gives them.
+    ///
+    /// # Errors
+    ///
+    /// When an operand cannot be read or written.
+    pub(super) fn bit_field(&mut self, i: &Instruction, m: Mnemonic) -> Result<Option<u64>, Stop> {
+        let bits = op_bits(i);
+        let x = mask(self.operand(i, 1)?, bits);
+        let (r, carry) = match m {
+            Mnemonic::Bzhi => {
+                let n = self.operand(i, 2)? & 0xff;
+                if n < u64::from(bits) {
+                    (x & ((1 << n) - 1), false)
+                } else {
+                    (x, true)
+                }
+            }
+            Mnemonic::Bextr => {
+                let control = self.operand(i, 2)?;
+                let (start, len) = (control & 0xff, control >> 8 & 0xff);
+                let field = x.checked_shr(lo32(start)).unwrap_or(0);
+                (field & mask(u64::MAX, lo32(len)), false)
+            }
+            Mnemonic::Blsr => (x & x.wrapping_sub(1), x == 0),
+            Mnemonic::Blsi => (x & x.wrapping_neg(), x != 0),
+            _ => (x ^ x.wrapping_sub(1), x == 0),
+        };
+        let r = mask(r, bits);
+        self.flags_carry = carry;
+        self.set_flags(r, bits);
+        self.flags_over = Some(false);
+        self.store(i, r)?;
+        Ok(None)
+    }
+
+    /// `mulx hi, lo, src`: the unsigned product of `edx` or `rdx` and
+    /// operand 2, the low half to operand 1 and then the high half to
+    /// operand 0, so one register named twice ends with the high half. The
+    /// flags stay as they were.
+    ///
+    /// # Errors
+    ///
+    /// When the source cannot be read.
+    pub(super) fn mulx(&mut self, i: &Instruction) -> Result<Option<u64>, Stop> {
+        let bits = op_bits(i);
+        let w = operand_bytes(i, 0);
+        let p = u128::from(mask(self.reg_sized(remainder(w)), bits))
+            * u128::from(mask(self.operand(i, 2)?, bits));
+        self.set_reg_sized(i.op1_register(), mask(lo64(p), bits));
+        self.set_reg_sized(i.op0_register(), mask(lo64(p >> bits), bits));
         Ok(None)
     }
 
@@ -395,6 +494,68 @@ mod tests {
             &[],
         ));
         assert_eq!(emu.register("rdx"), Some(2), "33 is 1 modulo 32");
+    }
+
+    /// The BMI1 field instructions give the SDM's values.
+    ///
+    /// Worked by hand from `rax = 0x8000_0000_0000_f0f0`: `bzhi` at index 8 keeps the low
+    /// byte and at index 64 (and 96 for a dword) keeps the source whole
+    /// and sets CF; `bextr` takes four bits up for a byte, and a field
+    /// running past the top reads zero there; `blsr`, `blsi` and `blsmsk`
+    /// clear, isolate and mask up to the lowest set bit, and `blsr` of zero
+    /// sets CF.
+    #[test]
+    fn bmi1_fields_match_the_manual() {
+        let emu = returned(image(
+            &[
+                0x48, 0xb8, 0xf0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xb9, 0x08, 0x00, 0x00,
+                0x00, 0xc4, 0xe2, 0xf0, 0xf5, 0xd0, 0xb9, 0x40, 0x01, 0x00, 0x00, 0xc4, 0xe2, 0xf0,
+                0xf5, 0xf0, 0x41, 0x0f, 0x92, 0xc0, 0xb9, 0x04, 0x08, 0x00, 0x00, 0xc4, 0xe2, 0xf0,
+                0xf7, 0xf8, 0xb9, 0x3c, 0x40, 0x00, 0x00, 0xc4, 0x62, 0xf0, 0xf7, 0xc8, 0xc4, 0xe2,
+                0xa8, 0xf3, 0xc8, 0x45, 0x31, 0xdb, 0xc4, 0xc2, 0xa0, 0xf3, 0xcb, 0x0f, 0x92, 0xc3,
+                0xc4, 0xe2, 0x98, 0xf3, 0xd8, 0xc4, 0xe2, 0x90, 0xf3, 0xd0, 0xb9, 0x0c, 0x01, 0x00,
+                0x00, 0xc4, 0x62, 0x70, 0xf5, 0xf0, 0xb9, 0x60, 0x00, 0x00, 0x00, 0xc4, 0x62, 0x70,
+                0xf5, 0xf8, 0xc3,
+            ],
+            &[],
+        ));
+        assert_eq!(emu.register("rdx"), Some(0xf0), "bzhi rdx, rax, 8");
+        assert_eq!(
+            emu.register("rsi"),
+            Some(0x8000_0000_0000_f0f0),
+            "bzhi at 64"
+        );
+        assert_eq!(emu.register("r8"), Some(1), "an index at the width sets CF");
+        assert_eq!(emu.register("rdi"), Some(0x0f), "bextr start 4, length 8");
+        assert_eq!(emu.register("r9"), Some(8), "bextr start 60, length 64");
+        assert_eq!(emu.register("r10"), Some(0x8000_0000_0000_f0e0), "blsr");
+        assert_eq!(emu.register("r11"), Some(0), "blsr of zero");
+        assert_eq!(emu.register("rbx"), Some(1), "blsr of zero sets CF");
+        assert_eq!(emu.register("r12"), Some(0x10), "blsi");
+        assert_eq!(emu.register("r13"), Some(0x1f), "blsmsk");
+        assert_eq!(emu.register("r14"), Some(0x0f0), "bzhi r14d, eax, 12");
+        assert_eq!(emu.register("r15"), Some(0xf0f0), "bzhi r15d, eax, 96");
+    }
+
+    /// `mulx` splits the product of `rdx` and its source, high half first:
+    /// `(2^64 - 1) * 3` is `2 : 2^64 - 3`, the dword `0x8000_0001 * 6` is
+    /// `3 : 6`, and a register named twice keeps the high half.
+    #[test]
+    fn mulx_splits_the_product() {
+        let emu = returned(image(
+            &[
+                0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff, 0xb9, 0x03, 0x00, 0x00, 0x00, 0xc4, 0x62,
+                0xb3, 0xf6, 0xc1, 0xba, 0x01, 0x00, 0x00, 0x80, 0xb9, 0x06, 0x00, 0x00, 0x00, 0xc4,
+                0x62, 0x23, 0xf6, 0xd1, 0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff, 0xbe, 0x03, 0x00,
+                0x00, 0x00, 0xc4, 0xe2, 0xcb, 0xf6, 0xf6, 0xc3,
+            ],
+            &[],
+        ));
+        assert_eq!(emu.register("r8"), Some(2));
+        assert_eq!(emu.register("r9"), Some(0xffff_ffff_ffff_fffd));
+        assert_eq!(emu.register("r10"), Some(3));
+        assert_eq!(emu.register("r11"), Some(6));
+        assert_eq!(emu.register("rsi"), Some(2), "one register named twice");
     }
 
     /// Byte swaps, double-width shifts, and the flags `lahf`, `setp` and

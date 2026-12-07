@@ -21,6 +21,7 @@ use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, Symbol
 use decompiled::{decompiled, runs_agree};
 
 mod arguments;
+mod bits;
 mod classes;
 mod flags;
 mod floats;

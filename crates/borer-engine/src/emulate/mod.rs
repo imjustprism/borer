@@ -1661,9 +1661,7 @@ impl<'a> Emulator<'a> {
             | Mnemonic::Lzcnt
             | Mnemonic::Popcnt => self.bit_count(i, m),
             Mnemonic::Bswap => self.byte_swap(i),
-            Mnemonic::Shlx | Mnemonic::Shrx | Mnemonic::Sarx | Mnemonic::Rorx | Mnemonic::Andn => {
-                self.bmi(i, m)
-            }
+            _ if bits::is_bmi(m) => self.bmi(i, m),
             Mnemonic::Shld | Mnemonic::Shrd => self.double_shift(i, m),
             _ if let Some(op) = Shift::of(m) => self.shift(i, op),
             Mnemonic::Jmp => {

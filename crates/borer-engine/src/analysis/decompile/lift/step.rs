@@ -302,7 +302,8 @@ impl Exec<'_, '_> {
     /// and left as asm when it holds a real high half; floating
     /// compares set CF/ZF like an unsigned compare of the operands (unordered
     /// results are not modeled); `leave` is `rsp = rbp; pop rbp`. Anything
-    /// without a model goes to [`Exec::unmodeled`].
+    /// else goes to [`Exec::step_more`], and from there, without a model,
+    /// to [`Exec::unmodeled`].
     ///
     /// # Arguments
     ///
@@ -1365,7 +1366,7 @@ impl Exec<'_, '_> {
             _ if instr.condition_code() != ConditionCode::None && instr.op_count() == 2 => {
                 self.cmovcc(instr, bits);
             }
-            _ => self.unmodeled(instr),
+            _ => self.step_more(instr),
         }
     }
 
@@ -1893,7 +1894,7 @@ fn widen(e: Expr, bits: u8, signed: bool) -> Expr {
 /// # Arguments
 ///
 /// * `e` - The operand as the environment holds it.
-fn widen64(e: Expr) -> Expr {
+pub(super) fn widen64(e: Expr) -> Expr {
     match &e {
         Expr::Deref(_, ty) | Expr::Cast(_, ty) | Expr::Bitcast(_, ty) if ty.bits() == 32 => {
             Expr::Cast(Box::new(e), Ty::U64)

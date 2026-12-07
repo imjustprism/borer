@@ -19,6 +19,7 @@ macro_rules! emit_line {
     };
 }
 
+mod bits;
 mod calls;
 mod conv;
 mod dispatch;
