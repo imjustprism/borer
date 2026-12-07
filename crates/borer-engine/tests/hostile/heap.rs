@@ -18,15 +18,24 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The system allocator with a live-bytes counter and a high-water mark.
-///
-/// A `realloc` is charged both blocks before the old one is let go, since
-/// one that moves holds the two at once.
 struct Counting;
 
 /// Adds `n` live bytes and raises the peak.
 fn bump(n: usize) {
     let now = LIVE.fetch_add(n, Ordering::Relaxed) + n;
     PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+/// Charges a `realloc` of a block from `old` to `new` bytes.
+///
+/// One that moved held both blocks at once, so it is charged the new block
+/// before the old one is let go; one in place only the difference.
+fn charge_realloc(moved: bool, old: usize, new: usize) {
+    bump(if moved { new } else { new.saturating_sub(old) });
+    LIVE.fetch_sub(
+        if moved { old } else { old.saturating_sub(new) },
+        Ordering::Relaxed,
+    );
 }
 
 #[expect(
@@ -63,8 +72,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: `ptr` came from `System` through this allocator with `layout`.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            bump(new_size);
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+            charge_realloc(p != ptr, layout.size(), new_size);
         }
         p
     }
@@ -149,19 +157,24 @@ fn every_test_here_holds_the_serial_lock() {
     assert!(open.is_empty(), "tests without the serial lock: {open:#?}");
 }
 
-/// Growing a 1 `MiB` vector to 2 `MiB` peaks at both blocks.
+/// A `realloc` from 1 `MiB` to 2 `MiB` peaks at both blocks when it moves
+/// and at the new one when it grows in place.
 ///
-/// The counter charged a `realloc` as the new size minus the old, so a
+/// The counter charged every `realloc` as the new size minus the old, so a
 /// move that held both blocks read as 2 `MiB`.
 #[test]
-fn a_growing_vector_is_charged_both_blocks_at_its_peak() {
+fn a_moving_realloc_is_charged_both_blocks_and_one_in_place_the_new() {
     let _serial = serial();
     let mib = 1 << 20;
-    let (v, extra) = measured(|| {
-        let mut v = Vec::<u8>::with_capacity(mib);
-        v.reserve_exact(2 * mib);
-        v
-    });
-    assert!(v.capacity() >= 2 * mib);
-    assert!(extra >= 3 * mib, "peak {extra} below 3 MiB");
+    for (moved, peak) in [(true, 3 * mib), (false, 2 * mib)] {
+        let ((), extra) = measured(|| {
+            bump(mib);
+            charge_realloc(moved, mib, 2 * mib);
+            LIVE.fetch_sub(2 * mib, Ordering::Relaxed);
+        });
+        assert!(
+            (peak..peak + mib).contains(&extra),
+            "moved {moved}: peak {extra}, not {peak}"
+        );
+    }
 }
