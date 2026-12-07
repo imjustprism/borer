@@ -71,8 +71,12 @@ use rhai::{Array, Blob, Dynamic, Engine, EvalAltResult, INT, Map, Scope};
 use crate::analysis::{
     Analysis, Function, NameSource, Overlay, decompile, name_of, render, resolve,
 };
+use crate::cancel::Cancel;
 use crate::isa::Isa;
 use crate::program::{Feature, Program, SymbolKind};
+
+/// Why a script stopped once its request was cancelled.
+const CANCELLED: &str = "the request was cancelled or passed its deadline";
 
 /// Operations a script may run before it is stopped.
 pub const OPS_MAX: u64 = 200_000_000;
@@ -610,16 +614,22 @@ pub fn run_with(
     let h = Rc::clone(&host);
     engine.on_debug(move |s, _, _| h.printed(s));
     let seen = Rc::clone(&ops);
+    let flag = Cancel::current();
     engine.on_progress(move |n| {
         seen.set(n);
-        None
+        flag.as_ref()
+            .filter(|f| f.is_raised())
+            .map(|_| Dynamic::from(CANCELLED))
     });
     register(&mut engine, &host);
     let result = engine.run_with_scope(&mut Scope::new(), code);
     drop(engine);
     let mut out = host.run.borrow().clone();
     out.operations = ops.get();
-    out.error = result.err().map(|e| e.to_string());
+    out.error = result.err().map(|e| match *e {
+        EvalAltResult::ErrorTerminated(why, at) => format!("{why} ({at})"),
+        other => other.to_string(),
+    });
     out
 }
 
@@ -1180,6 +1190,22 @@ mod tests {
         run(p, a, Arc::default(), code, &["x".to_owned()])
     }
 
+    /// A script stops at its next operation once its request is cancelled.
+    ///
+    /// # Panics
+    ///
+    /// When the loop runs on to its end.
+    #[test]
+    fn a_cancelled_script_stops() {
+        let flag = Cancel::new();
+        flag.raise();
+        let run = flag.within(|| go("let n = 0; for i in 0..100000 { n += 1; } print(n);"));
+        assert_eq!(
+            run.map(|r| r.output),
+            Err("the request was cancelled or passed its deadline (line 1, position 1)".to_owned())
+        );
+    }
+
     /// A script walks the functions, reads what one references and
     /// proposes a name from it.
     ///
@@ -1220,6 +1246,42 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("\nname\t0x1010\tMine::Thing\n"), "{text}");
+    }
+
+    /// A request's raised cancel flag never leaves a kept analysis without
+    /// a pack script's names.
+    ///
+    /// [`Analysis::compute_with`] runs under a flag of its own, and
+    /// [`Analysis::try_compute_with`] under the raised one hands out no
+    /// analysis at all.
+    ///
+    /// # Panics
+    ///
+    /// When the kept analysis lacks the name or the cut one is handed out.
+    #[test]
+    fn a_cancelled_request_keeps_no_analysis_without_pack_names() {
+        let (p, _) = fixture();
+        let (mut pack, _) =
+            crate::pack::Pack::parse("pack mine 1\n[scripts]\nrun a.rhai\n", "mine.borer")
+                .expect("reads");
+        pack.scripts = vec![(
+            "a.rhai".to_owned(),
+            "rename(0x1010, \"Mine::Thing\");".to_owned(),
+        )];
+        let packs = Arc::new(crate::pack::Packs { packs: vec![pack] });
+        let flag = Cancel::new();
+        flag.raise();
+        let (kept, cut) = flag.within(|| {
+            (
+                Analysis::compute_with(&p, Arc::clone(&packs)),
+                Analysis::try_compute_with(&p, Arc::clone(&packs)),
+            )
+        });
+        let name = kept.function(0x1010).and_then(|f| f.name.clone());
+        assert_eq!(
+            (name.as_deref(), cut.is_none()),
+            (Some("Mine::Thing"), true)
+        );
     }
 
     /// A pack's script names an unnamed function at the end of the
