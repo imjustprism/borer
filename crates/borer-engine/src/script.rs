@@ -14,12 +14,13 @@
 //! What a script sees:
 //!
 //! * `program()`: `path`, `format`, `arch`, `bits`, `base`, `entry`.
-//! * `functions()`, `functions(filter)`: every function as a map (`entry`,
+//! * `functions()`, `functions(filter)`: a `List` of every function as a map (`entry`,
 //!   `name`, `size` (the code bytes its blocks hold, not the span),
 //!   `instrs`, `blocks`, `source` (`usr` for a user name, else
 //!   [`NameSource::code`](crate::analysis::NameSource::code))), the filter a
 //!   case-insensitive part of the name; `function(entry or name)` adds
-//!   `callers` and `callees`, and is `()` for no function.
+//!   `callers` and `callees`, and is `()` for no function; `entries()`:
+//!   every function's entry, in address order, as a list.
 //! * `callers(entry)`, `callees(entry)`, `name(entry)`,
 //!   `strings(entry)` (`at`, `text` for each string it references),
 //!   `xrefs(addr)` (`from`, `kind`, `function`).
@@ -29,7 +30,7 @@
 //! * `decompile(entry or name)`, `disasm(addr, count)` (`at`, `bytes`,
 //!   `text`), `scenario(entry or name, "a2=5")` (the function decompiled
 //!   with those parameters fixed).
-//! * `imports()`, `exports()` (`name`, `at`), `sections()` (`name`, `at`,
+//! * `imports()`, `exports()` (lists of `name`, `at`), `sections()` (`name`, `at`,
 //!   `size`, `r`, `w`, `x`).
 //! * `hex(n)`, `args()` (the words after the script on the command line),
 //!   `help()` (this list, short, for an agent), `help("query")` (the
@@ -48,6 +49,11 @@
 //!   `offset`, `size` (the widest access, 0 for a field only passed on)
 //!   and `addressed`.
 //! * `rename(entry, name)`, `comment(addr, text)`: proposals.
+//! * `list()`: an empty list, the way to collect many values: a list's
+//!   `len` costs O(1) and `push` amortized O(1) at any size, an array's
+//!   grow with it.
+//!   A list answers every array method and operator as an array does, but
+//!   `type_of` says `List`; `to_array()` gives an array.
 //!
 //! Native calls do not count against the operation budget, so the costly
 //! ones have budgets of their own: [`DECOMPILES_MAX`] `decompile` and
@@ -73,7 +79,9 @@ use crate::analysis::{
 };
 use crate::cancel::Cancel;
 use crate::isa::Isa;
-use crate::program::{Feature, Program, SymbolKind};
+use crate::program::{Feature, Program};
+
+mod list;
 
 /// Why a script stopped once its request was cancelled.
 const CANCELLED: &str = "the request was cancelled or passed its deadline";
@@ -153,7 +161,8 @@ fn unanswered(uri: &str) -> String {
 /// What `help()` returns: every function a script can call, one line each,
 /// for an agent that has the tool's short description and nothing else.
 const HELP: &str = "\
-functions() / functions(filter): maps of entry, name, size (code bytes its blocks hold), instrs, blocks, source (usr for a user name, else sym, sig, pack, lib, ...; - for none)
+functions() / functions(filter): a List of maps of entry, name, size (code bytes its blocks hold), instrs, blocks, source (usr for a user name, else sym, sig, pack, lib, ...; - for none); entries(): every function's entry, a List in address order
+list(): an empty List, for many values: an array's push and len cost its size, a List's len costs O(1) and push amortized O(1), but the first change after a copy (let b = a) copies it, as does a method given a closure on a copy (let gs = fs; gs.filter(...)), and rows[k] hands out a copy of the row, so rows[k].push(x) costs the row's length; a List, as functions(), entries(), imports(), exports() return, answers every array method and ==, !=, +, +=, [i] = as an array does (with an array on the left, acc += imports() pushes the List as one value, as acc += 5 does; acc.append(imports()) adds its values), takes a function as Fn(\"name\") or a closure, never its name as a string, holds no closure that captures a variable, nests at most 32 deep; the Lists of one run hold at most 134217728 cells plus one List's record (about 16 bytes of heap each: a value, a slot, a string's box, a map's box and nodes) and 64 MiB of string storage (a string counts at its capacity) together, and their text, printed alone or inside arrays and maps, comes to at most 256 MiB a run (the arrays and maps around them, and text with no List, held only by Rhai's 64 MiB string limit): past a cap, to_string, to_debug, interpolation (`${l}`) and string + cut the text to end in …[text cut: why] (the marker allowed past the 256 MiB and counted), while print, debug and to_json fail; arrays and maps print through the same writer, so past 64 MiB to_string, to_debug and interpolation cut them too where Rhai fails, and a List, array or map nested past 32 levels prints as [...] or #{...} with no marker; type_of says List, to_array() gives an array; curry is disabled
 function(entry or name): one function's map plus callers, callees; () when none
 callers(e), callees(e): entries; name(e): the name in force
 strings(e): strings a function references, maps of at, text
@@ -162,7 +171,7 @@ read_u8/read_u16/read_u32/read_u64(addr), bytes(addr, n), cstr(addr): () where u
 find_bytes(\"48 8b ?? ff\"), find_text(text): addresses
 decompile(e), scenario(e, \"a2=5\"): pseudo-C text; 2000 calls per run
 disasm(addr, n): maps of at, bytes, text
-imports(), exports(): maps of name, at; sections(): name, at, size, r, w, x
+imports(), exports(): Lists of maps of name, at; sections(): name, at, size, r, w, x
 program(): path, format, arch, bits, base, entry
 query(uri): text of a borer:// resource help(\"query\") lists, e.g. query(\"borer://calls/CreateFileA\"); !offset=N!limit=N page a listing
 rows(uri): the resource's table, a map per row keyed by its column header (else one key, text), numbers as integers
@@ -240,6 +249,8 @@ struct Host {
     decompiles: Cell<u32>,
     /// `query` calls made so far.
     queries: Cell<u32>,
+    /// What every list of the run holds together ([`list`]).
+    lists: Rc<list::Ledger>,
 }
 
 /// An address as a script's integer; one above `i64::MAX` wraps, and
@@ -599,6 +610,7 @@ pub fn run_with(
         query,
         decompiles: Cell::new(0),
         queries: Cell::new(0),
+        lists: Rc::default(),
     });
     let ops = Rc::new(Cell::new(0u64));
     let mut engine = Engine::new();
@@ -609,6 +621,7 @@ pub fn run_with(
         .set_max_array_size(ARRAY_MAX)
         .set_max_map_size(MAP_MAX);
     engine.disable_symbol("eval");
+    engine.disable_symbol("curry");
     let h = Rc::clone(&host);
     engine.on_print(move |s| h.printed(s));
     let h = Rc::clone(&host);
@@ -695,28 +708,7 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
             ),
         ])
     });
-    let h = Rc::clone(host);
-    engine.register_fn("functions", move || -> Array {
-        h.analysis
-            .functions
-            .iter()
-            .map(|f| h.function_map(f, Edges::Omitted))
-            .collect()
-    });
-    let h = Rc::clone(host);
-    engine.register_fn("functions", move |filter: &str| -> Array {
-        let q = filter.to_lowercase();
-        h.analysis
-            .functions
-            .iter()
-            .filter(|f| {
-                name_of(&h.analysis, &h.overlay, f.entry)
-                    .to_lowercase()
-                    .contains(&q)
-            })
-            .map(|f| h.function_map(f, Edges::Omitted))
-            .collect()
-    });
+    list::register(engine, host);
     let h = Rc::clone(host);
     engine.register_fn("function", move |target: Dynamic| {
         h.entry_of(&target)
@@ -882,24 +874,6 @@ fn register(engine: &mut Engine, host: &Rc<Host>) {
             })
             .collect()
     });
-    let symbols = |kind: SymbolKind| {
-        let h = Rc::clone(host);
-        move || -> Array {
-            h.program
-                .symbols
-                .iter()
-                .filter(|s| s.kind == kind)
-                .map(|s| {
-                    map(vec![
-                        ("name", s.name.clone().into()),
-                        ("at", Dynamic::from_int(int(s.addr))),
-                    ])
-                })
-                .collect()
-        }
-    };
-    engine.register_fn("imports", symbols(SymbolKind::Import));
-    engine.register_fn("exports", symbols(SymbolKind::Export));
     let h = Rc::clone(host);
     engine.register_fn("sections", move || -> Array {
         h.program
