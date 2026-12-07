@@ -613,7 +613,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     incomplete |= st.run_guesses(ptr_seeds, Seed::Pointer);
     phases.mark("discover pointer seeds");
     let covered = st.take_covered();
-    let spans = Covered::ranges(&st.functions);
+    let spans = Covered::ranges(program, &st.functions);
     let mut reloc: Vec<u64> = reloc_seeds(program, &covered)
         .into_iter()
         .filter(|&p| !spans.contains(p) && st.fresh(p))
@@ -694,7 +694,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     let entries: BTreeSet<u64> = st.functions.iter().map(|f| f.entry).collect();
     let mut xrefs: BTreeMap<u64, Vec<RefSite>> =
         std::mem::take(&mut st.xrefs).into_iter().collect();
-    record_table_refs(program, &entries, &Covered::new(&st.functions), &mut xrefs);
+    record_table_refs(program, &entries, &st.functions, &mut xrefs);
     analysis.noreturn = entries
         .iter()
         .copied()
@@ -1529,7 +1529,7 @@ fn catch_continuations(program: &Program, functions: &[Function]) -> FxHashMap<u
         .filter(|f| matches!(f.role, crate::analysis::FuncletRole::Catch(..)))
         .map(|f| f.entry)
         .collect();
-    let covered = Covered::new(functions);
+    let covered = Covered::new(program, functions);
     for f in functions.iter().filter(|f| catches.contains(&f.entry)) {
         for label in returned_labels(program, f) {
             let k = ranges.partition_point(|r| r.0 <= label);

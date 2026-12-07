@@ -2,6 +2,7 @@
 //! the case targets an indirect jump reads.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use super::{Recorded, decode_at};
 use crate::analysis::switch_index::{
@@ -132,7 +133,7 @@ fn prev_instructions(
 /// bound is the range check of the table's index ([`index_bound`]) or, when
 /// no load names an index, the nearest check before the jump
 /// ([`check_bound`]); a table sized loosely ends at its first case farther
-/// than [`LOOSE_REACH`] from the jump, or at the first that `within` refuses
+/// than [`LOOSE_REACH`] from the jump, or at the first outside `within`
 /// (the walk passes the function's entry and the next known function start:
 /// an index that came from a byte reads up to 256 entries, and the entries
 /// past a six-case table's end are the next table's, which land in the next
@@ -162,8 +163,8 @@ fn prev_instructions(
 /// * `bitness` - Decoder bitness.
 /// * `jmp_va` - Address of the indirect jump.
 /// * `recorded` - What the walk's records so far say.
-/// * `within` - Whether a target of a loosely sized table may be this
-///   function's.
+/// * `within` - The addresses a target of a loosely sized table may have
+///   as this function's: from its entry to the next known start.
 ///
 /// # Returns
 ///
@@ -175,7 +176,7 @@ pub(super) fn resolve_jump_table(
     bitness: u32,
     jmp_va: u64,
     recorded: &Recorded,
-    within: &dyn Fn(u64) -> bool,
+    within: &Range<u64>,
 ) -> Option<TableRead> {
     /// Longest backward chain examined for the range check and table base.
     const CHAIN_MAX: usize = 40;
@@ -225,7 +226,7 @@ pub(super) fn resolve_jump_table(
     let near = table
         .targets
         .iter()
-        .take_while(|t| t.abs_diff(jmp_va) <= LOOSE_REACH && within(**t))
+        .take_while(|t| t.abs_diff(jmp_va) <= LOOSE_REACH && within.contains(*t))
         .count();
     table.targets.truncate(near);
     (near > 0).then_some(table)
@@ -460,7 +461,7 @@ fn absolute_table(window: &[Instruction], jmp: &Instruction) -> Option<(u64, Reg
 /// * `bitness` - Decoder bitness.
 /// * `jmp_va` - Address of the indirect jump.
 /// * `window` - The instructions before the jump, in order.
-/// * `within` - Whether a target may be this function's.
+/// * `within` - The addresses a target may have as this function's.
 ///
 /// # Returns
 ///
@@ -471,7 +472,7 @@ fn unbounded_table(
     bitness: u32,
     jmp_va: u64,
     window: &[Instruction],
-    within: &dyn Fn(u64) -> bool,
+    within: &Range<u64>,
 ) -> Option<TableRead> {
     let jmp = decode_at(program, bitness, jmp_va)?;
     if jmp.op0_kind() != OpKind::Register {
@@ -499,7 +500,7 @@ fn unbounded_table(
             (program.section_at(t).is_some_and(|s| s.va.0 == section)
                 && crate::analysis::is_executable_va(program, t)
                 && t.abs_diff(jmp_va) <= LOOSE_REACH
-                && within(t)
+                && within.contains(&t)
                 && decode_at(program, bitness, t).is_some_and(|d| d.code() != Code::INVALID))
             .then_some(t)
         })
@@ -511,7 +512,7 @@ fn unbounded_table(
 }
 
 /// The addresses the code after `jmp` names through `rip`, up to
-/// [`NEXT_TABLE_SCAN`] instructions on while `within` holds.
+/// [`NEXT_TABLE_SCAN`] instructions on while the addresses stay in `within`.
 ///
 /// Tables of offsets often lie end to end, and the entries past one table's
 /// end are the next table's, which read from the first base can land on
@@ -523,7 +524,7 @@ fn unbounded_table(
 /// * `program` - The loaded image.
 /// * `bitness` - Decoder bitness.
 /// * `jmp` - The jump through the table.
-/// * `within` - Whether an address may be this function's.
+/// * `within` - The addresses that may be this function's.
 ///
 /// # Returns
 ///
@@ -532,12 +533,12 @@ fn rip_targets_after(
     program: &Program,
     bitness: u32,
     jmp: &Instruction,
-    within: &dyn Fn(u64) -> bool,
+    within: &Range<u64>,
 ) -> FxHashSet<u64> {
     let mut named = FxHashSet::default();
     let mut at = jmp.next_ip();
     for _ in 0..NEXT_TABLE_SCAN {
-        if !within(at) {
+        if !within.contains(&at) {
             break;
         }
         let Some(i) = decode_at(program, bitness, at).filter(|i| i.code() != Code::INVALID) else {

@@ -7,52 +7,112 @@ use crate::analysis::{BasicBlock, Function};
 use crate::num::from_usize;
 use crate::program::Program;
 
-/// Most bytes of address range an [`AddrSet`] or a [`Covered`] covers with
-/// bits; a wider range spills into an ordered set or sorted spans instead.
-const ADDR_BITS_MAX: u64 = 1 << 28;
-
-/// A set of addresses: a bit per byte of the executable address range plus
-/// an ordered spill set for everything else.
-///
-/// The walks test membership for every decoded instruction, jump and call
-/// target and queue entry, so the bits keep those tests to one load; the
-/// spill keeps addresses outside the range (or every address, when the
-/// range is wider than [`ADDR_BITS_MAX`]) exact.
-#[derive(Clone)]
-pub(super) struct AddrSet {
-    /// Address of bit 0.
-    pub(super) base: u64,
-    /// One bit per byte from `base`.
-    pub(super) bits: Vec<u64>,
-    /// Addresses outside the bit range.
-    pub(super) spill: BTreeSet<u64>,
+/// One run of addresses with a bit per byte, from `base` to `end`.
+#[derive(Clone, Copy)]
+struct Row {
+    /// First address of the run.
+    base: u64,
+    /// One past its last address.
+    end: u64,
+    /// Index in [`Bits::words`] of the word holding `base`'s bit.
+    word: usize,
 }
 
-impl AddrSet {
-    /// Sizes the bits to the executable, file-backed sections.
+/// A bit per byte of the executable, file-backed sections: one row per run
+/// of sections, the rows' words laid end to end in address order.
+///
+/// Rows follow the sections rather than spanning the lowest to the highest,
+/// so the hole between two code sections (tens of megabytes of data in a
+/// large image) costs nothing, and a code span past any fixed size keeps
+/// its bits. The rows together cover at most as many bytes as the file
+/// holds: sound sections back disjoint file bytes, so that refuses none of
+/// theirs, and a table that maps the same bytes over and over cannot size
+/// the bits past the file. The budget is spent range by range in address
+/// order, each counted for the bytes no range before it covered: the part
+/// of a range past it, and every range after, is left without bits, and
+/// its addresses answer as outside every row.
+#[derive(Clone, Default)]
+pub(super) struct Bits {
+    /// The rows, sorted by address, none overlapping or touching another.
+    rows: Vec<Row>,
+    /// The bits of every row.
+    words: Vec<u64>,
+}
+
+impl Bits {
+    /// Lays out zeroed bits over the program's executable, file-backed
+    /// sections.
     ///
     /// # Arguments
     ///
     /// * `program` - The loaded image.
-    pub(super) fn new(program: &Program) -> Self {
-        let (lo, hi) = program
-            .sections
-            .iter()
-            .filter(|s| s.executable && s.file_size > 0)
-            .fold((u64::MAX, 0), |(lo, hi), s| {
-                (lo.min(s.va.0), hi.max(s.span().end))
-            });
-        let span = hi.saturating_sub(lo);
-        let words = if span > ADDR_BITS_MAX {
-            0
-        } else {
-            usize::try_from(span.div_ceil(64)).unwrap_or(0)
-        };
-        Self {
-            base: lo,
-            bits: vec![0; words],
-            spill: BTreeSet::new(),
+    pub(super) fn new(program: &Program) -> Bits {
+        Bits::over(
+            program
+                .sections
+                .iter()
+                .filter(|s| s.executable && s.file_size > 0)
+                .filter_map(|s| Some((s.va.0, s.va.0.checked_add(s.file_size)?))),
+            from_usize(program.bytes.len()),
+        )
+    }
+
+    /// Lays out zeroed bits over address ranges, merging those that overlap
+    /// or touch, in address order until they cover `budget` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `ranges` - Half-open ranges in any order.
+    /// * `budget` - Most bytes the rows cover together.
+    fn over(ranges: impl Iterator<Item = (u64, u64)>, budget: u64) -> Bits {
+        let mut ranges: Vec<(u64, u64)> = ranges.filter(|(lo, hi)| lo < hi).collect();
+        ranges.sort_unstable();
+        let mut rows: Vec<Row> = Vec::with_capacity(ranges.len());
+        let mut left = budget;
+        for (lo, hi) in ranges {
+            let lo = rows.last().map_or(lo, |r| lo.max(r.end));
+            let hi = hi.min(lo.saturating_add(left));
+            if hi <= lo {
+                continue;
+            }
+            left -= hi - lo;
+            match rows.last_mut() {
+                Some(r) if r.end == lo => r.end = hi,
+                _ => rows.push(Row {
+                    base: lo,
+                    end: hi,
+                    word: 0,
+                }),
+            }
         }
+        let (mut words, mut kept) = (0usize, rows.len());
+        for (k, r) in rows.iter_mut().enumerate() {
+            let n = usize::try_from((r.end - r.base).div_ceil(64)).ok();
+            let Some(total) = n.and_then(|n| words.checked_add(n)) else {
+                kept = k;
+                break;
+            };
+            (r.word, words) = (words, total);
+        }
+        rows.truncate(kept);
+        Bits {
+            rows,
+            words: vec![0; words],
+        }
+    }
+
+    /// Finds the row holding `va`.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - Any address.
+    ///
+    /// # Returns
+    ///
+    /// The row, or `None` when no row holds `va`.
+    fn row(&self, va: u64) -> Option<&Row> {
+        let k = self.rows.partition_point(|r| r.base <= va).checked_sub(1)?;
+        self.rows.get(k).filter(|r| va < r.end)
     }
 
     /// Locates the bit for `va`.
@@ -63,11 +123,153 @@ impl AddrSet {
     ///
     /// # Returns
     ///
-    /// The word index and mask, or `None` when the bits do not cover `va`.
-    pub(super) fn bit(&self, va: u64) -> Option<(usize, u64)> {
-        let off = va.checked_sub(self.base)?;
-        let word = usize::try_from(off / 64).ok()?;
-        (word < self.bits.len()).then_some((word, 1u64 << (off % 64)))
+    /// The word index and mask, or `None` when no row holds `va`.
+    fn bit(&self, va: u64) -> Option<(usize, u64)> {
+        let row = self.row(va)?;
+        let off = va - row.base;
+        let word = row.word.checked_add(usize::try_from(off / 64).ok()?)?;
+        Some((word, 1 << (off % 64)))
+    }
+
+    /// Reads the bit for `va`.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - Any address.
+    ///
+    /// # Returns
+    ///
+    /// The bit, or `None` when no row holds `va`.
+    fn get(&self, va: u64) -> Option<bool> {
+        let (w, m) = self.bit(va)?;
+        self.words.get(w).map(|b| b & m != 0)
+    }
+
+    /// Sets or clears the bit for `va`.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - Any address.
+    /// * `on` - Whether the bit is set.
+    ///
+    /// # Returns
+    ///
+    /// `false` when no row holds `va`, and nothing changed.
+    fn put(&mut self, va: u64, on: bool) -> bool {
+        let Some((w, m)) = self.bit(va) else {
+            return false;
+        };
+        let Some(b) = self.words.get_mut(w) else {
+            return false;
+        };
+        if on {
+            *b |= m;
+        } else {
+            *b &= !m;
+        }
+        true
+    }
+
+    /// Sets the bits of `lo..hi`.
+    ///
+    /// # Arguments
+    ///
+    /// * `lo` - First address.
+    /// * `hi` - One past the last.
+    ///
+    /// # Returns
+    ///
+    /// `false` when the range is empty or not inside one row, and nothing
+    /// changed.
+    fn put_range(&mut self, lo: u64, hi: u64) -> bool {
+        let Some(&row) = self.row(lo).filter(|r| lo < hi && hi <= r.end) else {
+            return false;
+        };
+        let Some(words) = self.words.get_mut(row.word..) else {
+            return false;
+        };
+        set_range(words, lo - row.base, hi - row.base);
+        true
+    }
+
+    /// Finds the first address of `from..hi` whose bit is `set`; an address
+    /// outside every row reads as clear.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - Where the search starts.
+    /// * `hi` - One past the last address searched.
+    /// * `set` - `true` for the first set bit, `false` for the first clear
+    ///   one.
+    ///
+    /// # Returns
+    ///
+    /// The address, or `hi` when none of the range has it.
+    fn next(&self, from: u64, hi: u64, set: bool) -> u64 {
+        let mut va = from;
+        while va < hi {
+            let k = self.rows.partition_point(|r| r.base <= va);
+            let Some(row) = k
+                .checked_sub(1)
+                .and_then(|k| self.rows.get(k))
+                .filter(|r| va < r.end)
+            else {
+                match self.rows.get(k) {
+                    Some(r) if set => va = r.base,
+                    _ if set => return hi,
+                    _ => return va,
+                }
+                continue;
+            };
+            let len = row.end.min(hi) - row.base;
+            let mut off = va - row.base;
+            while off < len {
+                let Some(&w) = usize::try_from(off / 64)
+                    .ok()
+                    .and_then(|i| i.checked_add(row.word))
+                    .and_then(|i| self.words.get(i))
+                else {
+                    break;
+                };
+                let hit = (if set { w } else { !w }) & (u64::MAX << (off % 64));
+                let at = off - off % 64 + u64::from(hit.trailing_zeros());
+                if hit != 0 && at < len {
+                    return row.base + at;
+                }
+                off = off - off % 64 + 64;
+            }
+            va = row.end;
+        }
+        hi
+    }
+}
+
+/// A set of addresses: a bit per byte of the executable, file-backed
+/// sections ([`Bits`]) plus an ordered spill set for everything else.
+///
+/// The walks test membership for every decoded instruction, jump and call
+/// target and queue entry, so the bits keep those tests to one load; the
+/// spill keeps addresses outside the rows exact.
+#[derive(Clone)]
+pub(super) struct AddrSet {
+    /// The addresses inside the rows.
+    bits: Bits,
+    /// Addresses outside every row.
+    spill: BTreeSet<u64>,
+}
+
+impl AddrSet {
+    /// Builds an empty set with bits over the executable, file-backed
+    /// sections.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image.
+    pub(super) fn new(program: &Program) -> Self {
+        Self {
+            bits: Bits::new(program),
+            spill: BTreeSet::new(),
+        }
     }
 
     /// Tells whether `va` is in the set.
@@ -76,10 +278,9 @@ impl AddrSet {
     ///
     /// * `va` - Any address.
     pub(super) fn contains(&self, va: u64) -> bool {
-        match self.bit(va) {
-            Some((w, m)) => self.bits.get(w).is_some_and(|b| b & m != 0),
-            None => self.spill.contains(&va),
-        }
+        self.bits
+            .get(va)
+            .unwrap_or_else(|| self.spill.contains(&va))
     }
 
     /// Adds `va`.
@@ -88,15 +289,8 @@ impl AddrSet {
     ///
     /// * `va` - Any address.
     pub(super) fn insert(&mut self, va: u64) {
-        match self.bit(va) {
-            Some((w, m)) => {
-                if let Some(b) = self.bits.get_mut(w) {
-                    *b |= m;
-                }
-            }
-            None => {
-                self.spill.insert(va);
-            }
+        if !self.bits.put(va, true) {
+            self.spill.insert(va);
         }
     }
 
@@ -110,31 +304,14 @@ impl AddrSet {
     ///
     /// The address, or `None` when nothing in the set lies past `va`.
     pub(super) fn next_after(&self, va: u64) -> Option<u64> {
-        let spilled = self.spill.range(va.saturating_add(1)..).next().copied();
-        let Some(first) = va.saturating_add(1).checked_sub(self.base) else {
-            return self
-                .bits
-                .iter()
-                .enumerate()
-                .find(|(_, w)| **w != 0)
-                .map(|(i, w)| self.base + from_usize(i) * 64 + u64::from(w.trailing_zeros()))
-                .into_iter()
-                .chain(spilled)
-                .min();
-        };
-        let mut word = usize::try_from(first / 64).unwrap_or(usize::MAX);
-        let mut mask = u64::MAX << (first % 64);
-        let mut found = None;
-        while let Some(w) = self.bits.get(word) {
-            let hit = w & mask;
-            if hit != 0 {
-                found = Some(self.base + from_usize(word) * 64 + u64::from(hit.trailing_zeros()));
-                break;
-            }
-            word += 1;
-            mask = u64::MAX;
-        }
-        found.into_iter().chain(spilled).min()
+        let from = va.saturating_add(1);
+        let spilled = self.spill.range(from..).next().copied();
+        let bit = self.bits.next(from, u64::MAX, true);
+        (bit < u64::MAX)
+            .then_some(bit)
+            .into_iter()
+            .chain(spilled)
+            .min()
     }
 
     /// Adds every address of `iter`.
@@ -154,16 +331,15 @@ impl AddrSet {
     ///
     /// * `va` - Any address.
     pub(super) fn remove(&mut self, va: u64) {
-        match self.bit(va) {
-            Some((w, m)) => {
-                if let Some(b) = self.bits.get_mut(w) {
-                    *b &= !m;
-                }
-            }
-            None => {
-                self.spill.remove(&va);
-            }
+        if !self.bits.put(va, false) {
+            self.spill.remove(&va);
         }
+    }
+
+    /// Counts the addresses kept outside the bits.
+    #[cfg(test)]
+    fn spilled(&self) -> usize {
+        self.spill.len()
     }
 }
 
@@ -198,20 +374,18 @@ impl Span {
 /// would claim everything between. Whether an address is worth walking is
 /// the finer question of whether any block covers it at all.
 ///
-/// The index is a bit per byte from the lowest span's start to the highest
-/// span's end, so a lookup is one load and a build is one pass with no sort:
-/// a large program has millions of blocks, and discovery rebuilds the index
-/// every seed round. Spans reaching wider than [`ADDR_BITS_MAX`], or an
-/// empty span, are kept sorted instead, where an empty span still splits
+/// A span inside one row of the code's [`Bits`] sets its bits, so a lookup
+/// is one load and a build is one pass with no sort: a large program has
+/// millions of blocks, and discovery rebuilds the index every seed round.
+/// A span no row holds whole is kept sorted beside the bits. When any span
+/// is empty every span is kept sorted, where an empty span still splits
 /// the gap around it as it always did.
 pub(super) struct Covered {
-    /// Address of bit 0.
-    base: u64,
-    /// One bit per byte from `base`, set where a span covers it; empty when
-    /// `spans` answers instead.
-    bits: Vec<u64>,
-    /// The spans sorted by start, each end raised to the farthest end at or
-    /// before it; empty when `bits` answers.
+    /// A bit per byte of the code, set where a span covers it; no rows when
+    /// `spans` holds every span.
+    bits: Bits,
+    /// The spans the bits do not hold, sorted by start, each end raised to
+    /// the farthest end at or before it.
     spans: Vec<Span>,
 }
 
@@ -220,9 +394,11 @@ impl Covered {
     ///
     /// # Arguments
     ///
+    /// * `program` - The loaded image, whose code the bits cover.
     /// * `functions` - Functions in any order.
-    pub(super) fn new(functions: &[Function]) -> Covered {
+    pub(super) fn new(program: &Program, functions: &[Function]) -> Covered {
         Covered::from_spans(
+            Bits::new(program),
             functions
                 .iter()
                 .flat_map(|f| f.blocks.iter().map(Span::of_block)),
@@ -238,62 +414,34 @@ impl Covered {
     /// # Returns
     ///
     /// `false` when the index cannot take them, as it was built would not
-    /// have: it holds sorted spans, or a block is empty or reaches past the
-    /// bits. The index is then partly updated and must be built again.
+    /// have: a block is empty or no row holds it whole. The index is then
+    /// partly updated and must be built again.
     pub(super) fn add(&mut self, blocks: &[BasicBlock]) -> bool {
-        if !self.spans.is_empty() {
-            return false;
-        }
-        let len = from_usize(self.bits.len()).saturating_mul(64);
-        for b in blocks {
-            let (Some(lo), Some(hi)) =
-                (b.start.checked_sub(self.base), b.end.checked_sub(self.base))
-            else {
-                return false;
-            };
-            if hi <= lo || hi > len {
-                return false;
-            }
-            set_range(&mut self.bits, lo, hi);
-        }
-        true
+        blocks.iter().all(|b| self.bits.put_range(b.start, b.end))
     }
 
-    /// Builds the index from spans in any order, as bits when every span is
-    /// non-empty and all of them fit [`ADDR_BITS_MAX`] bytes, else as the
-    /// sorted spans.
+    /// Builds the index from spans in any order: each non-empty span a row
+    /// holds whole in the bits and the rest sorted, or, when any span is
+    /// empty, every span sorted.
     ///
     /// # Arguments
     ///
-    /// * `spans` - The covered ranges, walked twice when they fit the bits.
-    fn from_spans<I: Iterator<Item = Span> + Clone>(spans: I) -> Covered {
-        let (lo, hi, empty) = spans.clone().fold((u64::MAX, 0, false), |(lo, hi, e), s| {
-            (lo.min(s.start), hi.max(s.end), e || s.end <= s.start)
-        });
-        let words = usize::try_from(hi.saturating_sub(lo).div_ceil(64)).ok();
-        if let Some(words) = words.filter(|_| !empty && hi.saturating_sub(lo) <= ADDR_BITS_MAX) {
-            let mut bits = vec![0u64; words];
-            for s in spans {
-                set_range(&mut bits, s.start - lo, s.end - lo);
-            }
-            return Covered {
-                base: lo,
-                bits,
-                spans: Vec::new(),
-            };
-        }
-        let mut spans: Vec<Span> = spans.collect();
-        spans.sort_unstable();
+    /// * `bits` - Zeroed bits over the code.
+    /// * `spans` - The covered ranges, walked twice.
+    fn from_spans<I: Iterator<Item = Span> + Clone>(bits: Bits, spans: I) -> Covered {
+        let mut bits = if spans.clone().any(|s| s.end <= s.start) {
+            Bits::default()
+        } else {
+            bits
+        };
+        let mut rest: Vec<Span> = spans.filter(|s| !bits.put_range(s.start, s.end)).collect();
+        rest.sort_unstable();
         let mut max_end = 0;
-        for s in &mut spans {
+        for s in &mut rest {
             max_end = max_end.max(s.end);
             s.end = max_end;
         }
-        Covered {
-            base: 0,
-            bits: Vec::new(),
-            spans,
-        }
+        Covered { bits, spans: rest }
     }
 
     /// Builds the index from the functions' ranges rather than their blocks.
@@ -305,8 +453,9 @@ impl Covered {
     ///
     /// # Arguments
     ///
+    /// * `program` - The loaded image, whose code the bits cover.
     /// * `functions` - Functions in any order.
-    pub(super) fn ranges(functions: &[Function]) -> Covered {
+    pub(super) fn ranges(program: &Program, functions: &[Function]) -> Covered {
         /// Widest gap between two of a function's blocks that its span
         /// still bridges: the alignment and jump tables inside a function.
         ///
@@ -334,7 +483,7 @@ impl Covered {
             }
             spans.extend(chunk);
         }
-        Covered::from_spans(spans.into_iter())
+        Covered::from_spans(Bits::new(program), spans.into_iter())
     }
 
     /// Lists the maximal ranges of `lo..hi` no block covers.
@@ -349,7 +498,7 @@ impl Covered {
     /// The gaps in address order, each non-empty.
     pub(super) fn uncovered(&self, lo: u64, hi: u64) -> Vec<Span> {
         let mut gaps = Vec::new();
-        if self.spans.is_empty() {
+        if !self.bits.rows.is_empty() {
             let mut at = self.next(lo, hi, false);
             while at < hi {
                 let end = self.next(at, hi, true);
@@ -381,8 +530,9 @@ impl Covered {
         gaps
     }
 
-    /// Finds the first address of `from..hi` whose bit is `set`, over the
-    /// bits.
+    /// Finds the first address of `from..hi` that is covered, or that is
+    /// not, over the bits and the sorted spans together; every sorted span
+    /// is non-empty while the bits have rows.
     ///
     /// # Arguments
     ///
@@ -395,28 +545,41 @@ impl Covered {
     ///
     /// The address, or `hi` when none of the range has it.
     fn next(&self, from: u64, hi: u64, set: bool) -> u64 {
-        let mut va = from;
-        while va < hi {
-            let Some(off) = va.checked_sub(self.base) else {
-                if !set {
-                    return va;
-                }
-                va = self.base;
-                continue;
+        if set {
+            let sorted = if self.spans_reach(from).is_some() {
+                from
+            } else {
+                let k = self.spans.partition_point(|s| s.start <= from);
+                self.spans.get(k).map_or(hi, |s| s.start)
             };
-            let Some(&word) = usize::try_from(off / 64)
-                .ok()
-                .and_then(|w| self.bits.get(w))
-            else {
-                return if set { hi } else { va };
-            };
-            let hit = (if set { word } else { !word }) & (u64::MAX << (off % 64));
-            if hit != 0 {
-                return (va - off % 64 + u64::from(hit.trailing_zeros())).min(hi);
-            }
-            va = (va - off % 64).saturating_add(64);
+            return self.bits.next(from, hi, true).min(sorted).min(hi);
         }
-        hi
+        let mut va = from;
+        loop {
+            let clear = self.bits.next(va, hi, false);
+            match self.spans_reach(clear) {
+                Some(end) if clear < hi => va = end,
+                _ => return clear,
+            }
+        }
+    }
+
+    /// Finds how far the sorted spans cover from `p` on.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - A virtual address.
+    ///
+    /// # Returns
+    ///
+    /// The end of the covered run holding `p`, or `None` when no sorted
+    /// span covers `p`.
+    fn spans_reach(&self, p: u64) -> Option<u64> {
+        let k = self
+            .spans
+            .partition_point(|s| s.start <= p)
+            .checked_sub(1)?;
+        self.spans.get(k).map(|s| s.end).filter(|&end| end > p)
     }
 
     /// Tells whether `p` lies inside some indexed block.
@@ -429,18 +592,7 @@ impl Covered {
     ///
     /// Whether a block starting at or before `p` reaches past it.
     pub(super) fn contains(&self, p: u64) -> bool {
-        if self.spans.is_empty() {
-            return p.checked_sub(self.base).is_some_and(|off| {
-                usize::try_from(off / 64)
-                    .ok()
-                    .and_then(|w| self.bits.get(w))
-                    .is_some_and(|w| w & (1 << (off % 64)) != 0)
-            });
-        }
-        self.spans
-            .partition_point(|s| s.start <= p)
-            .checked_sub(1)
-            .is_some_and(|i| self.spans.get(i).is_some_and(|s| s.end > p))
+        self.bits.get(p) == Some(true) || self.spans_reach(p).is_some()
     }
 }
 
@@ -465,8 +617,14 @@ fn set_range(bits: &mut [u64], lo: u64, hi: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Covered, Span};
+    use super::{AddrSet, Bits, Covered, Span};
     use crate::analysis::{BasicBlock, BlockTerm};
+    use crate::program::{Arch, Program, Section};
+
+    /// Returns zeroed bits with one row over the sample's code.
+    fn code() -> Bits {
+        Bits::over([(0x1000, 0x3100)].into_iter(), u64::MAX)
+    }
 
     /// Returns the spans of a small fixed pseudo-random set, some
     /// overlapping, some nested, some touching.
@@ -513,14 +671,14 @@ mod tests {
     #[test]
     fn bits_and_sorted_spans_answer_alike() {
         let spans = sample();
-        let bits = Covered::from_spans(spans.iter().copied());
-        assert!(!bits.bits.is_empty() && bits.spans.is_empty());
+        let bits = Covered::from_spans(code(), spans.iter().copied());
+        assert!(!bits.bits.rows.is_empty() && bits.spans.is_empty());
         let far = Span {
             start: 1 << 40,
             end: (1 << 40) + 1,
         };
-        let sorted = Covered::from_spans(spans.iter().copied().chain([far]));
-        assert!(sorted.bits.is_empty());
+        let sorted = Covered::from_spans(Bits::default(), spans.iter().copied().chain([far]));
+        assert!(sorted.bits.rows.is_empty());
         for (lo, hi) in [
             (0x800, 0x3400),
             (0x1003, 0x1777),
@@ -556,8 +714,8 @@ mod tests {
                 end: 0x30,
             },
         ];
-        let c = Covered::from_spans(spans.iter().copied());
-        assert!(c.bits.is_empty());
+        let c = Covered::from_spans(code(), spans.iter().copied());
+        assert!(c.bits.rows.is_empty());
         assert_eq!(c.uncovered(0x20, 0x40).len(), 2);
     }
 
@@ -568,7 +726,7 @@ mod tests {
     /// When an address reads as covered.
     #[test]
     fn no_spans_cover_nothing() {
-        let c = Covered::from_spans(std::iter::empty());
+        let c = Covered::from_spans(Bits::default(), std::iter::empty());
         assert!(!c.contains(0x1000));
         assert_eq!(
             c.uncovered(0x1000, 0x1010),
@@ -596,11 +754,12 @@ mod tests {
             term: BlockTerm::Fall,
             successors: smallvec::SmallVec::new(),
         };
-        let mut grown = Covered::from_spans(first.iter().copied());
+        let mut grown = Covered::from_spans(code(), first.iter().copied());
         let top = first.iter().map(|s| s.end).max().unwrap_or(0);
+        let base = first.iter().map(|s| s.start).min().unwrap_or(0);
         let rest: Vec<BasicBlock> = rest
             .iter()
-            .filter(|s| s.start >= grown.base && s.end <= top)
+            .filter(|s| s.start >= base && s.end <= top)
             .map(block)
             .collect();
         assert!(!rest.is_empty());
@@ -613,7 +772,7 @@ mod tests {
                 end: b.end,
             }))
             .collect();
-        let fresh = Covered::from_spans(all.iter().copied());
+        let fresh = Covered::from_spans(code(), all.iter().copied());
         assert_eq!(
             grown.uncovered(0x800, 0x3400),
             fresh.uncovered(0x800, 0x3400)
@@ -623,5 +782,225 @@ mod tests {
             end: (1 << 40) + 1,
         };
         assert!(!grown.add(&[block(&far)]));
+    }
+
+    /// Returns an image of two executable sections of `0x1000` bytes each,
+    /// `0x2000_0000` bytes apart: a code span past `1 << 28` bytes, with
+    /// nothing but a hole between them.
+    fn wide() -> Program {
+        let sections = vec![
+            Section::mapped(".a", 0x1000, 0, 0x1000, false, true),
+            Section::mapped(".b", 0x2000_1000, 0x1000, 0x1000, false, true),
+        ];
+        Program::raw(vec![0xcc; 0x2000], Arch::X86_64, 0, Some(0x1000), sections)
+    }
+
+    /// A set over two code sections far apart keeps both in bits and
+    /// spills only the address in the hole between them.
+    ///
+    /// # Panics
+    ///
+    /// When membership is wrong or an address in a section spills.
+    #[test]
+    fn sets_stay_bits_across_a_wide_hole() {
+        let mut set = AddrSet::new(&wide());
+        let held = [0x1000, 0x1fff, 0x1000_0000, 0x2000_1000, 0x2000_1ffe];
+        set.extend(held);
+        for va in [0xfff, 0x1001, 0x2000, 0x2000_0fff, 0x2000_1fff, 0x2000_2000] {
+            assert!(!set.contains(va), "{va:#x}");
+        }
+        assert!(held.iter().all(|&va| set.contains(va)));
+        assert_eq!(set.spilled(), 1);
+        let chain: Vec<u64> =
+            std::iter::successors(set.next_after(0), |&va| set.next_after(va)).collect();
+        assert_eq!(chain, held);
+        set.remove(0x2000_1000);
+        set.remove(0x1000_0000);
+        assert!(!set.contains(0x2000_1000) && !set.contains(0x1000_0000));
+        assert_eq!(set.next_after(0x1fff), Some(0x2000_1ffe));
+    }
+
+    /// The index over two code sections far apart sets bits in both and
+    /// answers as the sorted spans do, alone and beside a span no row holds.
+    ///
+    /// # Panics
+    ///
+    /// When the bits are not used or an index disagrees with the sorted
+    /// spans.
+    #[test]
+    fn covered_stays_bits_across_a_wide_hole() {
+        let near = sample().into_iter().filter(|s| s.end <= 0x2000);
+        let far = near.clone().map(|s| Span {
+            start: s.start + 0x2000_0000,
+            end: s.end + 0x2000_0000,
+        });
+        let mut spans: Vec<Span> = near.chain(far).collect();
+        let program = wide();
+        let bits = Covered::from_spans(Bits::new(&program), spans.iter().copied());
+        assert!(bits.bits.rows.len() == 2 && bits.spans.is_empty());
+        let sorted = Covered::from_spans(Bits::default(), spans.iter().copied());
+        let straddle = Span {
+            start: 0x1ff0,
+            end: 0x2010,
+        };
+        spans.push(straddle);
+        let mixed = Covered::from_spans(Bits::new(&program), spans.iter().copied());
+        assert_eq!(mixed.spans, vec![straddle]);
+        let mixed_sorted = Covered::from_spans(Bits::default(), spans.iter().copied());
+        for (lo, hi) in [
+            (0x800, 0x2400),
+            (0x2000_0800, 0x2000_2400),
+            (0x1f00, 0x2000_1100),
+            (0, u64::MAX),
+        ] {
+            assert_eq!(
+                bits.uncovered(lo, hi),
+                sorted.uncovered(lo, hi),
+                "{lo:#x}..{hi:#x}"
+            );
+            assert_eq!(
+                mixed.uncovered(lo, hi),
+                mixed_sorted.uncovered(lo, hi),
+                "{lo:#x}..{hi:#x}"
+            );
+        }
+        for p in (0xf00..0x2100).chain(0x2000_0f00..0x2000_2100) {
+            assert_eq!(bits.contains(p), sorted.contains(p), "{p:#x}");
+            assert_eq!(mixed.contains(p), mixed_sorted.contains(p), "{p:#x}");
+        }
+    }
+
+    /// Returns each row of `bits` as its `(base, end)`.
+    fn rows(bits: &Bits) -> Vec<(u64, u64)> {
+        bits.rows.iter().map(|r| (r.base, r.end)).collect()
+    }
+
+    /// The budget gives bits to the leading part of a range that does not
+    /// fit and none to the ranges after.
+    ///
+    /// A range of a terabyte is among them; sections aliasing the file after
+    /// `.text` leave `.text` its bits; and touching ranges merge into one
+    /// row.
+    ///
+    /// # Panics
+    ///
+    /// When a range past the budget is given bits, the leading part is not,
+    /// or touching ranges stay apart.
+    #[test]
+    fn bits_stop_at_their_budget() {
+        let vast = Bits::over(
+            [(0, 1 << 40), (1 << 41, (1 << 41) + 0x1000)].into_iter(),
+            0x1000,
+        );
+        assert_eq!(rows(&vast), vec![(0, 0x1000)]);
+        assert_eq!(vast.words.len(), 0x1000 / 64);
+        let apart = (0..64u64).map(|k| (k << 20, (k << 20) + 0x1000));
+        assert_eq!(Bits::over(apart, 0x4000).rows.len(), 4);
+        let text = (0x1000, 0x10_1000);
+        let aliases = (1..14u64).map(|k| (0x1000 + k * 0x10_0000, 0x1000 + (k + 1) * 0x10_0000));
+        let aliased = Bits::over(std::iter::once(text).chain(aliases), 0x10_0400);
+        assert_eq!(rows(&aliased), vec![(0x1000, 0x10_1400)]);
+        assert_eq!(aliased.words.len(), 0x10_0400 / 64);
+        let touching = Bits::over([(0x3000, 0x4000), (0x1000, 0x3000)].into_iter(), u64::MAX);
+        assert_eq!(touching.rows.len(), 1);
+        assert_eq!(touching.next(0x1000, 0x4000, false), 0x1000);
+        assert_eq!(touching.next(0x1000, 0x5000, true), 0x5000);
+    }
+
+    /// A search over a short window of a long row reads the window, not the
+    /// row to its end.
+    ///
+    /// 4,096 windows of 16 KiB over a row of 128 MiB, as the gap seeds ask
+    /// of many touching sections, take under 200 ms.
+    ///
+    /// # Panics
+    ///
+    /// When a window finds a bit in empty bits, or the searches take 200 ms,
+    /// as reading on to the row's end (billions of words, seconds) did.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the regression is the time a search takes, not its answer"
+    )]
+    fn a_search_stops_at_its_window() {
+        let bits = Bits::over([(0, 128 << 20)].into_iter(), u64::MAX);
+        let started = std::time::Instant::now();
+        for k in 0..4096u64 {
+            let lo = k * 0x4000;
+            assert_eq!(bits.next(lo, lo + 0x4000, true), lo + 0x4000);
+        }
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(200),
+            "took {took:?}"
+        );
+    }
+
+    /// The index answers as the sorted spans do at the seams between bits
+    /// and sorted spans.
+    ///
+    /// The seams are a bits span ending where a sorted one starts, and a
+    /// span in the zero-filled tail of an executable section, which no row
+    /// holds.
+    ///
+    /// # Panics
+    ///
+    /// When the seam spans land on the wrong side, or a gap or a lookup
+    /// disagrees with the sorted index or with the gaps written out.
+    #[test]
+    fn covered_answers_alike_across_its_seams() {
+        let text = Section {
+            vsize: 0x2000,
+            ..Section::mapped(".a", 0x1000, 0, 0x1000, false, true)
+        };
+        let program = Program::raw(
+            vec![0xcc; 0x1000],
+            Arch::X86_64,
+            0,
+            Some(0x1000),
+            vec![text],
+        );
+        let (seam, tail) = (
+            Span {
+                start: 0x2000,
+                end: 0x2040,
+            },
+            Span {
+                start: 0x2100,
+                end: 0x2180,
+            },
+        );
+        let edge = Span {
+            start: 0x1f80,
+            end: 0x2000,
+        };
+        let spans = [edge, seam, tail];
+        let mixed = Covered::from_spans(Bits::new(&program), spans.iter().copied());
+        assert_eq!(mixed.spans, vec![seam, tail]);
+        let sorted = Covered::from_spans(Bits::default(), spans.iter().copied());
+        let gap = |start, end| Span { start, end };
+        assert_eq!(
+            mixed.uncovered(0x1f00, 0x2200),
+            vec![
+                gap(0x1f00, 0x1f80),
+                gap(0x2040, 0x2100),
+                gap(0x2180, 0x2200)
+            ]
+        );
+        for (lo, hi) in [
+            (0x1f00, 0x2200),
+            (0x1fff, 0x2041),
+            (0x2000, 0x2100),
+            (0, u64::MAX),
+        ] {
+            assert_eq!(
+                mixed.uncovered(lo, hi),
+                sorted.uncovered(lo, hi),
+                "{lo:#x}..{hi:#x}"
+            );
+        }
+        for p in 0x1f00..0x2200 {
+            assert_eq!(mixed.contains(p), sorted.contains(p), "{p:#x}");
+        }
     }
 }

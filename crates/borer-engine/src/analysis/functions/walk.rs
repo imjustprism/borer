@@ -887,7 +887,7 @@ impl WalkState<'_> {
         let program = self.worker.cursors.program;
         let bitness = self.worker.cursors.bitness;
         let blocks = self.take_covered();
-        let ranges = Covered::ranges(&self.functions);
+        let ranges = Covered::ranges(program, &self.functions);
         let mut pad_seeds: Vec<u64> = Vec::new();
         let mut gap_seeds: Vec<u64> = Vec::new();
         'sec: for s in &program.sections {
@@ -946,7 +946,7 @@ impl WalkState<'_> {
     pub(super) fn take_covered(&mut self) -> Covered {
         self.covered
             .take()
-            .unwrap_or_else(|| Covered::new(&self.functions))
+            .unwrap_or_else(|| Covered::new(self.worker.cursors.program, &self.functions))
     }
 
     /// Drops the guessed functions another function holds as its own code,
@@ -1983,10 +1983,9 @@ pub(super) fn walk_function(
                         pending.push((t, Via::Branch));
                     }
                     None => {
+                        let within = entry..known.starts.next_after(addr).unwrap_or(u64::MAX);
                         if let Some(table) =
-                            resolve_jump_table(program, bitness, addr, &recorded, &|t| {
-                                t >= entry && known.starts.next_after(addr).is_none_or(|s| t < s)
-                            })
+                            resolve_jump_table(program, bitness, addr, &recorded, &within)
                         {
                             pending.extend(table.targets.iter().map(|&t| (t, Via::Branch)));
                             if table.picker.is_some() {
@@ -2213,4 +2212,3 @@ pub(super) fn walk_function(
         slot_thunk,
     }
 }
-

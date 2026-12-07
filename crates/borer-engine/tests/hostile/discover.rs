@@ -12,8 +12,9 @@
 //! entries the file holds, and unwind info in a section's alignment slack is
 //! read.
 //!
-//! The address sets discovery keeps are sized by the code, once for the
-//! whole pass, not once per walker thread.
+//! The address bits discovery keeps are sized by the code the file holds:
+//! not per walker thread, not by a section's stated memory size, and not
+//! once per section that maps the same file bytes.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -23,7 +24,8 @@ use borer_engine::program::Program;
 use borer_engine::progress::Workers;
 
 use super::{
-    CODE, DATA, IMAGE_BASE, PE_AT, Sec, elfgen, load, measured, pe, put16, put32, serial, text,
+    CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, elfgen, load, measured, pe, put16,
+    put32, serial, text,
 };
 
 /// The exception directory's slot.
@@ -417,3 +419,81 @@ fn a_walker_allocates_nothing_image_sized() {
 /// [`a_walker_allocates_nothing_image_sized`]: their channels and batches,
 /// far under one bit per byte of its code.
 const LANES_SLACK: usize = 1 << 20;
+
+/// Sections that map the same file bytes many times over, and a section
+/// stating gigabytes of memory over a few bytes of file, size the
+/// discovery's address bits by the file, not by what the table claims.
+///
+/// The aliased image keeps `.text`'s bits and finds the functions the
+/// sound image finds there.
+///
+/// # Panics
+///
+/// When the analysis of either image holds more than a few bytes of heap
+/// per byte of file beyond the analysis of the sound image, or finds other
+/// functions in `.text`.
+#[test]
+fn a_section_table_that_overstates_code_sizes_no_bits() {
+    let _held = serial();
+    let code = || {
+        let mut c = vec![0xcc; 1 << 20];
+        c[0] = 0xc3; // ASM: ret
+        c
+    };
+    let sound = pe(&[Sec::sound(".text", 0x1000, code(), CODE)], &[]);
+    let len = sound.len();
+    let alias = |k: u32| Sec {
+        vsize: 1 << 20,
+        raw_size: Some(1 << 20),
+        ..Sec::sound(".text", 0x1000 + k * 0x10_0000, Vec::new(), CODE)
+    };
+    let secs: Vec<Sec> = std::iter::once(Sec::sound(".text", 0x1000, code(), CODE))
+        .chain((1..14).map(alias))
+        .collect();
+    let mut aliased = pe(&secs, &[]);
+    let rows = PE_AT + 4 + 20 + OPTIONAL;
+    for k in 1..14 {
+        put32(
+            &mut aliased,
+            rows + k * 40 + 20,
+            u32::try_from(HEADERS).expect("fits"),
+        );
+    }
+    let vast = pe(
+        &[Sec {
+            vsize: 0x0f00_0000,
+            ..Sec::sound(".text", 0x1000, code(), CODE)
+        }],
+        &[],
+    );
+    let heap = |bytes: Vec<u8>| {
+        let p = Program::from_bytes(PathBuf::from("table.exe"), bytes).expect("the image loads");
+        let code = p.sections.iter().filter(|s| s.executable).count();
+        assert_eq!(
+            code,
+            if p.sections.len() == 14 { 14 } else { 1 },
+            "every row is mapped"
+        );
+        let (a, extra) = measured(|| Analysis::compute(&p));
+        let text = IMAGE_BASE + 0x1000..IMAGE_BASE + 0x10_1000;
+        let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
+        let inside = entries
+            .into_iter()
+            .filter(|e| text.contains(e))
+            .collect::<Vec<u64>>();
+        (extra, inside)
+    };
+    let ((base, found), (aliased, in_aliased), (vast, in_vast)) =
+        (heap(sound), heap(aliased), heap(vast));
+    assert_eq!(found, vec![IMAGE_BASE + 0x1000]);
+    assert_eq!((&in_aliased, &in_vast), (&found, &found));
+    println!("analysis heap: sound {base}, aliased {aliased}, vast {vast}, file {len}");
+    assert!(
+        aliased < base + 4 * len,
+        "aliased sections held {aliased} bytes, the sound image {base}"
+    );
+    assert!(
+        vast < base + 4 * len,
+        "a vast section held {vast} bytes, the sound image {base}"
+    );
+}
