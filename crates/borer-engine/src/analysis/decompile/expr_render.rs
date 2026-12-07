@@ -739,17 +739,33 @@ fn wild_float(bits: u64, ty: Ty) -> Option<String> {
     Some(format!("{sign}0x{lead}{dot}{fraction}p{power}"))
 }
 
-/// Returns the C type a cast to `ty` spells: floats by name, integers as
-/// their signed form (the conversions that produce them are signed).
+/// Returns the C type a cast of `from` to `ty` spells.
+///
+/// A float type is its name. An integer is signed where the conversion is
+/// ([`signed_source`]) and unsigned elsewhere, as the machine's
+/// zero-extended or truncated bits are.
 ///
 /// # Arguments
 ///
 /// * `ty` - The target type.
-fn cast_name(ty: Ty) -> &'static str {
+/// * `from` - The value cast.
+fn cast_name(ty: Ty, from: &Expr) -> &'static str {
     match ty {
         Ty::F32 | Ty::F64 | Ty::U128 => ty.name(),
-        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => signed_ty(ty.bits()),
+        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 if signed_source(from) => signed_ty(ty.bits()),
+        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => ty.name(),
     }
+}
+
+/// Tells whether an integer cast of `from` converts a signed value: a
+/// float, which the machine truncates to a signed integer, or a sign
+/// extension.
+///
+/// # Arguments
+///
+/// * `from` - The value cast.
+fn signed_source(from: &Expr) -> bool {
+    from.is_float() || matches!(from, Expr::Sext(..))
 }
 
 /// The low bits an `and` mask clears, when it clears only those.
@@ -981,7 +997,7 @@ impl Expr {
                     other => other.render_prec(n, false, false),
                 };
                 let es = if ep < UNARY { format!("({es})") } else { es };
-                (format!("({}){es}", cast_name(*ty)), UNARY)
+                (format!("({}){es}", cast_name(*ty, e)), UNARY)
             }
             Expr::Bitcast(e, ty) => render_bitcast(e, *ty, n),
             Expr::Bin(op, l, r) => {
@@ -1851,8 +1867,8 @@ fn converted(a: Option<Narrow>, b: Option<Narrow>) -> Option<Narrow> {
 /// call). A `uint8_t` or `uint16_t` load promotes to `int` and a `uint32_t` one
 /// is `unsigned int`; a constant is the type its literal is (a negative one
 /// renders as `-m`, an `int`, except in a bitwise operation, which spells
-/// it in hex); a cast to a narrow type is that signed type, and `bswap` and
-/// the bit counts are their operand's; an operation that would lose bits
+/// it in hex); a cast to a narrow type is the type it spells
+/// ([`cast_name`]), and `bswap` and the bit counts are their operand's; an operation that would lose bits
 /// is widened when it renders ([`computes_narrow`]), so it is 64 bits wide.
 ///
 /// # Arguments
@@ -1871,6 +1887,7 @@ fn c_narrow(e: &Expr) -> Option<Narrow> {
         },
         Expr::Deref(_, Ty::U8 | Ty::U16) | Expr::Cond(_) => Some(Narrow::Int),
         Expr::Deref(_, Ty::U32) => Some(Narrow::UInt),
+        Expr::Cast(x, Ty::U32) if !signed_source(x) => Some(Narrow::UInt),
         Expr::Cast(_, Ty::U8 | Ty::U16 | Ty::U32) => Some(Narrow::Int),
         Expr::Un(
             UnOp::Neg
@@ -2139,22 +2156,6 @@ fn signed_text(e: &Expr) -> bool {
         Expr::Un(UnOp::Neg | UnOp::Not, x) => signed_text(x) || int_difference(e),
         _ => false,
     }
-}
-
-/// Tells whether a difference widens a value a 32-bit write zero-extended.
-///
-/// Its left side casts one to 64 bits, so below the subtrahend it goes
-/// negative the same way an `int` difference does, where the machine's
-/// zero-extended value wraps.
-///
-/// # Arguments
-///
-/// * `e` - The difference.
-fn widened_difference(e: &Expr) -> bool {
-    let Expr::Bin(Op::Sub | Op::Add, l, _) = e else {
-        return false;
-    };
-    matches!(&**l, Expr::Cast(inner, ty) if ty.bits() == 64 && c_narrow(inner).is_some())
 }
 
 /// The operands of an ordered float equality written as two flag tests.

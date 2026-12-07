@@ -83,5 +83,5 @@ pub(super) fn int_difference(e: &Expr) -> bool {
         }
         _ => false,
     };
-    differs && (c_narrow(e) == Some(Narrow::Int) || widened_difference(e))
+    differs && c_narrow(e) == Some(Narrow::Int)
 }

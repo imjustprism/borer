@@ -306,11 +306,11 @@ fn a_64_bit_bmi_operation_widens_a_dword_load() {
         0xc3, // ASM: ret
     ]);
     assert!(
-        andn.ends_with("\nreturn ~(int64_t)*(uint32_t*)rdi & a2;\n"),
+        andn.ends_with("\nreturn ~(uint64_t)*(uint32_t*)rdi & a2;\n"),
         "{andn}"
     );
     assert!(
-        blsmsk.ends_with("\nreturn (int64_t)*(uint32_t*)rdi ^ ((int64_t)*(uint32_t*)rdi - 1);\n"),
+        blsmsk.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi ^ ((uint64_t)*(uint32_t*)rdi - 1);\n"),
         "{blsmsk}"
     );
 }
@@ -346,7 +346,11 @@ fn bzhi_then_setbe_never_disagrees_with_the_emulator() {
 }
 
 /// A 64-bit `mulx` of two zero-extended dword loads multiplies them as 64
-/// bits, so 65536 times 65536 is `0x1_0000_0000` and not 0.
+/// unsigned bits.
+///
+/// 65536 times 65536 is `0x1_0000_0000` and not 0, and `0xffffffff`
+/// squared wraps as the machine's product does, where an `int64_t` product
+/// would overflow.
 #[test]
 fn a_64_bit_mulx_widens_dword_loads() {
     let text = dc64(&[
@@ -356,7 +360,90 @@ fn a_64_bit_mulx_widens_dword_loads() {
         0xc3, // ASM: ret
     ]);
     assert!(
-        text.ends_with("\nreturn (int64_t)*(uint32_t*)rdi * (int64_t)*(uint32_t*)rsi;\n"),
+        text.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi * (uint64_t)*(uint32_t*)rsi;\n"),
         "{text}"
+    );
+}
+
+/// A 64-bit shift of a zero-extended dword load shifts it as an unsigned
+/// value: left past bit 63 without a signed overflow, right logically.
+#[test]
+fn a_widened_dword_shifts_unsigned() {
+    let left = dc64(&[
+        0x8b, 0x0f, // ASM: mov ecx, [rdi]
+        0x48, 0xc1, 0xe1, 0x28, // ASM: shl rcx, 40
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0xc3, // ASM: ret
+    ]);
+    let right = dc64(&[
+        0x8b, 0x0f, // ASM: mov ecx, [rdi]
+        0x48, 0xc1, 0xe9, 0x04, // ASM: shr rcx, 4
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0xc3, // ASM: ret
+    ]);
+    assert!(
+        left.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi << 40;\n"),
+        "{left}"
+    );
+    assert!(
+        right.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi >> 4;\n"),
+        "{right}"
+    );
+}
+
+/// A 64-bit sum or difference of two zero-extended dword loads is an
+/// unsigned one, so a difference wraps as the machine's does.
+#[test]
+fn a_widened_dword_sum_and_difference_are_unsigned() {
+    let sum = dc64(&[
+        0x8b, 0x0f, // ASM: mov ecx, [rdi]
+        0x8b, 0x16, // ASM: mov edx, [rsi]
+        0x48, 0x01, 0xd1, // ASM: add rcx, rdx
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0xc3, // ASM: ret
+    ]);
+    let difference = dc64(&[
+        0x8b, 0x0f, // ASM: mov ecx, [rdi]
+        0x8b, 0x16, // ASM: mov edx, [rsi]
+        0x48, 0x29, 0xd1, // ASM: sub rcx, rdx
+        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+        0xc3, // ASM: ret
+    ]);
+    assert!(
+        sum.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi + (uint64_t)*(uint32_t*)rsi;\n"),
+        "{sum}"
+    );
+    assert!(
+        difference.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi - (uint64_t)*(uint32_t*)rsi;\n"),
+        "{difference}"
+    );
+}
+
+/// A compare of a widened dword difference keeps the machine's
+/// signedness: `jb` compares it unsigned as it stands, `jl` casts it to
+/// `int64_t`.
+#[test]
+fn a_widened_difference_compares_with_the_machines_signedness() {
+    let compare = |setcc: u8| {
+        dc64(&[
+            0x8b, 0x0f, // ASM: mov ecx, [rdi]
+            0x8b, 0x16, // ASM: mov edx, [rsi]
+            0x48, 0x29, 0xd1, // ASM: sub rcx, rdx
+            0x48, 0x83, 0xf9, 0x05, // ASM: cmp rcx, 5
+            0x0f, setcc, 0xc0, // ASM: setb al / setl al
+            0xc3, // ASM: ret
+        ])
+    };
+    let below = compare(0x92);
+    let less = compare(0x9c);
+    assert!(
+        below.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi - (uint64_t)*(uint32_t*)rsi < 5;\n"),
+        "{below}"
+    );
+    assert!(
+        less.ends_with(
+            "\nreturn (int64_t)((uint64_t)*(uint32_t*)rdi - (uint64_t)*(uint32_t*)rsi) < 5;\n"
+        ),
+        "{less}"
     );
 }
