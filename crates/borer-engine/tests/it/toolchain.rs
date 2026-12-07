@@ -6,6 +6,7 @@
     reason = "assertions are the point of a test"
 )]
 
+use borer_engine::bundle::bundles_tsv;
 use borer_engine::toolchain::lines;
 
 use crate::bundle::{NET_BUNDLE, image, load, pyinstaller_archive, with_resources};
@@ -64,6 +65,34 @@ fn resources_name_delphi_and_autoit() {
         out.contains(
             "wrapper: AutoIt, an AU3! script record, encrypted (high: payload table at 0x"
         ),
+        "{out}"
+    );
+}
+
+/// A type named `10` is not `RT_RCDATA`.
+///
+/// Its `SCRIPT` holding an `AU3!` record names no `AutoIt` payload, and
+/// its `DVCLAL` no Delphi. The record's bytes still name `AutoIt` at medium confidence, as anywhere in
+/// a file.
+///
+/// The tree is [`with_resources`]'s of three names, its root's one entry
+/// made a named one spelling `10`, the third name's string.
+#[test]
+fn a_type_named_like_rcdata_is_not_rcdata() {
+    /// Where the resource directory starts in the file.
+    const TREE: usize = 0x400 + 0x200 + 0x200;
+    /// Where the third name's string sits in the tree.
+    const TEN_AT: u32 = 212;
+    let mut script = vec![0xa3; 16];
+    script.extend_from_slice(b"AU3!EA06");
+    let mut bytes = with_resources(&[("SCRIPT", &script), ("DVCLAL", &[1; 16]), ("10", &[0])]);
+    bytes[TREE + 12] = 1;
+    bytes[TREE + 14] = 0;
+    bytes[TREE + 16..TREE + 20].copy_from_slice(&(0x8000_0000 | TEN_AT).to_le_bytes());
+    assert_eq!(bundles_tsv(&load(bytes.clone())), "");
+    let out = said(bytes);
+    assert!(
+        !out.contains("an AU3! script record") && !out.contains("Delphi"),
         "{out}"
     );
 }

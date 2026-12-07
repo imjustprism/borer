@@ -1,15 +1,16 @@
 //! PE resource trees built to mislead the resource walks.
 //!
-//! A named type spelled like an id, thousands of leaves before the
-//! manifest, some naming one long name, and a tree that loops: the
-//! summary's types, version and manifest are read from the root as the
-//! loader finds them, in a few bytes of heap, and the leaf walk stays
-//! small.
+//! A named type spelled like an id, names and languages the loader would
+//! pass over, thousands of leaves before the manifest, some naming one
+//! long name, and a tree that loops: the summary's types, version and
+//! manifest are what the loader finds, read in a few bytes of heap, a
+//! path it cannot follow is named, and the leaf walk stays small.
 
 use borer_engine::program::Program;
 
 use super::{
-    CODE, DATA, RESOURCE_DIR, Sec, TOOLCHAIN_HEAP, load, measured, pe, put16, put32, serial, text,
+    CODE, DATA, PE_AT, RESOURCE_DIR, Sec, TOOLCHAIN_HEAP, load, measured, pe, put16, put32, serial,
+    text,
 };
 
 /// Where `.rsrc` maps.
@@ -45,23 +46,39 @@ fn leaf(t: &mut [u8], entry: usize, at: usize, bytes: &[u8]) {
     put32(t, entry + 4, u32::try_from(bytes.len()).expect("fits"));
 }
 
-/// Writes a name and a language directory at `at` leading to `bytes`, and
-/// returns the root entry's data word.
-fn one(t: &mut [u8], at: usize, bytes: &[u8]) -> u32 {
+/// Writes a language directory at `at` holding English only, its data
+/// entry and `bytes`, and returns the name entry's data word.
+fn lang(t: &mut [u8], at: usize, bytes: &[u8]) -> u32 {
     dir(
         t,
         at,
         0,
-        &[(1, HIGH | u32::try_from(at + 0x20).expect("fits"))],
+        &[(0x409, u32::try_from(at + 0x20).expect("fits"))],
     );
-    dir(
-        t,
-        at + 0x20,
-        0,
-        &[(0x409, u32::try_from(at + 0x40).expect("fits"))],
-    );
-    leaf(t, at + 0x40, at + 0x60, bytes);
+    leaf(t, at + 0x20, at + 0x40, bytes);
     HIGH | u32::try_from(at).expect("fits")
+}
+
+/// Writes a name directory at `at` holding name id 1, and below it what
+/// [`lang`] writes, and returns the root entry's data word.
+fn one(t: &mut [u8], at: usize, bytes: &[u8]) -> u32 {
+    let below = lang(t, at + 0x20, bytes);
+    dir(t, at, 0, &[(1, below)]);
+    HIGH | u32::try_from(at).expect("fits")
+}
+
+/// Writes a root holding the manifest type, its name directory
+/// at 0x40 with `named` named entries then the rest by id.
+fn manifest_names(t: &mut [u8], named: u16, names: &[(u32, u32)]) {
+    dir(t, 0, 0, &[(24, HIGH | 0x40)]);
+    dir(t, 0x40, named, names);
+}
+
+/// Writes the name `A` at 0x30, for a named entry's word.
+fn name_a(t: &mut [u8]) -> u32 {
+    put16(t, 0x30, 1);
+    put16(t, 0x32, u16::from(b'A'));
+    HIGH | 0x30
 }
 
 /// Loads an image whose `.rsrc` is `tree`, its directory set.
@@ -74,6 +91,16 @@ fn with_tree(tree: Vec<u8>) -> Vec<u8> {
         ],
         &[(RESOURCE_DIR, RSRC, len)],
     )
+}
+
+/// The notes about resources the summary will show.
+fn notes(p: &Program) -> Vec<&str> {
+    p.headers
+        .lenient
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.contains("resource"))
+        .collect()
 }
 
 /// The manifest facts read, written out.
@@ -195,4 +222,166 @@ fn a_resource_tree_that_loops_stays_small() {
         extra <= TOOLCHAIN_HEAP,
         "the walk took {extra} bytes of heap"
     );
+}
+
+/// The manifest is the name the loader reads, by id 1, not a named one
+/// before it.
+///
+/// The first name of the type was taken, so the named `asInvoker` one
+/// stood for the file's.
+#[test]
+fn the_manifest_is_the_name_the_loader_reads() {
+    let _serial = serial();
+    let mut t = vec![0u8; 0x400];
+    let a = name_a(&mut t);
+    let (invoker, admin) = (
+        lang(&mut t, 0x100, AS_INVOKER),
+        lang(&mut t, 0x200, AS_ADMIN),
+    );
+    manifest_names(&mut t, 1, &[(a, invoker), (1, admin)]);
+    let p = load(with_tree(t));
+    assert_eq!(
+        facts(&p),
+        [("requestedExecutionLevel", "requireAdministrator")]
+    );
+}
+
+/// A version block named `1` by a string is not the one `VS_VERSION_INFO`
+/// finds, and the summary says so.
+#[test]
+fn a_version_named_by_a_string_is_not_read() {
+    let _serial = serial();
+    let mut t = vec![0u8; 0x400];
+    put16(&mut t, 0x30, 1);
+    put16(&mut t, 0x32, u16::from(b'1'));
+    let below = lang(&mut t, 0x100, AS_ADMIN);
+    dir(&mut t, 0, 0, &[(16, HIGH | 0x40)]);
+    dir(&mut t, 0x40, 1, &[(HIGH | 0x30, below)]);
+    let p = load(with_tree(t));
+    assert_eq!(p.headers.resources, ["version"]);
+    assert_eq!(p.headers.version, Vec::new());
+    assert_eq!(
+        notes(&p),
+        ["the version resource is not read: it has no name by id 1, the one the loader reads"]
+    );
+}
+
+/// The manifest's English language is read before a German one listed
+/// first.
+#[test]
+fn english_is_read_before_the_first_language() {
+    let _serial = serial();
+    let mut t = vec![0u8; 0x400];
+    manifest_names(&mut t, 0, &[(1, HIGH | 0x60)]);
+    dir(&mut t, 0x60, 0, &[(0x407, 0x100), (0x409, 0x120)]);
+    leaf(&mut t, 0x100, 0x200, AS_INVOKER);
+    leaf(&mut t, 0x120, 0x300, AS_ADMIN);
+    let p = load(with_tree(t));
+    assert_eq!(
+        facts(&p),
+        [("requestedExecutionLevel", "requireAdministrator")]
+    );
+}
+
+/// A program's manifest is its name by id 1, a DLL's its name by id 2.
+#[test]
+fn a_dll_reads_the_manifest_by_id_two() {
+    let _serial = serial();
+    let mut t = vec![0u8; 0x400];
+    let (invoker, admin) = (
+        lang(&mut t, 0x100, AS_INVOKER),
+        lang(&mut t, 0x200, AS_ADMIN),
+    );
+    manifest_names(&mut t, 0, &[(1, invoker), (2, admin)]);
+    let exe = with_tree(t);
+    let p = load(exe.clone());
+    assert_eq!(facts(&p), [("requestedExecutionLevel", "asInvoker")]);
+    let mut dll = exe;
+    let flags = PE_AT + 22;
+    let set = u16::from_le_bytes([dll[flags], dll[flags + 1]]) | 0x2000;
+    dll[flags..flags + 2].copy_from_slice(&set.to_le_bytes());
+    let p = load(dll);
+    assert_eq!(p.headers.kind, Some("dll"));
+    assert_eq!(
+        facts(&p),
+        [("requestedExecutionLevel", "requireAdministrator")]
+    );
+}
+
+/// Of three names by id 1, the manifest is the middle one, where the
+/// loader's binary search lands first.
+#[test]
+fn repeated_names_read_the_one_the_loaders_search_finds() {
+    let _serial = serial();
+    let mut t = vec![0u8; 0x400];
+    let first = lang(&mut t, 0x100, AS_INVOKER);
+    let middle = lang(&mut t, 0x200, AS_ADMIN);
+    let last = lang(&mut t, 0x300, AS_INVOKER);
+    manifest_names(&mut t, 0, &[(1, first), (1, middle), (1, last)]);
+    let p = load(with_tree(t));
+    assert_eq!(
+        facts(&p),
+        [("requestedExecutionLevel", "requireAdministrator")]
+    );
+}
+
+/// An entry is named or by id by its place: one past the named entries
+/// whose word has the high bit set is by id, its low 16 bits naming the
+/// manifest, and a named one without it is named.
+#[test]
+fn an_entry_is_named_by_its_place() {
+    let _serial = serial();
+    for (named, word, types, manifest) in [
+        (0, HIGH | 0x18, ["manifest"], true),
+        (1, 24, ["named"], false),
+        (0, 0x0001_0018, ["manifest"], true),
+    ] {
+        let mut t = vec![0u8; 0x400];
+        let below = one(&mut t, 0x100, AS_ADMIN);
+        dir(&mut t, 0, named, &[(word, below)]);
+        let p = load(with_tree(t));
+        assert_eq!(p.headers.resources, types, "{word:#x}");
+        assert_eq!(!p.headers.manifest.is_empty(), manifest, "{word:#x}");
+    }
+}
+
+/// A change that spoils a tree.
+type Spoil = fn(&mut [u8]);
+
+/// Each path to the manifest the walk cannot follow is named among the
+/// notes: past the file, data for a directory, bytes outside the file,
+/// and a directory for the data.
+#[test]
+fn a_path_not_followed_says_why() {
+    let _serial = serial();
+    let cases: [(Spoil, &str); 4] = [
+        (
+            |t| dir(t, 0, 0, &[(24, HIGH | 0x7fff_0000)]),
+            "its tree runs past the end of the file",
+        ),
+        (
+            |t| dir(t, 0, 0, &[(24, 0x100)]),
+            "its tree holds data where a directory belongs",
+        ),
+        (
+            |t| put32(t, 0x140, 0x7000_0000),
+            "its bytes are not in the file",
+        ),
+        (
+            |t| put32(t, 0x134, HIGH | 0x140),
+            "its tree runs deeper than three levels",
+        ),
+    ];
+    for (spoil, why) in cases {
+        let mut t = vec![0u8; 0x400];
+        let below = one(&mut t, 0x100, AS_ADMIN);
+        dir(&mut t, 0, 0, &[(24, below)]);
+        spoil(&mut t);
+        let p = load(with_tree(t));
+        assert_eq!(p.headers.manifest, Vec::new(), "{why}");
+        assert_eq!(
+            notes(&p),
+            [format!("the manifest resource is not read: {why}")]
+        );
+    }
 }

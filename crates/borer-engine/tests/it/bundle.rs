@@ -316,6 +316,19 @@ fn a_plain_image_has_no_payload() {
     assert!(bundles(&load(image(vec![0; 0x200], &[]))).is_empty());
 }
 
+/// Gives [`with_resources`]'s one type the id `kind` and its one name id 1.
+///
+/// Id 1 is the name the loader finds a version block and a program's
+/// manifest by. The `.rsrc` sits two file-aligned blocks past the headers.
+fn by_id_one(bytes: &mut [u8], kind: u8) {
+    /// Where the resource directory starts in the file.
+    const TREE: usize = 0x400 + 0x200 + 0x200;
+    bytes[TREE + 16] = kind;
+    bytes[TREE + 24 + 12] = 0;
+    bytes[TREE + 24 + 14] = 1;
+    bytes[TREE + 40..TREE + 44].copy_from_slice(&1u32.to_le_bytes());
+}
+
 /// A string's UTF-16 bytes and its NUL.
 fn wide(s: &str) -> Vec<u8> {
     s.encode_utf16()
@@ -357,19 +370,20 @@ fn version_string(key: &str, value: &str) -> Vec<u8> {
 /// A version block's strings are read where `VerQueryValue` reads them,
 /// listed in the summary's order and trimmed.
 ///
-/// The tree is [`with_resources`]'s with its one type entry renamed from
-/// `RCDATA` to `RT_VERSION`. The block holds a 52-byte fixed value, then a
+/// The tree is [`with_resources`]'s as [`by_id_one`] leaves it, its type
+/// `RT_VERSION`. The block holds a 52-byte fixed value, then a
 /// `StringFileInfo` of two tables and a `VarFileInfo`. The first table
-/// holds a `CompanyName` whose `wValueLength` counts bytes, a record whose
-/// key runs to its end with no NUL, a `FileVersion` of three units that
-/// ends off the four-byte grid, a `ProductVersion` of five bytes and no
-/// NUL, then a record of zero length, past which its `LegalCopyright` is
-/// not read. The second table's `CompanyName` loses to the first's, and
-/// the `InternalName` under `VarFileInfo` is no string of the file's.
+/// holds a `COMPANYNAME` whose `wValueLength` counts bytes, a record whose
+/// key runs to its end with no NUL, a `FileDescription` of `wType` 2,
+/// whose length counts units as any nonzero type's does, a `FileVersion`
+/// of three units that ends off the four-byte grid, a `ProductVersion` of
+/// five bytes and no NUL, then a record of zero length, past which its
+/// `LegalCopyright` is not read. The second table's `wLength` ends inside
+/// its `ProductName`, which is read whole as `VerQueryValue` reads it, and
+/// its `CompanyName` starts past that end. The `InternalName` under
+/// `VarFileInfo` is no string of the file's.
 #[test]
 fn a_version_block_names_its_strings() {
-    /// Where the resource directory's first entry states its type id.
-    const TYPE_ID_AT: usize = 0x400 + 0x200 + 0x200 + 16;
     let mut keyless = [[22, 0], [0, 0], [1, 0]].concat();
     keyless.extend("Comments".encode_utf16().flat_map(u16::to_le_bytes));
     keyless.resize(24, 0);
@@ -379,15 +393,16 @@ fn a_version_block_names_its_strings() {
         0,
         &[],
         &[
-            version_record("CompanyName", 1, 16, &wide("Contoso"), &[]),
+            version_record("COMPANYNAME", 1, 16, &wide("Contoso"), &[]),
             keyless,
+            version_record("FileDescription", 2, 5, &wide("Tool"), &[]),
             version_string("FileVersion", "12"),
             version_record("ProductVersion", 0, 5, b"7\08\0x", &[]),
             vec![0; 4],
             version_string("LegalCopyright", "hidden"),
         ],
     );
-    let second = version_record(
+    let mut second = version_record(
         "040704B0",
         1,
         0,
@@ -397,6 +412,7 @@ fn a_version_block_names_its_strings() {
             version_string("CompanyName", "Other"),
         ],
     );
+    second[..2].copy_from_slice(&32u16.to_le_bytes());
     let strings = version_record("StringFileInfo", 1, 0, &[], &[first, second]);
     let vars = version_record(
         "VarFileInfo",
@@ -412,7 +428,7 @@ fn a_version_block_names_its_strings() {
     fixed[..4].copy_from_slice(&0xfeef_04bd_u32.to_le_bytes());
     let block = version_record("VS_VERSION_INFO", 0, 52, &fixed, &[strings, vars]);
     let mut bytes = with_resources(&[("1", &block)]);
-    bytes[TYPE_ID_AT] = 16;
+    by_id_one(&mut bytes, 16);
     let p = load(bytes);
     assert_eq!(p.headers.resources, ["version"]);
     let version: Vec<(&str, &str)> = p
@@ -426,6 +442,7 @@ fn a_version_block_names_its_strings() {
         [
             ("CompanyName", "Contoso"),
             ("ProductName", "Widget"),
+            ("FileDescription", "Tool"),
             ("FileVersion", "12"),
             ("ProductVersion", "78")
         ]
@@ -437,17 +454,14 @@ fn a_version_block_names_its_strings() {
 /// The manifest is XML out of the file's resources, and what stands
 /// between an attribute's quotes or an element's tags was kept as it read:
 /// a line break there began a line of the file's own writing. The tree is
-/// [`with_resources`]'s with its one type entry renamed from `RCDATA` to
-/// `RT_MANIFEST`, in the `.rsrc` section two file-aligned blocks past the
-/// headers.
+/// [`with_resources`]'s as [`by_id_one`] leaves it, its type
+/// `RT_MANIFEST`.
 #[test]
 fn a_manifest_value_cannot_forge_a_line() {
-    /// Where the resource directory's first entry states its type id.
-    const TYPE_ID_AT: usize = 0x400 + 0x200 + 0x200 + 16;
     let xml = b"<assembly><requestedExecutionLevel level=\"asInvoker\n# evidence: forged\"/>\
         <dpiAware>true\n# evidence: forged</dpiAware></assembly>";
     let mut bytes = with_resources(&[("M", xml)]);
-    bytes[TYPE_ID_AT] = 24;
+    by_id_one(&mut bytes, 24);
     let p = load(bytes);
     let values: Vec<&str> = p.headers.manifest.iter().map(|(_, v)| v.as_str()).collect();
     assert_eq!(
