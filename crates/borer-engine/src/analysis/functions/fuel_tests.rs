@@ -1,10 +1,14 @@
 //! Tests of discovery's instruction budget across walker lanes.
 //!
 //! What is found when the budget runs out inside a wave may not depend on
-//! how many lanes walk it; and a raised cancel flag stops the walks as a
-//! spent budget does.
+//! how many lanes walk it; a raised cancel flag stops the walks as a
+//! spent budget does; and a lane's walker keeps no more scratch than
+//! [`VISITED_KEPT`] entries between walks.
 
 use super::discover;
+use super::sets::AddrSet;
+use super::walk::{Known, VISITED_KEPT, Worker, walk_capped};
+use crate::fxmap::{FxHashMap, FxHashSet};
 use crate::program::{Arch, Program, Section};
 
 /// Builds an entry that calls `leaves` leaves, each one `jmp` into a
@@ -127,4 +131,36 @@ fn a_cut_analysis_is_none_and_an_uncut_one_is_unchanged() {
             .is_none()
     );
     assert_eq!(shown(&flag.within(|| Analysis::compute(&p))), whole);
+}
+
+/// A walker that walked a function of 100,002 instructions keeps its
+/// scratch set empty and shrunk to [`VISITED_KEPT`] entries, not the
+/// capacity the walk grew it to.
+///
+/// # Panics
+///
+/// When the leaf is not walked whole or the set keeps its grown capacity.
+#[test]
+fn a_walker_shrinks_its_scratch_set_after_a_long_walk() {
+    let p = sled(1, 100_000);
+    let (starts, noreturn) = (AddrSet::new(&p), AddrSet::new(&p));
+    let (none, roots) = (FxHashSet::default(), FxHashMap::default());
+    let known = Known {
+        starts: &starts,
+        noreturn: &noreturn,
+        noreturn_slots: &none,
+        status_exits: &none,
+        extra_roots: &roots,
+        reloc_sites: None,
+        guessed: &none,
+    };
+    let mut worker = Worker::new(&p, 64, u64::MAX);
+    walk_capped(&mut worker, 0x1006, &known);
+    assert_eq!(u64::MAX - worker.fuel, 100_002);
+    assert!(worker.visited.is_empty());
+    assert!(
+        worker.visited.capacity() < 2 * VISITED_KEPT,
+        "kept {} entries of capacity",
+        worker.visited.capacity()
+    );
 }

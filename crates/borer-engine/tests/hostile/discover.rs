@@ -11,13 +11,20 @@
 //! can count. A directory that runs past the end of the file keeps the
 //! entries the file holds, and unwind info in a section's alignment slack is
 //! read.
+//!
+//! The address sets discovery keeps are sized by the code, once for the
+//! whole pass, not once per walker thread.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use borer_engine::analysis::Analysis;
 use borer_engine::program::Program;
+use borer_engine::progress::Workers;
 
-use super::{CODE, DATA, IMAGE_BASE, PE_AT, Sec, elfgen, load, pe, put16, put32, serial, text};
+use super::{
+    CODE, DATA, IMAGE_BASE, PE_AT, Sec, elfgen, load, measured, pe, put16, put32, serial, text,
+};
 
 /// The exception directory's slot.
 const EXCEPTION_DIR: usize = 3;
@@ -345,3 +352,68 @@ fn function_sizes_past_the_address_space_sum_without_overflow() {
     let a = Analysis::compute(&p);
     assert!(a.function(0x1000).is_some());
 }
+
+/// Bytes of code in [`a_walker_allocates_nothing_image_sized`].
+const WIDE_CODE: usize = 16 << 20;
+
+/// Builds a PE whose one `.text` is [`WIDE_CODE`] bytes of `int3` with an
+/// entry calling `callees` functions of one `ret` each, enough for the
+/// walks of their wave to spread over every core.
+fn wide_text(callees: usize) -> Program {
+    let mut code = vec![0xcc; WIDE_CODE];
+    let mut at = 0;
+    for k in 0..callees {
+        let rel =
+            i32::try_from(0x1_0000 + k * 16).expect("fits") - i32::try_from(at + 5).expect("fits");
+        code[at] = 0xe8; // ASM: call rel32
+        code[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
+        code[0x1_0000 + k * 16] = 0xc3; // ASM: ret
+        at += 5;
+    }
+    code[at] = 0xc3; // ASM: ret
+    let bytes = pe(&[Sec::sound(".text", 0x1000, code, CODE)], &[]);
+    Program::from_bytes(PathBuf::from("wide.exe"), bytes).expect("the image loads")
+}
+
+/// Discovering a large `.text` holds no address set per walker thread
+/// sized by the code, and its peak does not grow with the lanes.
+///
+/// What the pass keeps for the whole image is a few bits per byte of code.
+/// A walker's set of the addresses its walk decoded was a bit per byte of
+/// code each, made anew for every thread of every wave: 2 MiB a thread
+/// here, 32 MiB a thread on a 256 MiB `.text`.
+///
+/// # Panics
+///
+/// When discovery on one lane holds more than ten bits per byte of code,
+/// eight lanes hold [`LANES_SLACK`] bytes more than one, or a callee is
+/// missed.
+#[test]
+fn a_walker_allocates_nothing_image_sized() {
+    let _held = serial();
+    let p = wide_text(256);
+    let heap = |lanes: usize| {
+        let cap = Workers(NonZeroUsize::new(lanes).expect("lanes"));
+        let (a, extra) = measured(|| cap.within(|| Analysis::compute(&p)));
+        assert!(
+            a.function(IMAGE_BASE + 0x1000 + 0x1_0000 + 255 * 16)
+                .is_some()
+        );
+        extra
+    };
+    let (one, eight) = (heap(1), heap(8));
+    println!("analysis heap: {one} on one lane, {eight} on eight, {WIDE_CODE} bytes of code");
+    assert!(
+        one < WIDE_CODE / 8 * 10,
+        "discovering {WIDE_CODE} bytes of code held {one} bytes of heap"
+    );
+    assert!(
+        eight < one + LANES_SLACK,
+        "eight lanes held {eight} bytes, one lane {one}"
+    );
+}
+
+/// Most bytes eight walker lanes may hold beyond one in
+/// [`a_walker_allocates_nothing_image_sized`]: their channels and batches,
+/// far under one bit per byte of its code.
+const LANES_SLACK: usize = 1 << 20;

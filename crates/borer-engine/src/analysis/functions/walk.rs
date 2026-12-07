@@ -152,12 +152,18 @@ pub(super) struct Passed {
     slots: BTreeMap<u8, (u32, BTreeSet<u64>)>,
 }
 
+/// Most entries of capacity a walker's [`Worker::visited`] keeps between
+/// walks, so a lane that walked one huge function does not hold its set
+/// until the wave ends.
+pub(super) const VISITED_KEPT: usize = 1 << 12;
+
 /// One walker's own state: what a walk writes and nothing else reads.
 pub(super) struct Worker<'a> {
     /// Decoders over the sections the walks touch; they hold the image.
     pub(super) cursors: Cursors<'a>,
-    /// Addresses the current walk has decoded; empty between walks.
-    pub(super) visited: AddrSet,
+    /// Addresses the current walk has decoded; empty between walks, its
+    /// capacity kept for the next up to [`VISITED_KEPT`] entries.
+    pub(super) visited: FxHashSet<u64>,
     /// Remaining instruction budget.
     pub(super) fuel: u64,
 }
@@ -173,7 +179,7 @@ impl<'a> Worker<'a> {
     pub(super) fn new(program: &'a Program, bitness: u32, fuel: u64) -> Self {
         Worker {
             cursors: Cursors::new(program, bitness),
-            visited: AddrSet::new(program),
+            visited: FxHashSet::default(),
             fuel,
         }
     }
@@ -1439,6 +1445,9 @@ pub(super) struct Known<'a> {
 /// instructions: a walk that reaches it is marked [`Walked::overlong`], and
 /// only what it decoded is charged to the worker's budget.
 ///
+/// The worker's scratch set is then shrunk back to [`VISITED_KEPT`]
+/// entries.
+///
 /// # Arguments
 ///
 /// * `worker` - The walker's decoders, scratch set and budget.
@@ -1447,17 +1456,20 @@ pub(super) struct Known<'a> {
 ///   to the cap.
 pub(super) fn walk_capped(worker: &mut Worker<'_>, entry: u64, known: &Known<'_>) -> Walked {
     let extra = known.extra_roots.get(&entry).map_or(&[][..], Vec::as_slice);
-    if !known.guessed.contains(&entry) {
-        return walk_function(worker, entry, known, extra);
-    }
-    let budget = worker.fuel;
-    let allowed = budget.min(GUESS_WALK_MAX);
-    worker.fuel = allowed;
-    let mut w = walk_function(worker, entry, known, extra);
-    let left = worker.fuel;
-    worker.fuel = budget - (allowed - left);
-    w.overlong = left == 0 && allowed == GUESS_WALK_MAX;
-    w
+    let walked = if known.guessed.contains(&entry) {
+        let budget = worker.fuel;
+        let allowed = budget.min(GUESS_WALK_MAX);
+        worker.fuel = allowed;
+        let mut w = walk_function(worker, entry, known, extra);
+        let left = worker.fuel;
+        worker.fuel = budget - (allowed - left);
+        w.overlong = left == 0 && allowed == GUESS_WALK_MAX;
+        w
+    } else {
+        walk_function(worker, entry, known, extra)
+    };
+    worker.visited.shrink_to(VISITED_KEPT);
+    walked
 }
 
 /// How a pending address was reached.
@@ -1796,7 +1808,7 @@ pub(super) fn walk_function(
     loop {
         while let Some((addr, via)) = pending.pop().or_else(|| recorded.reopen(&mut ended)) {
             recorded.arrive(addr, via);
-            if visited.contains(addr) || *fuel == 0 {
+            if visited.contains(&addr) || *fuel == 0 {
                 continue;
             }
             *fuel -= 1;
@@ -2104,7 +2116,7 @@ pub(super) fn walk_function(
     dedup_sorted(&mut after_noreturn);
     let mut tail_nops = Vec::new();
     for va in after_noreturn {
-        if visited.contains(va) || starts.contains(va) {
+        if visited.contains(&va) || starts.contains(va) {
             continue;
         }
         let Some(nop) = cursors.decode(va) else {
@@ -2116,7 +2128,7 @@ pub(super) fn walk_function(
         tail_nops.push(va);
     }
     for (addr, _) in &recs {
-        visited.remove(*addr);
+        visited.remove(addr);
     }
     recs.sort_unstable_by_key(|(addr, _)| *addr);
     dedup_sorted(&mut ended);
@@ -2201,3 +2213,4 @@ pub(super) fn walk_function(
         slot_thunk,
     }
 }
+
