@@ -23,6 +23,10 @@ const NAME_MAX: usize = 64;
 const HIGH: u32 = 0x8000_0000;
 /// `RT_RCDATA`, raw data a program reads back itself.
 pub const RCDATA: &str = "10";
+/// `RT_VERSION`, the `VS_VERSIONINFO` block.
+pub(crate) const VERSION: &str = "16";
+/// `RT_MANIFEST`, the assembly manifest.
+pub(crate) const MANIFEST: &str = "24";
 
 /// One resource: its type and name as the directory spells them, and where
 /// its bytes are in the file.
@@ -176,4 +180,66 @@ pub fn resources(p: &Program) -> Vec<Resource> {
         }
     }
     out
+}
+
+/// The UTF-16 units of `b` from byte `from` up to the first NUL or the end.
+///
+/// # Arguments
+///
+/// * `b` - The bytes.
+/// * `from` - The byte offset of the first unit.
+fn units(b: &[u8], from: usize) -> impl Iterator<Item = u16> + '_ {
+    (0..)
+        .map_while(move |i| u16_le(b, from.checked_add(i * 2)?))
+        .take_while(|&u| u != 0)
+}
+
+/// The value of the first string a `VS_VERSIONINFO` block names `key`.
+///
+/// The block's records are read one after the next, a header and then its
+/// value, so a parent's children are read where its value ends. The walk
+/// stops at a record of zero length or one that runs past the block, and
+/// each record takes it at least eight bytes on.
+///
+/// # Arguments
+///
+/// * `data` - The `RT_VERSION` resource's bytes.
+/// * `key` - The string's name, such as `CompanyName`.
+///
+/// # Returns
+///
+/// The value up to its first NUL; `None` when no record before the walk
+/// stops is named `key`, or the value is not whole UTF-16.
+#[must_use]
+pub(crate) fn version_string(data: &[u8], key: &str) -> Option<String> {
+    let mut at = 0usize;
+    loop {
+        let rest = data.get(at..)?;
+        let (len, value_len, text) = (u16_le(rest, 0)?, u16_le(rest, 2)?, u16_le(rest, 4)?);
+        if len == 0 {
+            return None;
+        }
+        let start = (8 + 2 * units(rest, 6).count()).next_multiple_of(4);
+        let size = usize::from(if text == 1 {
+            value_len.checked_mul(2)?
+        } else {
+            value_len
+        });
+        let room = rest.len().saturating_sub(start);
+        if size > room {
+            return None;
+        }
+        let taken = Some(size.next_multiple_of(4))
+            .filter(|&n| n <= room)
+            .unwrap_or(size);
+        let value = rest.get(start..start + taken)?;
+        if units(rest, 6).eq(key.encode_utf16()) {
+            let chars: Vec<u16> = value
+                .len()
+                .is_multiple_of(2)
+                .then(|| units(value, 0).collect())?;
+            return String::from_utf16(&chars).ok();
+        }
+        at = at.checked_add(start + taken)?;
+    }
 }

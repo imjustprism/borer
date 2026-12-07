@@ -16,8 +16,8 @@ use goblin::elf::Elf;
 use goblin::pe::PE;
 use goblin::pe::data_directories::DataDirectoryType;
 
-use crate::num::{from_usize, u16_le, u32_le};
-use crate::program::Section;
+use crate::num::{from_usize, saturating_usize, u16_le, u32_le};
+use crate::program::{Program, Section};
 use crate::text::Names;
 
 /// How much of a TLS callback list [`Headers::tls_callbacks`] holds.
@@ -833,39 +833,6 @@ pub(crate) fn from_pe(
         .find_map(|c| crate::authenticode::read(c.certificate));
     let pe_pointer = usize::try_from(pe.header.dos_header.pe_pointer).unwrap_or(usize::MAX);
     h.rich = rich_header(bytes, pe_pointer);
-    if let Some(res) = &pe.resource_data {
-        let mut seen: BTreeSet<&'static str> = BTreeSet::new();
-        for entry in res.entries().flatten() {
-            let name = entry.id().map_or("named", resource_type_name);
-            if seen.insert(name) {
-                h.resources.push(name);
-            }
-        }
-        if let Some(v) = &res.version_info {
-            let s = &v.string_info;
-            let fields = [
-                ("CompanyName", s.company_name()),
-                ("ProductName", s.product_name()),
-                ("FileDescription", s.file_description()),
-                ("FileVersion", s.file_version()),
-                ("ProductVersion", s.product_version()),
-                ("InternalName", s.internal_name()),
-                ("OriginalFilename", s.original_filename()),
-                ("LegalCopyright", s.legal_copyright()),
-            ];
-            for (field, value) in fields {
-                if let Some(value) =
-                    value.map(|v| crate::text::one_line(v.trim_end_matches('\0').trim()))
-                    && !value.is_empty()
-                {
-                    h.version.push((field, value));
-                }
-            }
-        }
-        if let Some(m) = &res.manifest_data {
-            h.manifest = manifest_facts(m.data);
-        }
-    }
     if let Some(cv) = pe
         .debug_data
         .as_ref()
@@ -991,6 +958,61 @@ pub(crate) fn from_pe(
         h.add_overlay(cert + size, file_len);
     }
     h
+}
+
+/// The `VS_VERSIONINFO` string fields a summary shows, in its order.
+const VERSION_FIELDS: [&str; 8] = [
+    "CompanyName",
+    "ProductName",
+    "FileDescription",
+    "FileVersion",
+    "ProductVersion",
+    "InternalName",
+    "OriginalFilename",
+    "LegalCopyright",
+];
+
+/// Reads the resource types, the version strings and the manifest of a
+/// loaded PE image into its headers, through the bounded walk of
+/// [`crate::rsrc::resources`].
+///
+/// The version and the manifest are the first resource of their type; a
+/// type is listed when one of its resources lies in the file.
+///
+/// # Arguments
+///
+/// * `p` - The loaded image; any other format is left as it is.
+pub(crate) fn read_resources(p: &mut Program) {
+    let res = crate::rsrc::resources(p);
+    let bytes = p.bytes.as_slice();
+    let h = &mut p.headers;
+    let data = |kind: &str| {
+        let r = res.iter().find(|r| r.kind == kind)?;
+        let off = saturating_usize(r.off);
+        bytes.get(off..off.saturating_add(saturating_usize(r.len)))
+    };
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    for r in &res {
+        let name = r.kind.parse::<u32>().map_or("named", |id| {
+            u16::try_from(id).map_or("other", resource_type_name)
+        });
+        if seen.insert(name) {
+            h.resources.push(name);
+        }
+    }
+    if let Some(version) = data(crate::rsrc::VERSION) {
+        for field in VERSION_FIELDS {
+            if let Some(value) = crate::rsrc::version_string(version, field)
+                .map(|v| crate::text::one_line(v.trim_end_matches('\0').trim()))
+                && !value.is_empty()
+            {
+                h.version.push((field, value));
+            }
+        }
+    }
+    if let Some(manifest) = data(crate::rsrc::MANIFEST) {
+        h.manifest = manifest_facts(manifest);
+    }
 }
 
 /// Names a resource type by its `RT_*` id.

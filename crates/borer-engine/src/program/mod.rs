@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::anyhow;
 
 use crate::entropy::shannon;
-use crate::headers::Headers;
+use crate::headers::{Headers, from_pe};
 use crate::isa::Isa;
 use crate::num::{from_usize, saturating_usize, u32_le};
 use crate::text::{Names, head};
@@ -1237,8 +1237,7 @@ impl Program {
                 }
                 let ranges = function_ranges.len();
                 headers =
-                    caught(|| crate::headers::from_pe(pe, &bytes, file_len, &sections, ranges))
-                        .unwrap_or_default();
+                    caught(|| from_pe(pe, &bytes, file_len, &sections, ranges)).unwrap_or_default();
                 headers.libraries = tables.libraries;
                 tables.tls.fill(&mut headers);
                 headers.exception_handlers = exception_handlers;
@@ -1513,6 +1512,7 @@ impl Program {
             modes,
             digest: std::sync::OnceLock::new(),
         };
+        crate::headers::read_resources(&mut program);
         crate::text::adopt(&mut program);
         program.read_go(&mut names);
         phases.mark("load go");

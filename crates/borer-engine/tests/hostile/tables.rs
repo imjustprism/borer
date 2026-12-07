@@ -1631,3 +1631,46 @@ fn a_last_page_ends_at_the_size_of_the_image() {
         ]
     );
 }
+
+/// Bytes of the `.rsrc` whose directories chain one into the next.
+const CHAIN: usize = 4 << 20;
+
+/// A resource tree whose every directory's first entry is a subdirectory
+/// eight bytes on, through a `.rsrc` of [`CHAIN`] bytes, loads within the
+/// bound and the heap bar, with no resource read.
+///
+/// The root's one entry is `RT_VERSION`'s. goblin followed each first
+/// entry to the end of the chain, reading every directory's tens of
+/// thousands of entries whole on the way, so the load took minutes, and
+/// again when the strict parse failed.
+#[test]
+fn a_resource_chain_through_the_section_loads_within_the_bound() {
+    let _serial = serial();
+    let mut tree = vec![0u8; CHAIN];
+    put16(&mut tree, 14, 1);
+    put32(&mut tree, 16, 0x10);
+    put32(&mut tree, 20, 0x8000_0018);
+    for at in (36..CHAIN - 3).step_by(8) {
+        put32(
+            &mut tree,
+            at,
+            0x8000_0000 | u32::try_from(at - 12).expect("fits"),
+        );
+    }
+    let size = u32::try_from(CHAIN).expect("fits");
+    let bytes = pe(
+        &[
+            Sec::sound(".text", 0x1000, text(), CODE),
+            Sec::sound(".rsrc", 0x2000, tree, DATA),
+        ],
+        &[(super::RESOURCE_DIR, 0x2000, size)],
+    );
+    let len = bytes.len();
+    let (p, extra) = measured(|| load_within_the_bound(bytes));
+    assert!(
+        extra <= 8 * len,
+        "a {len}-byte file held {extra} bytes beyond it"
+    );
+    assert_eq!(p.headers.resources, Vec::<&str>::new());
+    assert_eq!(p.headers.version, Vec::new());
+}

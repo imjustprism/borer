@@ -316,6 +316,73 @@ fn a_plain_image_has_no_payload() {
     assert!(bundles(&load(image(vec![0; 0x200], &[]))).is_empty());
 }
 
+/// One `VS_VERSIONINFO` record: its header and key, its text value when
+/// it has one, then its children, each part padded to four bytes.
+fn version_record(key: &str, value: Option<&str>, children: &[Vec<u8>]) -> Vec<u8> {
+    let wide = |s: &str| -> Vec<u8> {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let mut r = vec![0, 0, 0, 0, 1, 0];
+    r.extend(wide(key));
+    r.resize(r.len().div_ceil(4) * 4, 0);
+    if let Some(v) = value {
+        let units = u16::try_from(v.encode_utf16().count() + 1).expect("short");
+        r[2..4].copy_from_slice(&units.to_le_bytes());
+        r.extend(wide(v));
+        r.resize(r.len().div_ceil(4) * 4, 0);
+    }
+    r.extend(children.concat());
+    let len = u16::try_from(r.len()).expect("short");
+    r[..2].copy_from_slice(&len.to_le_bytes());
+    r
+}
+
+/// A version block's strings are read under its `StringFileInfo`, listed
+/// in the summary's order and trimmed, and a record that states more value
+/// than the block holds ends the walk.
+///
+/// The tree is [`with_resources`]'s with its one type entry renamed from
+/// `RCDATA` to `RT_VERSION`. `FileVersion` comes first in the block, and
+/// the last record's `LegalCopyright` claims 255 characters.
+#[test]
+fn a_version_block_names_its_strings() {
+    /// Where the resource directory's first entry states its type id.
+    const TYPE_ID_AT: usize = 0x400 + 0x200 + 0x200 + 16;
+    let strings = [
+        ("FileVersion", "1.2.3.4"),
+        ("CompanyName", "Contoso"),
+        ("ProductName", " Widget "),
+    ]
+    .map(|(k, v)| version_record(k, Some(v), &[]));
+    let table = version_record("040904B0", None, &strings);
+    let info = version_record("StringFileInfo", None, &[table]);
+    let mut block = version_record("VS_VERSION_INFO", None, &[info]);
+    let mut cut = version_record("LegalCopyright", Some("(c)"), &[]);
+    cut[2] = 0xff;
+    block.extend(cut);
+    let mut bytes = with_resources(&[("1", &block)]);
+    bytes[TYPE_ID_AT] = 16;
+    let p = load(bytes);
+    assert_eq!(p.headers.resources, ["version"]);
+    let version: Vec<(&str, &str)> = p
+        .headers
+        .version
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    assert_eq!(
+        version,
+        [
+            ("CompanyName", "Contoso"),
+            ("ProductName", "Widget"),
+            ("FileVersion", "1.2.3.4")
+        ]
+    );
+}
+
 /// A manifest's values cannot forge a line of the summary.
 ///
 /// The manifest is XML out of the file's resources, and what stands
