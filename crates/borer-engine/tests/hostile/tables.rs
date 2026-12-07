@@ -1675,9 +1675,11 @@ fn a_resource_chain_through_the_section_loads_within_the_bound() {
     assert_eq!(p.headers.resources, ["version"]);
     assert_eq!(p.headers.version, Vec::new());
     assert!(
-        p.headers.lenient.iter().any(
-            |l| l == "the version resource is not read: it has no name by id 1, the one the loader reads"
-        ),
+        p.headers
+            .lenient
+            .iter()
+            .any(|l| l
+                == "the version resource is not read: the loader's search finds no name by id 1"),
         "{:?}",
         p.headers.lenient
     );

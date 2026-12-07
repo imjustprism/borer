@@ -8,6 +8,7 @@
 
 use borer_engine::program::Program;
 
+use super::discover::load_within_the_bound;
 use super::{
     CODE, DATA, PE_AT, RESOURCE_DIR, Sec, TOOLCHAIN_HEAP, load, measured, pe, put16, put32, serial,
     text,
@@ -67,10 +68,10 @@ fn one(t: &mut [u8], at: usize, bytes: &[u8]) -> u32 {
     HIGH | u32::try_from(at).expect("fits")
 }
 
-/// Writes a root holding the manifest type, its name directory
-/// at 0x40 with `named` named entries then the rest by id.
-fn manifest_names(t: &mut [u8], named: u16, names: &[(u32, u32)]) {
-    dir(t, 0, 0, &[(24, HIGH | 0x40)]);
+/// Writes a root holding type `kind` alone, its name directory at 0x40
+/// with `named` named entries then the rest by id.
+fn type_names(t: &mut [u8], kind: u32, named: u16, names: &[(u32, u32)]) {
+    dir(t, 0, 0, &[(kind, HIGH | 0x40)]);
     dir(t, 0x40, named, names);
 }
 
@@ -238,7 +239,7 @@ fn the_manifest_is_the_name_the_loader_reads() {
         lang(&mut t, 0x100, AS_INVOKER),
         lang(&mut t, 0x200, AS_ADMIN),
     );
-    manifest_names(&mut t, 1, &[(a, invoker), (1, admin)]);
+    type_names(&mut t, 24, 1, &[(a, invoker), (1, admin)]);
     let p = load(with_tree(t));
     assert_eq!(
         facts(&p),
@@ -262,7 +263,7 @@ fn a_version_named_by_a_string_is_not_read() {
     assert_eq!(p.headers.version, Vec::new());
     assert_eq!(
         notes(&p),
-        ["the version resource is not read: it has no name by id 1, the one the loader reads"]
+        ["the version resource is not read: the loader's search finds no name by id 1"]
     );
 }
 
@@ -272,7 +273,7 @@ fn a_version_named_by_a_string_is_not_read() {
 fn english_is_read_before_the_first_language() {
     let _serial = serial();
     let mut t = vec![0u8; 0x400];
-    manifest_names(&mut t, 0, &[(1, HIGH | 0x60)]);
+    type_names(&mut t, 24, 0, &[(1, HIGH | 0x60)]);
     dir(&mut t, 0x60, 0, &[(0x407, 0x100), (0x409, 0x120)]);
     leaf(&mut t, 0x100, 0x200, AS_INVOKER);
     leaf(&mut t, 0x120, 0x300, AS_ADMIN);
@@ -292,7 +293,7 @@ fn a_dll_reads_the_manifest_by_id_two() {
         lang(&mut t, 0x100, AS_INVOKER),
         lang(&mut t, 0x200, AS_ADMIN),
     );
-    manifest_names(&mut t, 0, &[(1, invoker), (2, admin)]);
+    type_names(&mut t, 24, 0, &[(1, invoker), (2, admin)]);
     let exe = with_tree(t);
     let p = load(exe.clone());
     assert_eq!(facts(&p), [("requestedExecutionLevel", "asInvoker")]);
@@ -308,20 +309,172 @@ fn a_dll_reads_the_manifest_by_id_two() {
     );
 }
 
-/// Of three names by id 1, the manifest is the middle one, where the
-/// loader's binary search lands first.
+/// Of repeated names by id 1, the manifest is the one the loader's binary
+/// search lands on first: the lower middle, the first of two and the
+/// second of four.
 #[test]
 fn repeated_names_read_the_one_the_loaders_search_finds() {
     let _serial = serial();
+    for count in [2, 4] {
+        let mut t = vec![0u8; 0x800];
+        let names: Vec<(u32, u32)> = (0..count)
+            .map(|i| {
+                let found = i == (count - 1) / 2;
+                let xml = if found { AS_ADMIN } else { AS_INVOKER };
+                (1, lang(&mut t, 0x100 * (i + 1), xml))
+            })
+            .collect();
+        type_names(&mut t, 24, 0, &names);
+        let p = load(with_tree(t));
+        assert_eq!(
+            facts(&p),
+            [("requestedExecutionLevel", "requireAdministrator")],
+            "{count}"
+        );
+    }
+}
+
+/// Names out of order hide one the loader's search passes over: of ids 3,
+/// 5 and 1, it probes 5, then 3, and never 1, so no manifest is read.
+#[test]
+fn a_name_out_of_order_is_not_found() {
+    let _serial = serial();
     let mut t = vec![0u8; 0x400];
-    let first = lang(&mut t, 0x100, AS_INVOKER);
-    let middle = lang(&mut t, 0x200, AS_ADMIN);
-    let last = lang(&mut t, 0x300, AS_INVOKER);
-    manifest_names(&mut t, 0, &[(1, first), (1, middle), (1, last)]);
+    let (three, five, one) = (
+        lang(&mut t, 0x100, AS_INVOKER),
+        lang(&mut t, 0x200, AS_INVOKER),
+        lang(&mut t, 0x300, AS_ADMIN),
+    );
+    type_names(&mut t, 24, 0, &[(3, three), (5, five), (1, one)]);
+    let p = load(with_tree(t));
+    assert_eq!(p.headers.manifest, Vec::new());
+    assert_eq!(
+        notes(&p),
+        ["the manifest resource is not read: the loader's search finds no name by id 1"]
+    );
+}
+
+/// Returns a version block whose one string table holds `CompanyName`.
+fn version_block(company: &str) -> Vec<u8> {
+    let wide = |s: &str| -> Vec<u8> {
+        s.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    };
+    let mut inner = wide(company);
+    for key in [
+        "CompanyName",
+        "040904B0",
+        "StringFileInfo",
+        "VS_VERSION_INFO",
+    ] {
+        let stated = if key == "CompanyName" {
+            company.encode_utf16().count() + 1
+        } else {
+            0
+        };
+        let mut r = [
+            [0, 0],
+            u16::try_from(stated).expect("short").to_le_bytes(),
+            [1, 0],
+        ]
+        .concat();
+        r.extend(wide(key));
+        r.resize(r.len().div_ceil(4) * 4, 0);
+        r.extend(inner);
+        let len = u16::try_from(r.len()).expect("short");
+        r[..2].copy_from_slice(&len.to_le_bytes());
+        inner = r;
+    }
+    inner
+}
+
+/// The neutral language is read before English, for the version block as
+/// for the manifest.
+///
+/// The version block was looked for in English first, as a call without
+/// `FILE_VER_GET_LOCALISED` does; `GetFileVersionInfo` passes it.
+#[test]
+fn the_neutral_language_is_read_before_english() {
+    let _serial = serial();
+    let mut t = vec![0u8; 0x800];
+    type_names(&mut t, 16, 0, &[(1, HIGH | 0x60)]);
+    dir(&mut t, 0x60, 0, &[(0, 0x100), (0x409, 0x120)]);
+    leaf(&mut t, 0x100, 0x200, &version_block("Neutral"));
+    leaf(&mut t, 0x120, 0x400, &version_block("English"));
+    let p = load(with_tree(t));
+    assert_eq!(p.headers.version, [("CompanyName", "Neutral".to_owned())]);
+    let mut t = vec![0u8; 0x400];
+    type_names(&mut t, 24, 0, &[(1, HIGH | 0x60)]);
+    dir(&mut t, 0x60, 0, &[(0, 0x100), (0x409, 0x120)]);
+    leaf(&mut t, 0x100, 0x200, AS_INVOKER);
+    leaf(&mut t, 0x120, 0x300, AS_ADMIN);
+    let p = load(with_tree(t));
+    assert_eq!(facts(&p), [("requestedExecutionLevel", "asInvoker")]);
+}
+
+/// A language that names a directory is passed over for the next, as the
+/// loader passes over it: the neutral one here, so the English manifest is
+/// read.
+#[test]
+fn a_language_naming_a_directory_is_passed_over() {
+    let _serial = serial();
+    let mut t = vec![0u8; 0x400];
+    type_names(&mut t, 24, 0, &[(1, HIGH | 0x60)]);
+    dir(&mut t, 0x60, 0, &[(0, HIGH | 0x60), (0x409, 0x120)]);
+    leaf(&mut t, 0x120, 0x300, AS_ADMIN);
     let p = load(with_tree(t));
     assert_eq!(
         facts(&p),
         [("requestedExecutionLevel", "requireAdministrator")]
+    );
+    assert_eq!(notes(&p), Vec::<&str>::new());
+}
+
+/// Bytes of the version block whose string tables overlap.
+const OVERLAPPING: usize = 131_036;
+
+/// Returns a version block whose string tables overlap.
+///
+/// It holds 1,488 `StringFileInfo` records of 44 bytes, each ending in a
+/// string table that runs 65,532 bytes on, over every later record, so the
+/// tables' strings would be read 1.1 million times.
+fn overlapping_block() -> Vec<u8> {
+    let mut b = vec![0u8; OVERLAPPING];
+    let key = |b: &mut [u8], at: usize, k: &str| {
+        for (i, u) in k.encode_utf16().enumerate() {
+            put16(b, at + 6 + 2 * i, u);
+        }
+    };
+    put16(&mut b, 0, 40 + 44 * 1488);
+    key(&mut b, 0, "VS_VERSION_INFO");
+    for k in 0..1488 {
+        let at = 40 + 44 * k;
+        put16(&mut b, at, 44);
+        key(&mut b, at, "StringFileInfo");
+        put16(&mut b, at + 36, 65_532);
+    }
+    b
+}
+
+/// A version block whose string tables overlap is read within the bound,
+/// and says where its walk stopped.
+///
+/// A table may run past its parent, as `VerQueryValue` reads it, so each
+/// table read every later record again.
+#[test]
+fn overlapping_string_tables_are_read_within_the_bound() {
+    let _serial = serial();
+    let block = overlapping_block();
+    let mut t = vec![0u8; 0x200 + OVERLAPPING];
+    let below = one(&mut t, 0x100, &block);
+    dir(&mut t, 0, 0, &[(16, below)]);
+    let p = load_within_the_bound(with_tree(t));
+    assert_eq!(p.headers.version, Vec::new());
+    assert_eq!(
+        notes(&p),
+        ["the version resource's strings are read only as far as its first 16380"]
     );
 }
 

@@ -974,19 +974,18 @@ const VERSION_FIELDS: [&str; 8] = [
 
 /// `VS_VERSION_INFO`, the name a version block is found by.
 const VERSION_NAME: u16 = 1;
-/// The languages `GetFileVersionInfo` tries for the version block before
-/// its first one: English.
-const VERSION_LANGS: [u16; 1] = [0x409];
 /// `CREATEPROCESS_MANIFEST_RESOURCE_ID`: the manifest the loader reads for
 /// a program.
 const PROCESS_MANIFEST: u16 = 1;
 /// `ISOLATIONAWARE_MANIFEST_RESOURCE_ID`: the manifest the loader reads
 /// for a DLL.
 const DLL_MANIFEST: u16 = 2;
-/// The languages the loader tries for a manifest before its first one:
-/// neutral, then English. The host's own languages it tries between them
-/// are left out, so the answer does not depend on the machine.
-const MANIFEST_LANGS: [u16; 2] = [0, 0x409];
+/// The languages tried for a manifest and a version block before the
+/// first one: neutral, then English.
+///
+/// The loader and `GetFileVersionInfo` try them in this order. The host's own languages they try between them are left out, so the answer
+/// does not depend on the machine.
+const LANGS: [u16; 2] = [0, 0x409];
 /// Most manifest bytes searched for facts, in bytes.
 const MANIFEST_MAX: usize = 256 << 10;
 
@@ -996,8 +995,9 @@ const MANIFEST_MAX: usize = 256 << 10;
 /// Every root type is listed. The version and the manifest are the
 /// resources the loader finds ([`crate::rsrc::first`]): the version block
 /// by `VS_VERSION_INFO`, the manifest by the id the loader reads for a
-/// program or for a DLL. One whose path is refused, and a manifest longer
-/// than [`MANIFEST_MAX`], says so among the notes.
+/// program or for a DLL. One whose path is refused, a version block whose
+/// walk stops at its bound, and a manifest longer than [`MANIFEST_MAX`]
+/// say so among the notes.
 ///
 /// # Arguments
 ///
@@ -1021,26 +1021,32 @@ pub(crate) fn read_resources(p: &mut Program) {
             None
         })
     };
-    let version =
-        first(RT_VERSION, VERSION_NAME, &VERSION_LANGS, "version").map_or_else(Vec::new, |block| {
-            crate::rsrc::version_strings(block, &VERSION_FIELDS)
-                .into_iter()
-                .map(|(field, v)| {
-                    (
-                        field,
-                        crate::text::one_line(v.trim_end_matches('\0').trim()),
-                    )
-                })
-                .filter(|(_, v)| !v.is_empty())
-                .collect()
-        });
-    let manifest = first(RT_MANIFEST, manifest_name, &MANIFEST_LANGS, "manifest");
+    let version = first(RT_VERSION, VERSION_NAME, &LANGS, "version")
+        .map(|block| crate::rsrc::version_strings(block, &VERSION_FIELDS));
+    let manifest = first(RT_MANIFEST, manifest_name, &LANGS, "manifest");
     if manifest.is_some_and(|m| m.len() > MANIFEST_MAX) {
         notes.push(format!(
             "the manifest is searched only in its first {} KiB",
             MANIFEST_MAX >> 10
         ));
     }
+    if let Some(budget) = version.as_ref().and_then(|v| v.cut) {
+        notes.push(format!(
+            "the version resource's strings are read only as far as its first {budget}"
+        ));
+    }
+    let version = version.map_or_else(Vec::new, |v| {
+        v.values
+            .into_iter()
+            .map(|(field, v)| {
+                (
+                    field,
+                    crate::text::one_line(v.trim_end_matches('\0').trim()),
+                )
+            })
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    });
     let manifest = manifest.map_or_else(Vec::new, |m| {
         manifest_facts(m.get(..MANIFEST_MAX).unwrap_or(m))
     });

@@ -66,11 +66,13 @@ pub(crate) enum Refused {
     PastFile,
     /// A data entry stands where its path needs a directory.
     Shallow,
-    /// Its third level names a directory where the data entry belongs.
+    /// Every entry of its third level names a directory where the data
+    /// entry belongs.
     Deep,
     /// Its data entry names bytes that no section maps from the file.
     Unmapped,
-    /// Its type holds no name by this id.
+    /// The loader's search finds no name by this id in its type, which
+    /// may still hold one out of order.
     Missing(u16),
 }
 
@@ -82,7 +84,7 @@ impl std::fmt::Display for Refused {
             Self::Shallow => f.write_str("its tree holds data where a directory belongs"),
             Self::Deep => f.write_str("its tree runs deeper than three levels"),
             Self::Unmapped => f.write_str("its bytes are not in the file"),
-            Self::Missing(id) => write!(f, "it has no name by id {id}, the one the loader reads"),
+            Self::Missing(id) => write!(f, "the loader's search finds no name by id {id}"),
         }
     }
 }
@@ -369,8 +371,12 @@ pub(crate) fn types(p: &Program) -> impl Iterator<Item = Option<u16>> + '_ {
 }
 
 /// The bytes of the resource the loader finds by type `kind` and name
-/// `name`: each found by id with the loader's search, then the first of
-/// `langs` the name holds, or else its first language.
+/// `name`.
+///
+/// Each is found by id with the loader's search, then the first of
+/// `langs` the name holds as data, or else its first language that is
+/// data; a language that names a directory is passed over, as the loader
+/// passes over it.
 ///
 /// # Arguments
 ///
@@ -414,22 +420,29 @@ pub(crate) fn first<'p>(
         .find(bytes, name)?
         .ok_or(Refused::Missing(name))?;
     let dir = sub(word)?;
+    let count = dir.named.saturating_add(dir.ids);
+    if count == 0 {
+        return Ok(None);
+    }
     let mut word = None;
     for lang in langs {
-        word = dir.find(bytes, *lang)?;
+        word = dir.find(bytes, *lang)?.filter(|w| w & HIGH == 0);
         if word.is_some() {
             break;
         }
     }
-    if word.is_none() && dir.named.saturating_add(dir.ids) > 0 {
-        word = Some(dir.words(bytes, 0).ok_or(Refused::PastFile)?.1);
-    }
-    let Some(word) = word else {
-        return Ok(None);
+    let word = match word {
+        Some(word) => word,
+        None => (0..count)
+            .map_while(|i| dir.words(bytes, i))
+            .map(|(_, data)| data)
+            .find(|data| data & HIGH == 0)
+            .ok_or(if dir.words(bytes, 0).is_some() {
+                Refused::Deep
+            } else {
+                Refused::PastFile
+            })?,
     };
-    if word & HIGH != 0 {
-        return Err(Refused::Deep);
-    }
     let (off, len) = data_at(p, base, word)?;
     let off = saturating_usize(off);
     Ok(bytes.get(off..off.saturating_add(saturating_usize(len))))
@@ -510,30 +523,46 @@ fn records(block: &[u8], within: std::ops::Range<usize>) -> impl Iterator<Item =
     })
 }
 
+/// What a walk of a `VS_VERSIONINFO` block read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Strings {
+    /// `(field, value)` for each field found, in the order asked.
+    pub(crate) values: Vec<(&'static str, String)>,
+    /// The strings the walk may read, when it read that many and stopped.
+    pub(crate) cut: Option<usize>,
+}
+
 /// The values of `fields` among the strings of a `VS_VERSIONINFO` block.
 ///
 /// The strings are read where `VerQueryValue` reads them: the children of
 /// each string table under the block's `StringFileInfo`. A field takes its
 /// first string, which is read up to its first NUL, a trailing odd byte
-/// left out; a field whose first string is not UTF-16 has no value.
+/// left out; a field whose first string is not UTF-16 has no value. Since a
+/// child may run past its parent, tables can overlap and their strings be
+/// read again, so the walk reads at most one string for every eight bytes
+/// of the block, as many as tables that do not overlap can hold.
 ///
 /// # Arguments
 ///
 /// * `block` - The `RT_VERSION` resource's bytes.
 /// * `fields` - The string names wanted, such as `CompanyName`.
-///
-/// # Returns
-///
-/// `(field, value)` for each field found, in the order of `fields`.
-pub(crate) fn version_strings(
-    block: &[u8],
-    fields: &[&'static str],
-) -> Vec<(&'static str, String)> {
+pub(crate) fn version_strings(block: &[u8], fields: &[&'static str]) -> Strings {
+    let budget = block.len() / 8 + 1;
+    let mut left = budget;
+    let mut visit = || {
+        left = left.checked_sub(1)?;
+        Some(())
+    };
     let mut found: Vec<Option<Option<String>>> = vec![None; fields.len()];
     let root = records(block, 0..1).next().map_or(0..0, |r| r.children);
-    for info in records(block, root).filter(|r| r.is("StringFileInfo")) {
+    let mut cut = None;
+    'walk: for info in records(block, root).filter(|r| r.is("StringFileInfo")) {
         for table in records(block, info.children) {
             for s in records(block, table.children) {
+                if visit().is_none() {
+                    cut = Some(budget);
+                    break 'walk;
+                }
                 let slot = fields
                     .iter()
                     .position(|f| s.is(f))
@@ -546,9 +575,10 @@ pub(crate) fn version_strings(
             }
         }
     }
-    fields
+    let values = fields
         .iter()
         .zip(found)
         .filter_map(|(f, v)| Some((*f, v.flatten()?)))
-        .collect()
+        .collect();
+    Strings { values, cut }
 }
