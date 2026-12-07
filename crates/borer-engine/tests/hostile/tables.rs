@@ -1914,3 +1914,43 @@ fn an_export_table_one_past_what_is_left_is_refused() {
         format!("export table implausible (282 symbols, past the 281 left of {SHARED}): not read");
     assert!(summary.contains(&note), "{summary}");
 }
+
+/// An entangled export entry whose directory states 262,144 functions and
+/// names, in a PE32 of 262,144 bytes, is hidden from the parser and the load
+/// stays within the heap bar.
+///
+/// One section maps the whole file from offset 0, so the entry lies in its
+/// bytes and the file is short enough to be left for the parser, which
+/// reserved its tables at the stated counts, 14 bytes per file byte, and an
+/// `Export` per name pointer it read; the tables lived on through the load.
+#[test]
+fn an_entangled_export_table_stating_a_count_per_file_byte_loads_within_the_heap_bar() {
+    let _serial = serial();
+    let len = 0x4_0000;
+    let mut data = vec![0u8; len - 0x400];
+    let count = u32::try_from(len).expect("fits");
+    put32(&mut data, 0x400 + 20, count);
+    put32(&mut data, 0x400 + 24, count);
+    for field in [28, 32, 36] {
+        put32(&mut data, 0x400 + field, 0x2000);
+    }
+    let mut b = pe32(
+        &[Sec::sound(".text", 0x1000, data, CODE)],
+        &[(EXPORT_DIR, 0x1800, 40)],
+    );
+    let row = PE_AT + 24 + 224;
+    put32(&mut b, row + 8, count);
+    put32(&mut b, row + 16, count);
+    put32(&mut b, row + 20, 0);
+    assert_eq!(b.len(), len);
+    let p = within_the_heap_bar(b);
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Ordinals(count))
+    );
+    assert!(
+        p.headers.lenient.iter().any(|w| w == HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
+}
