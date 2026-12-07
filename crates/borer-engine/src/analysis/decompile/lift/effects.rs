@@ -427,7 +427,7 @@ pub(in crate::analysis::decompile) fn leading_reads(
                         read.insert(r);
                     }
                 }
-                Some(Home::VaStart) | None => {}
+                Some(Home::VaStart | Home::Park) | None => {}
             }
             if crate::analysis::render::frame_helper(ctx.analysis, ctx.overlay, &i) {
                 written.insert(Register::EAX);
@@ -997,7 +997,8 @@ fn x87_body(ctx: &Ctx<'_>, target: u64) -> Option<x87::Effect> {
 /// Tells whether an instruction sets its first operand without reading it.
 ///
 /// The encoding reads the operand, the idiom does not: `xor r, r` and
-/// `sub r, r` clear it, `or r, -1` sets every bit, `and r, 0` clears it.
+/// `sub r, r` clear it, `sbb r, r` spreads the carry over it, `or r, -1`
+/// sets every bit, `and r, 0` clears it.
 /// What the register held is not in the result, so the register is
 /// written and not read.
 ///
@@ -1018,7 +1019,7 @@ pub(crate) fn sets_without_reading(instr: &Instruction) -> bool {
         _ => u64::MAX,
     };
     match instr.mnemonic() {
-        Mnemonic::Xor | Mnemonic::Sub => same_register,
+        Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb => same_register,
         Mnemonic::Or => immediate && instr.immediate(1) & mask == mask,
         Mnemonic::And => immediate && instr.immediate(1) & mask == 0,
         _ => false,
@@ -1821,7 +1822,7 @@ fn contains_timestamp(v: &Expr) -> bool {
         Expr::Un(_, inner)
         | Expr::Deref(inner, _)
         | Expr::Sext(inner, _)
-        | Expr::Cast(inner, _)
+        | Expr::Cast(inner, ..)
         | Expr::Bitcast(inner, _) => contains_timestamp(inner),
         Expr::Ternary(cond, left, right) => {
             flags_hold_time(&cond.flags) || contains_timestamp(left) || contains_timestamp(right)
@@ -1877,7 +1878,7 @@ fn timestamp_calls(v: &Expr, out: &mut Vec<Expr>) {
         Expr::Un(_, inner)
         | Expr::Deref(inner, _)
         | Expr::Sext(inner, _)
-        | Expr::Cast(inner, _)
+        | Expr::Cast(inner, ..)
         | Expr::Bitcast(inner, _) => timestamp_calls(inner, out),
         Expr::Ternary(cond, left, right) => {
             timestamp_flags(&cond.flags, out);

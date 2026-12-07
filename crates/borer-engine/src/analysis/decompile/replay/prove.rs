@@ -31,8 +31,10 @@ use crate::isa::x86::{
     ConditionCode, Instruction, InstructionInfoFactory, OpAccess, OpKind, Register,
 };
 
+use super::super::expr::{CastKind, FloatCast, IntCast};
 use super::super::expr::{Cond, Expr, Flags, Key, Op, TLS_BASE, Ty, UnOp, either_width, tls_slot};
 use super::super::fcmp::FPred;
+use super::super::floats::operand_width;
 use super::super::helper::Helper;
 use super::super::lift::{
     ArgAt, BlockFacts, Callee, EffectKind, Env, Pass, exec_block, try_level_store,
@@ -549,6 +551,36 @@ fn flags_pred(cc: super::super::expr::Cc, f: Flagged) -> Result<Pred, Why> {
     })
 }
 
+/// A term, or why the replay has none.
+type Evaluated = Result<Term, Why>;
+
+/// Evaluates an integer cast of a value to `ty`, which `kind` makes.
+///
+/// A truncated float reads its operand at `width`; a conversion to a
+/// float has no term.
+///
+/// # Arguments
+///
+/// * `ty` - The target type.
+/// * `kind` - The conversion.
+/// * `width` - The float width the operand is read at.
+/// * `x` - Evaluates the operand, which only an integer cast reads.
+///
+/// # Errors
+///
+/// A conversion to a float, or a truncated float of no width.
+fn cast(ty: Ty, kind: CastKind, width: Option<u8>, x: impl FnOnce() -> Evaluated) -> Evaluated {
+    Ok(match kind {
+        CastKind::Float(FloatCast::FromInt(_) | FloatCast::Resize | FloatCast::Encoding) => {
+            return Err("a float conversion");
+        }
+        CastKind::Int(IntCast::FromFloat(_)) => {
+            term::to_int(width.ok_or("a float of no width")?, ty.bits(), &x()?)
+        }
+        CastKind::Int(IntCast::Zext | IntCast::Trunc) => narrow(&x()?, ty.bits()),
+    })
+}
+
 /// The width of a floating-point expression, as the replay's text reads
 /// it structurally ([`super::Text::float_bits`]), looking through the
 /// lifter's temporaries where given.
@@ -561,11 +593,11 @@ fn flags_pred(cc: super::super::expr::Cc, f: Flagged) -> Result<Pred, Why> {
 fn float_bits(e: &Expr, temps: Option<&BTreeMap<u32, Expr>>) -> Option<u8> {
     match e {
         Expr::Deref(_, Ty::F32)
-        | Expr::Cast(_, Ty::F32)
+        | Expr::Cast(_, Ty::F32, _)
         | Expr::Bitcast(_, Ty::F32)
         | Expr::FConst(_, Ty::F32) => Some(32),
         Expr::Deref(_, Ty::F64)
-        | Expr::Cast(_, Ty::F64)
+        | Expr::Cast(_, Ty::F64, _)
         | Expr::Bitcast(_, Ty::F64)
         | Expr::FConst(_, Ty::F64) => Some(64),
         Expr::Var(Key::Tmp(id)) => float_bits(temps?.get(id)?, temps),
@@ -898,23 +930,12 @@ impl Sym<'_> {
             Expr::Cond(c) => truth(self.cond(c, d)?),
             Expr::Ternary(c, a, b) => ite(self.cond(c, d)?, self.eval(a, d)?, self.eval(b, d)?),
             Expr::Sext(x, bits) => term::sign_extend(&self.eval(x, d)?, *bits),
-            Expr::Bitcast(_, Ty::U128) => Term::Undef,
+            Expr::Bitcast(_, Ty::U128) | Expr::Cast(_, Ty::U128, _) => Term::Undef,
             Expr::Bitcast(x, ty) => narrow(&self.eval(x, d)?, ty.bits()),
-            Expr::Cast(x, ty) => match ty {
-                Ty::U128 => Term::Undef,
-                Ty::F32 | Ty::F64 => return Err("a float conversion"),
-                Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => {
-                    let v = self.eval(x, d)?;
-                    if matches!(**x, Expr::Var(Key::Param(_))) && self.un_width(x).is_some() {
-                        return Err("a parameter declared a float");
-                    }
-                    match float_bits(x, None) {
-                        Some(fb) => term::to_int(fb, ty.bits(), &v),
-                        None if floating(x) => Term::Undef,
-                        None => narrow(&v, ty.bits()),
-                    }
-                }
-            },
+            Expr::Cast(x, ty, kind) => {
+                let fb = operand_width(x, |e| self.un_width(e));
+                cast(*ty, *kind, fb, || self.eval(x, d))?
+            }
         })
     }
 
@@ -1305,14 +1326,11 @@ impl Lifted<'_> {
             Expr::Sext(inner, bits) => term::sign_extend(&self.eval(inner, d)?, *bits),
             Expr::Bitcast(_, Ty::U128) => Term::Undef,
             Expr::Bitcast(inner, ty) => narrow(&self.eval(inner, d)?, ty.bits()),
-            Expr::Cast(inner, ty) if ty.bits() <= 64 && !matches!(ty, Ty::F32 | Ty::F64) => {
-                let v = self.eval(inner, d)?;
-                match float_bits(inner, temps) {
-                    Some(fb) => term::to_int(fb, ty.bits(), &v),
-                    None => narrow(&v, ty.bits()),
-                }
+            Expr::Cast(_, Ty::U128, _) => return Err("a 128-bit value"),
+            Expr::Cast(inner, ty, kind) => {
+                let fb = operand_width(inner, |e| float_bits(e, temps)).or(kind.read_width());
+                cast(*ty, *kind, fb, || self.eval(inner, d))?
             }
-            Expr::Cast(..) => return Err("a float conversion"),
             Expr::Helper(..) | Expr::Call(..) => return Err("a helper"),
         })
     }

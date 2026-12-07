@@ -55,7 +55,7 @@ impl Exec<'_, '_> {
         self.forwarding = false;
         self.enter_call(false, &[]);
         let name = bare(&name_of(self.ctx.analysis, self.ctx.overlay, target)).into_owned();
-        emit_line!(self, format!("return {name}({});", args.join(", ")));
+        self.return_call(&format!("{name}({})", args.join(", ")), true);
         self.record_call(
             Callee::Direct(target),
             values,
@@ -114,7 +114,7 @@ impl Exec<'_, '_> {
         self.enter_call(false, &held);
         match callee {
             Some(c) => {
-                emit_line!(self, format!("return {c}({});", args.join(", ")));
+                self.return_call(&format!("{c}({})", args.join(", ")), true);
                 if let Some(t) = through {
                     self.record_call(t, values, None, None, false, Shown::Tail);
                 }
@@ -192,20 +192,16 @@ impl Exec<'_, '_> {
             (false, _) => self.canon(self.rax()),
         };
         if x87 {
-            let bits = self
-                .env
-                .vals
-                .get(&rax)
-                .map_or(Some(64), |v| self.returned_float(v))
-                .unwrap_or(64);
-            self.ctx.x87_ret = self.ctx.x87_ret.max(bits);
+            let read = self.env.vals.get(&rax).map(|v| self.returned_float(v));
+            self.ctx.x87_ret = self.ctx.x87_ret.max(read.unwrap_or(Some(64)).unwrap_or(64));
         }
         let (line, value) = match self.env.vals.get(&rax).cloned() {
+            _ if self.ctx.library_void() => ("return;".to_owned(), None),
             Some(v) if self.ctx.ret_sse => {
                 let v = float_result(v);
                 let bits = match v {
                     Expr::Deref(_, Ty::F32)
-                    | Expr::Cast(_, Ty::F32)
+                    | Expr::Cast(_, Ty::F32, _)
                     | Expr::Bitcast(_, Ty::F32)
                     | Expr::FConst(_, Ty::F32) => 32,
                     Expr::Const(_) => 0,
@@ -223,7 +219,7 @@ impl Exec<'_, '_> {
                 self.ctx.ret_bits = self.ctx.ret_bits.max(bits.min(self.ctx.ret_lane));
                 let wide = bits == 64 && self.ctx.ret_lane == 64 && self.bitness() == 64;
                 let v = self.returned(v, bits);
-                let text = returned_text(&v, &self.names(), wide);
+                let text = returned_text(&v, &self.names(), wide, self.env.narrow.get(&rax));
                 (format!("return {text};"), Some(v))
             }
             None if (self.ctx.rax_written || self.env.result_in_rax || x87)
@@ -492,7 +488,7 @@ impl Exec<'_, '_> {
                         if instr.op1_kind() == OpKind::Register
                             && instr.op1_register().is_vector_register() =>
                     {
-                        mask(v, 0xffff_ffff)
+                        mask(self.param_bits(v), 0xffff_ffff)
                     }
                     _ => self.vector_qword(instr, v),
                 };
@@ -609,18 +605,13 @@ impl Exec<'_, '_> {
                 let v = fold(if add { Op::FAdd } else { Op::FSub }, prod, z, bits);
                 self.float_write(instr, v, ty);
             }
-            Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd if instr.op_count() == 2 => {
-                let ty = scalar_ty(mn);
-                let upper = self.val(instr, 0);
-                let src_bits = src_bits(instr, 1);
-                let v = Expr::Cast(Box::new(sign_extend(self.val(instr, 1), src_bits)), ty);
-                self.write_scalar_lane(instr, v, ty, &upper);
-            }
-            Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtsi2sd if instr.op_count() == 3 => {
-                let ty = scalar_ty(mn);
-                let upper = self.val(instr, 1);
-                let src_bits = src_bits(instr, 2);
-                let v = Expr::Cast(Box::new(sign_extend(self.val(instr, 2), src_bits)), ty);
+            Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd | Mnemonic::Vcvtsi2ss | Mnemonic::Vcvtsi2sd
+                if instr.op_count() >= 2 =>
+            {
+                let (ty, k) = (scalar_ty(mn), instr.op_count() - 1);
+                let upper = self.val(instr, k - 1);
+                let v = sign_extend(self.val(instr, k), src_bits(instr, k));
+                let v = FloatCast::FromInt(Sign::Signed).cast(v, ty);
                 self.write_scalar_lane(instr, v, ty, &upper);
             }
             Mnemonic::Cvttss2si
@@ -629,44 +620,40 @@ impl Exec<'_, '_> {
             | Mnemonic::Vcvttsd2si
                 if instr.op_count() == 2 =>
             {
-                let src = if matches!(mn, Mnemonic::Cvttss2si | Mnemonic::Vcvttss2si) {
-                    Ty::F32
+                let (src, w) = if matches!(mn, Mnemonic::Cvttss2si | Mnemonic::Vcvttss2si) {
+                    (Ty::F32, FloatWidth::Single)
                 } else {
-                    Ty::F64
+                    (Ty::F64, FloatWidth::Double)
                 };
-                let v = Expr::Cast(
-                    Box::new(self.float_source(instr, 1, src)),
-                    Ty::from_bits(bits),
-                );
+                let v = IntCast::FromFloat(w)
+                    .cast(self.float_source(instr, 1, src), Ty::from_bits(bits));
                 self.write_op0(instr, v);
             }
             Mnemonic::Cvtss2si | Mnemonic::Cvtsd2si | Mnemonic::Vcvtss2si | Mnemonic::Vcvtsd2si
                 if instr.op_count() == 2 =>
             {
-                let src = if matches!(mn, Mnemonic::Cvtss2si | Mnemonic::Vcvtss2si) {
-                    Ty::F32
+                let (src, w) = if matches!(mn, Mnemonic::Cvtss2si | Mnemonic::Vcvtss2si) {
+                    (Ty::F32, FloatWidth::Single)
                 } else {
-                    Ty::F64
+                    (Ty::F64, FloatWidth::Double)
                 };
                 let lane = self.float_source(instr, 1, src);
-                let v = Expr::Cast(
-                    Box::new(Expr::Helper(Helper::Rint, vec![lane])),
-                    Ty::from_bits(bits),
-                );
+                let v = IntCast::FromFloat(w)
+                    .cast(Expr::Helper(Helper::Rint, vec![lane]), Ty::from_bits(bits));
                 self.write_op0(instr, v);
             }
             Mnemonic::Cvtss2sd | Mnemonic::Cvtsd2ss if instr.op_count() == 2 => {
                 let ty = scalar_ty(mn);
                 let from = if ty == Ty::F64 { Ty::F32 } else { Ty::F64 };
                 let upper = self.val(instr, 0);
-                let v = Expr::Cast(Box::new(self.float_source(instr, 1, from)), ty);
+                let v = FloatCast::Resize.cast(self.float_source(instr, 1, from), ty);
                 self.write_scalar_lane(instr, v, ty, &upper);
             }
             Mnemonic::Vcvtss2sd | Mnemonic::Vcvtsd2ss if instr.op_count() == 3 => {
                 let ty = scalar_ty(mn);
                 let from = if ty == Ty::F64 { Ty::F32 } else { Ty::F64 };
                 let upper = self.val(instr, 1);
-                let v = Expr::Cast(Box::new(self.float_source(instr, 2, from)), ty);
+                let v = FloatCast::Resize.cast(self.float_source(instr, 2, from), ty);
                 self.write_scalar_lane(instr, v, ty, &upper);
             }
             Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Andps | Mnemonic::Andpd
@@ -1896,8 +1883,8 @@ fn widen(e: Expr, bits: u8, signed: bool) -> Expr {
 /// * `e` - The operand as the environment holds it.
 pub(super) fn widen64(e: Expr) -> Expr {
     match &e {
-        Expr::Deref(_, ty) | Expr::Cast(_, ty) | Expr::Bitcast(_, ty) if ty.bits() == 32 => {
-            Expr::Cast(Box::new(e), Ty::U64)
+        Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) if ty.bits() == 32 => {
+            IntCast::Zext.cast(e, Ty::U64)
         }
         _ => e,
     }

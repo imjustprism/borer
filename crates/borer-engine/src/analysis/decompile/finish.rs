@@ -228,7 +228,6 @@ pub(super) fn polish_skipping(
         stack_arrays(&filled_regions(t, word))
     });
     let text = skip.apply(Pass::CallablePointers, text, |t| callable_pointers(t, word));
-    let text = skip.apply(Pass::FloatBitReads, text, float_bit_reads);
     let text = skip.apply(Pass::FloatBitCopies, text, float_bit_copies);
     let text = skip.apply(Pass::RefoldJumps, text, refold_jumps);
     skip.apply(Pass::SpellFloatRelations, text, spell_float_relations)
@@ -927,16 +926,19 @@ pub(super) fn normalize_temps(text: &str) -> String {
     out
 }
 
-/// Tells whether a declared return type comes back in `xmm0`.
+/// Tells whether a declared return type comes back in `xmm0`: a float by
+/// the type library's reading, its SDK names (`DOUBLE`, `DATE`) included,
+/// or a `long double`.
 ///
 /// # Arguments
 ///
 /// * `ret` - The declared return type.
 pub(super) fn float_return(ret: &str) -> bool {
-    matches!(
-        ret.trim_start_matches("const ").trim(),
-        "float" | "double" | "long double"
-    )
+    ret.trim_start_matches("const ").trim() == "long double"
+        || matches!(
+            crate::analysis::typelib::pass_of(ret, 64, BinaryFormat::Pe),
+            Some(crate::analysis::typelib::Pass::Float(_))
+        )
 }
 
 /// The bits type of a scalar float type the text names, `float` or

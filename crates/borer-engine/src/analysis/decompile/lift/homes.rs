@@ -9,9 +9,12 @@ use super::*;
 const GPR: i64 = 8;
 
 /// What one instruction does with the home slots of the argument registers.
-pub(super) enum Home {
+pub(in crate::analysis::decompile) enum Home {
     /// Stores an argument register into its own home slot.
     Spill,
+    /// Stores another register into an argument's home slot: `xmm0` for a
+    /// float argument parked to be read back as bits.
+    Park,
     /// Loads an argument's home slot back into a register.
     Load(Register),
     /// Takes the address of a home slot: `va_start`.
@@ -36,7 +39,8 @@ pub(super) enum Home {
 /// its own frame, eight bytes apiece in register order, and the vector
 /// ones (`xmm0` to `xmm7`, sixteen bytes apiece) after them behind a `test
 /// al, al`, since `al` counts the vector registers its caller filled.
-pub(super) struct Homes {
+#[derive(Clone)]
+pub(in crate::analysis::decompile) struct Homes {
     /// Whether the convention has home slots at all.
     pub(super) active: bool,
     /// Whether the convention has a register save area instead (System V
@@ -79,7 +83,7 @@ impl Homes {
     ///
     /// * `bitness` - 32 or 64.
     /// * `conv` - The callee's convention.
-    pub(super) fn new(bitness: u32, conv: &Conv) -> Homes {
+    pub(in crate::analysis::decompile) fn new(bitness: u32, conv: &Conv) -> Homes {
         Homes {
             active: bitness == 64 && conv.shadow > 0,
             save_area: bitness == 64 && conv.float_seq,
@@ -107,7 +111,11 @@ impl Homes {
     /// # Returns
     ///
     /// What it did with a home slot, if anything.
-    pub(super) fn step(&mut self, i: &Instruction, bitness: u32) -> Option<Home> {
+    pub(in crate::analysis::decompile) fn step(
+        &mut self,
+        i: &Instruction,
+        bitness: u32,
+    ) -> Option<Home> {
         if self.save_area {
             self.save(i, bitness);
         } else if !self.active {
@@ -146,9 +154,9 @@ impl Homes {
             if let Some(k) = slot_of(self, i) {
                 let r = i.op1_register().full_register();
                 self.stored.insert(k, r);
-                if r == self.args[k] {
-                    out = Some(Home::Spill);
-                }
+                out = (r == self.args[k])
+                    .then_some(Home::Spill)
+                    .or(Some(Home::Park));
             }
         } else if is_mov && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Memory {
             if let Some(k) = slot_of(self, i) {
@@ -207,6 +215,61 @@ impl Homes {
             self.rbp = alias_of(i);
         }
         out
+    }
+
+    /// Tells whether an instruction only saves a register to the stack:
+    /// whatever the register holds, value or not, the save reads it.
+    ///
+    /// A save stores the register into an argument's home slot, as
+    /// [`Homes::step`] read it, or stores a whole vector register
+    /// (`movdqa [rsp+20h], xmm0`) into the frame. A scalar store is a value
+    /// (`movsd [rsp+20h], xmm0` passing a stack argument), and so is any
+    /// store into the frame below the entry stack pointer that is no home
+    /// slot (`mov [rsp+20h], ecx`).
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The instruction, already stepped.
+    /// * `home` - What [`Homes::step`] made of it.
+    /// * `r` - The register read, canonical.
+    /// * `bitness` - 32 or 64.
+    pub(in crate::analysis::decompile) fn saves(
+        &self,
+        i: &Instruction,
+        home: Option<&Home>,
+        r: Register,
+        bitness: u32,
+    ) -> bool {
+        let stores = i.op0_kind() == OpKind::Memory
+            && i.op1_kind() == OpKind::Register
+            && canon(i.op1_register(), bitness) == r;
+        let whole = matches!(
+            i.mnemonic(),
+            Mnemonic::Movaps
+                | Mnemonic::Movups
+                | Mnemonic::Movdqa
+                | Mnemonic::Movdqu
+                | Mnemonic::Vmovaps
+                | Mnemonic::Vmovups
+                | Mnemonic::Vmovdqa
+                | Mnemonic::Vmovdqu
+                | Mnemonic::Movapd
+                | Mnemonic::Movupd
+                | Mnemonic::Vmovapd
+                | Mnemonic::Vmovupd
+                | Mnemonic::Vmovdqa32
+                | Mnemonic::Vmovdqa64
+                | Mnemonic::Vmovdqu8
+                | Mnemonic::Vmovdqu16
+                | Mnemonic::Vmovdqu32
+                | Mnemonic::Vmovdqu64
+        ) && i.memory_index() == Register::None
+            && base_below_of(self.below, self.rax, self.rbp, i.memory_base()).is_some();
+        stores
+            && match home {
+                Some(Home::Spill | Home::Park) => true,
+                Some(Home::Load(_) | Home::VaStart) | None => whole,
+            }
     }
 
     /// The fixed argument count when the function is variadic: it took the

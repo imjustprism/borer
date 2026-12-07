@@ -67,7 +67,7 @@ impl Site {
         match self {
             Self::Slot(_)
             | Self::Pass(
-                Pass::FloatLanes | Pass::LaneLocals | Pass::FloatBitReads | Pass::FloatBitCopies,
+                Pass::FloatLanes | Pass::LaneLocals | Pass::FloatParamBits | Pass::FloatBitCopies,
             ) => Kind::TypeConflict,
             Self::Pass(Pass::ApplyLayouts | Pass::NameFields | Pass::NameOwnFields) => {
                 Kind::StructScalars

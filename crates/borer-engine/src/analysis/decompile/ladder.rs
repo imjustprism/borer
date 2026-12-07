@@ -338,7 +338,7 @@ fn try_guarded_switch<L: Lifter>(
     let dispatch = run_block(ctx, st, d);
     let idx = dispatch.switch_idx.filter(|_| dispatch.lines.is_empty())?;
     let bare = |mut e: &Expr| {
-        while let Expr::Sext(x, _) | Expr::Cast(x, _) = e {
+        while let Expr::Sext(x, _) | Expr::Cast(x, ..) = e {
             e = x;
         }
         e.clone()

@@ -1350,12 +1350,9 @@ fn operand(e: &Expr, want: Vt, n: &Names<'_>) -> String {
             e.render(n)
         }
         Expr::Var(Key::Reg(r)) if want.whole && r.is_xmm() => e.render(n),
-        Expr::Cast(x, ty @ (Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64)) => {
-            let x = match **x {
-                Expr::Var(_) | Expr::Deref(..) => x.render(n),
-                _ => format!("({})", x.render(n)),
-            };
-            format!("({word})({}){x}", ty.name())
+        Expr::Cast(_, Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64, _) => {
+            let to = if want.whole { Ty::U128 } else { Ty::U64 };
+            format!("({word}){}", super::expr_render::operand(e, to, n, true))
         }
         _ => match float_elem(e) {
             Some(elem) => {
@@ -1375,7 +1372,7 @@ fn operand(e: &Expr, want: Vt, n: &Names<'_>) -> String {
                     | Expr::Bitcast(..)
             ) =>
             {
-                format!("({word}){}", e.render(n))
+                format!("({word}){}", super::expr_render::bits_of(e, n).render(n))
             }
             None => format!("({word})({})", e.render(n)),
         },
@@ -1391,11 +1388,11 @@ fn operand(e: &Expr, want: Vt, n: &Names<'_>) -> String {
 fn float_elem(e: &Expr) -> Option<Elem> {
     match e {
         Expr::Deref(_, Ty::F32)
-        | Expr::Cast(_, Ty::F32)
+        | Expr::Cast(_, Ty::F32, _)
         | Expr::Bitcast(_, Ty::F32)
         | Expr::FConst(_, Ty::F32) => Some(Elem::F32),
         Expr::Deref(_, Ty::F64)
-        | Expr::Cast(_, Ty::F64)
+        | Expr::Cast(_, Ty::F64, _)
         | Expr::Bitcast(_, Ty::F64)
         | Expr::FConst(_, Ty::F64) => Some(Elem::F64),
         Expr::Bin(op, l, r) if op.is_float() => float_elem(l).or_else(|| float_elem(r)),

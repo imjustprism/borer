@@ -176,7 +176,7 @@ pub(super) fn arm_under(cond: &Cond, holds: bool, arm: Expr) -> Expr {
             Expr::Bin(op, l, r) => Expr::Bin(op, down(l), down(r)),
             Expr::Un(op, e) => Expr::Un(op, down(e)),
             Expr::Sext(e, b) => Expr::Sext(down(e), b),
-            Expr::Cast(e, t) => Expr::Cast(down(e), t),
+            Expr::Cast(e, t, c) => Expr::Cast(down(e), t, c),
             other => other,
         }
     }

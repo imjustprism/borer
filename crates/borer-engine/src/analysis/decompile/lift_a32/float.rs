@@ -8,7 +8,7 @@
 //! `FPSCR`'s flags to a float compare, which `vmrs APSR_nzcv, fpscr`
 //! moves into the flags the conditions read.
 
-use super::super::expr::{Expr, Flags, Key, Op, Ty, UnOp, fold, unary};
+use super::super::expr::{Expr, Flags, FloatCast, Key, Op, Sign, Ty, UnOp, fold, mask, unary};
 use super::super::helper::Helper;
 use super::super::lift_a64::mem::{as_integer_bits, bear_width, float_width, put_at};
 use super::super::round_to_int::RoundToInt;
@@ -235,15 +235,15 @@ impl Lift<'_, '_> {
                 let x = self.float(i, vm);
                 let v = match cvt {
                     Cvt::SingleToDouble | Cvt::DoubleToSingle => {
-                        Expr::Cast(Box::new(as_float(x, ty(vm))), ty(vd))
+                        FloatCast::Resize.cast(as_float(x, ty(vm)), ty(vd))
                     }
                     Cvt::SignedToFloat => {
                         let raw = integer(self.get(i, vm));
-                        Expr::Cast(Box::new(Expr::Sext(Box::new(raw), 32)), ty(vd))
+                        FloatCast::FromInt(Sign::Signed).cast(Expr::Sext(Box::new(raw), 32), ty(vd))
                     }
                     Cvt::UnsignedToFloat => {
                         let raw = integer(self.get(i, vm));
-                        Expr::Cast(Box::new(super::super::expr::mask(raw, 0xffff_ffff)), ty(vd))
+                        FloatCast::FromInt(Sign::Unsigned).cast(mask(raw, 0xffff_ffff), ty(vd))
                     }
                     Cvt::FloatToSigned | Cvt::FloatToUnsigned => {
                         let round = RoundToInt::new(cvt == Cvt::FloatToSigned, 32)?;

@@ -28,7 +28,8 @@ pub(in crate::analysis::decompile) use locals::refine_locals;
 /// keeps its type and loses the casts and masks that agree with it
 /// ([`narrow_type`]), a stack of them (`(int32_t)(int64_t)(int8_t)a3`) too, and so does one the debug information names
 /// (`int total_stored`) when the type is a signed one, whose casts are
-/// all it drops. One the declared calls it is passed to agree is a pointer
+/// all it drops. One left the 64-bit word loses its `(uint64_t)` casts,
+/// which name the type it has. One the declared calls it is passed to agree is a pointer
 /// to a named type is that ([`api_pointer`]): `strlen(a1)` makes a word
 /// or a byte pointer a `char *`. An operand whose format, or the
 /// `gettext` call that format was assigned from, reads as a string is
@@ -132,6 +133,7 @@ pub(in crate::analysis::decompile) fn type_parameters(
         } else if let Some(found) = inferred {
             found
         } else {
+            drop_word_casts(&mut lines, &param, word);
             continue;
         };
         let Some((casts, mask)) = narrow_type(ty) else {
@@ -431,6 +433,26 @@ fn offset_mask_width(head: &str, tail: &str) -> Option<u8> {
     let (k, after) = rest.split_once(')')?;
     parse_const(k)?;
     mask_width(after)
+}
+
+/// Drops the casts of a parameter left the 64-bit word to that word, which
+/// is the type it has; a 32-bit word's parameter keeps them.
+///
+/// # Arguments
+///
+/// * `lines` - The function, header lines included.
+/// * `param` - The parameter.
+/// * `word` - The machine word's type.
+fn drop_word_casts(lines: &mut [String], param: &str, word: &str) {
+    if word != "uint64_t" {
+        return;
+    }
+    for line in lines
+        .iter_mut()
+        .filter(|l| !l.starts_with("//") && l.contains("(uint64_t)"))
+    {
+        *line = strip_casts(line, param, &["(uint64_t)"], None, true);
+    }
 }
 
 /// The narrow integer cast the text ends with, as [`inferred_type`] spells

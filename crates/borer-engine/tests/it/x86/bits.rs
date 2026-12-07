@@ -365,30 +365,220 @@ fn a_64_bit_mulx_widens_dword_loads() {
     );
 }
 
-/// A 64-bit shift of a zero-extended dword load shifts it as an unsigned
-/// value: left past bit 63 without a signed overflow, right logically.
+/// A 64-bit left shift of a zero-extended dword load shifts it as an
+/// unsigned value, past bit 63 without a signed overflow.
 #[test]
-fn a_widened_dword_shifts_unsigned() {
-    let left = dc64(&[
+fn a_widened_dword_shifts_left_unsigned() {
+    let text = dc64(&[
         0x8b, 0x0f, // ASM: mov ecx, [rdi]
         0x48, 0xc1, 0xe1, 0x28, // ASM: shl rcx, 40
         0x48, 0x89, 0xc8, // ASM: mov rax, rcx
         0xc3, // ASM: ret
     ]);
-    let right = dc64(&[
-        0x8b, 0x0f, // ASM: mov ecx, [rdi]
-        0x48, 0xc1, 0xe9, 0x04, // ASM: shr rcx, 4
-        0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+    assert!(
+        text.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi << 40;\n"),
+        "{text}"
+    );
+}
+
+/// A float truncated to an integer is the signed conversion the machine
+/// makes, whatever holds the float: a parameter in the first or second
+/// register, at either width, or rounded first.
+#[test]
+fn a_float_parameter_converts_to_a_signed_integer() {
+    let cases: [(&[u8], &str); 4] = [
+        (&[0xf3, 0x0f, 0x2c, 0xc0], "(int32_t)a1"), // ASM: cvttss2si eax, xmm0
+        (&[0xf2, 0x48, 0x0f, 0x2c, 0xc0], "(int64_t)a1"), // ASM: cvttsd2si rax, xmm0
+        (&[0xf2, 0x0f, 0x2c, 0xc1], "(int32_t)a2"), // ASM: cvttsd2si eax, xmm1
+        (&[0xf3, 0x0f, 0x2d, 0xc0], "(int32_t)rint(a1)"), // ASM: cvtss2si eax, xmm0
+    ];
+    for (code, want) in cases {
+        let text = dc64(&[code, &[0xc3]].concat()); // ASM: ret
+        assert!(text.ends_with(&format!("\nreturn {want};\n")), "{text}");
+    }
+}
+
+/// A compare of a float truncated to an integer keeps the machine's
+/// signedness: `setb` compares the conversion unsigned, `setl` signed.
+#[test]
+fn a_float_conversion_compares_with_the_machines_signedness() {
+    let compare = |setcc: u8| {
+        dc64(&[
+            0xf3, 0x0f, 0x2c, 0xc0, // ASM: cvttss2si eax, xmm0
+            0x83, 0xf8, 0x05, // ASM: cmp eax, 5
+            0x0f, setcc, 0xc0, // ASM: setb al / setl al
+            0xc3, // ASM: ret
+        ])
+    };
+    let below = compare(0x92);
+    let less = compare(0x9c);
+    assert!(
+        below.ends_with("\nreturn (uint32_t)(int32_t)a1 < 5;\n"),
+        "{below}"
+    );
+    assert!(less.ends_with("\nreturn (int32_t)a1 < 5;\n"), "{less}");
+    let wide = dc64(&[
+        0xf2, 0x48, 0x0f, 0x2c, 0xc0, // ASM: cvttsd2si rax, xmm0
+        0x48, 0x83, 0xf8, 0x05, // ASM: cmp rax, 5
+        0x0f, 0x92, 0xc0, // ASM: setb al
         0xc3, // ASM: ret
     ]);
     assert!(
-        left.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi << 40;\n"),
-        "{left}"
+        wide.ends_with("\nreturn (uint64_t)(int64_t)a1 < 5;\n"),
+        "{wide}"
     );
+}
+
+/// An operator whose C result depends on the sign reads a float truncated
+/// to an integer as the machine's unsigned bits.
+///
+/// `shr` and `div` are unsigned, and `bswap` of an `int32_t` is an
+/// `int32_t` a later `>>` would shift in sign bits. A 64-bit difference
+/// of the zero-extended conversion is computed at 64 bits, where C's
+/// `unsigned int` one would wrap at 2^32. The parameter stays the float
+/// the cast converts, not its bits.
+#[test]
+fn an_operator_reads_a_float_conversion_unsigned() {
+    let cases: [(&[u8], &str); 4] = [
+        (
+            &[
+                0xf2, 0x48, 0x0f, 0x2c, 0xc0, // ASM: cvttsd2si rax, xmm0
+                0x48, 0xc1, 0xe8, 0x03, // ASM: shr rax, 3
+            ],
+            "(uint64_t)(int64_t)a1 >> 3",
+        ),
+        (
+            &[
+                0xf3, 0x0f, 0x2c, 0xc0, // ASM: cvttss2si eax, xmm0
+                0x0f, 0xc8, // ASM: bswap eax
+                0xc1, 0xe8, 0x03, // ASM: shr eax, 3
+            ],
+            "bswap((uint32_t)(int32_t)a1) >> 3",
+        ),
+        (
+            &[
+                0xf3, 0x0f, 0x2c, 0xc8, // ASM: cvttss2si ecx, xmm0
+                0x48, 0x83, 0xe9, 0x05, // ASM: sub rcx, 5
+                0x48, 0x89, 0xc8, // ASM: mov rax, rcx
+            ],
+            "(uint64_t)((int32_t)a1 & 0xffffffff) - 5",
+        ),
+        (
+            &[
+                0xf3, 0x0f, 0x2c, 0xc0, // ASM: cvttss2si eax, xmm0
+                0x31, 0xd2, // ASM: xor edx, edx
+                0xb9, 0x07, 0x00, 0x00, 0x00, // ASM: mov ecx, 7
+                0xf7, 0xf1, // ASM: div ecx
+            ],
+            "(uint64_t)((int32_t)a1 & 0xffffffff) / 7",
+        ),
+    ];
+    for (code, want) in cases {
+        let text = dc64(&[code, &[0xc3]].concat()); // ASM: ret
+        assert!(text.ends_with(&format!("\nreturn {want};\n")), "{text}");
+    }
+}
+
+/// A sum of two zero-extended dword loads shifts right and divides as the
+/// unsigned 64-bit value the machine computes.
+#[test]
+fn a_widened_dword_sum_shifts_and_divides_unsigned() {
+    let sum: &[u8] = &[
+        0x8b, 0x07, // ASM: mov eax, [rdi]
+        0x8b, 0x0e, // ASM: mov ecx, [rsi]
+        0x48, 0x01, 0xc8, // ASM: add rax, rcx
+    ];
+    let cases: [(&[u8], &str); 2] = [
+        (
+            &[0x48, 0xd1, 0xe8], // ASM: shr rax, 1
+            "((uint64_t)*(uint32_t*)rdi + (uint64_t)*(uint32_t*)rsi) >> 1",
+        ),
+        (
+            &[
+                0xb9, 0x03, 0x00, 0x00, 0x00, // ASM: mov ecx, 3
+                0x31, 0xd2, // ASM: xor edx, edx
+                0x48, 0xf7, 0xf1, // ASM: div rcx
+            ],
+            "((uint64_t)*(uint32_t*)rdi + (uint64_t)*(uint32_t*)rsi) / 3",
+        ),
+    ];
+    for (tail, want) in cases {
+        let text = dc64(&[sum, tail, &[0xc3]].concat()); // ASM: ret
+        assert!(text.ends_with(&format!("\nreturn {want};\n")), "{text}");
+    }
+}
+
+/// `cvtsi2sd` of a constant past `INT_MAX`, which C reads unsigned in hex,
+/// casts it to the signed type first, and the check agrees with the
+/// machine.
+#[test]
+fn a_signed_conversion_of_a_constant_agrees() {
+    let code = [
+        0x48, 0xb8, 0, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, // ASM: mov rax, 0xfffffffe00000000
+        0xf2, 0x48, 0x0f, 0x2a, 0xc0, // ASM: cvtsi2sd xmm0, rax
+        0xc3, // ASM: ret
+    ];
+    let text = dc64(&code);
     assert!(
-        right.ends_with("\nreturn (uint64_t)*(uint32_t*)rdi >> 4;\n"),
-        "{right}"
+        text.ends_with("\nreturn (double)(int64_t)0xfffffffe00000000;\n"),
+        "{text}"
     );
+    agrees_with_the_emulator_64(&code);
+}
+
+/// On x86-32 `cvtsi2sd` of a negative dword constant converts it signed.
+#[test]
+fn a_signed_conversion_of_a_dword_constant_agrees() {
+    let code = [
+        0xb8, 0x60, 0x79, 0xfe, 0xff, // ASM: mov eax, 0xfffe7960
+        0xf2, 0x0f, 0x2a, 0xc0, // ASM: cvtsi2sd xmm0, eax
+        0x8b, 0x4c, 0x24, 0x04, // ASM: mov ecx, [esp+4]
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [ecx], xmm0
+        0xc3, // ASM: ret
+    ];
+    let text = dc(&code);
+    assert!(
+        text.contains("*(double*)a1 = (double)(int64_t)0xfffffffffffe7960;"),
+        "{text}"
+    );
+    agrees_with_the_emulator(&code);
+}
+
+/// A 64-bit difference of a zero-extended dword load is a 64-bit one: C's
+/// `unsigned int` difference would wrap at 2^32.
+#[test]
+fn a_stored_difference_of_a_dword_load_widens_it() {
+    let code = [
+        0x8b, 0x07, // ASM: mov eax, [rdi]
+        0x48, 0x8d, 0x40, 0xfb, // ASM: lea rax, [rax-5]
+        0x48, 0x89, 0x06, // ASM: mov [rsi], rax
+        0xc3, // ASM: ret
+    ];
+    let text = dc64(&code);
+    assert!(
+        text.contains("*(uint64_t*)rsi = (uint64_t)*(uint32_t*)rdi - 5;"),
+        "{text}"
+    );
+    agrees_with_the_emulator_64(&code);
+}
+
+/// A truncated float put in a vector lane zero-extends from its 64 bits
+/// through `uint64_t`, as every other cast operand does.
+#[test]
+fn a_truncated_float_in_a_lane_zero_extends() {
+    let code = [
+        0xf2, 0x48, 0x0f, 0x2c, 0xc0, // ASM: cvttsd2si rax, xmm0
+        0x66, 0x48, 0x0f, 0x6e, 0xc8, // ASM: movq xmm1, rax
+        0x66, 0x0f, 0xd4, 0xca, // ASM: paddq xmm1, xmm2
+        0xf3, 0x0f, 0x7f, 0x0f, // ASM: movdqu [rdi], xmm1
+        0xc3, // ASM: ret
+    ];
+    let text = dc64(&code);
+    assert!(
+        text.contains("(uint128_t)(uint64_t)(int64_t)a1 +"),
+        "{text}"
+    );
+    agrees_with_the_emulator_64(&code);
 }
 
 /// A 64-bit sum or difference of two zero-extended dword loads is an
@@ -445,5 +635,145 @@ fn a_widened_difference_compares_with_the_machines_signedness() {
             "\nreturn (int64_t)((uint64_t)*(uint32_t*)rdi - (uint64_t)*(uint32_t*)rsi) < 5;\n"
         ),
         "{less}"
+    );
+}
+
+/// `cvtsi2sd` of a 64-bit register converts all 64 bits: a dword
+/// constant past `INT_MAX` there is positive, and its text casts it to
+/// `int64_t`, not to the `int32_t` it would be negative in.
+#[test]
+fn a_qword_conversion_of_a_dword_constant_is_positive() {
+    let code = [
+        0xb8, 0x00, 0x00, 0x00, 0x80, // ASM: mov eax, 0x80000000
+        0xf2, 0x48, 0x0f, 0x2a, 0xc0, // ASM: cvtsi2sd xmm0, rax
+        0xc3, // ASM: ret
+    ];
+    let text = dc64(&code);
+    assert!(
+        text.contains("return (double)(int64_t)0x80000000;"),
+        "{text}"
+    );
+    agrees_with_the_emulator_64(&code);
+}
+
+/// `fild qword` converts the 64-bit integer it loads as a signed one.
+#[test]
+fn a_qword_integer_load_converts_signed() {
+    let code = [
+        0xdf, 0x29, // ASM: fild qword [rcx]
+        0xdd, 0x1a, // ASM: fstp qword [rdx]
+        0xc3, // ASM: ret
+    ];
+    let text = dc64(&code);
+    assert!(
+        text.contains("*(double*)a2 = (double)(int64_t)*(uint64_t*)a1;"),
+        "{text}"
+    );
+    agrees_with_the_emulator_64(&code);
+}
+
+/// A float parameter moved into a general register is its bits under a
+/// shift, and its truncation is the number converted.
+///
+/// `movd eax, xmm0; sar eax, 23` shifts the encoding; `cvttss2si eax,
+/// xmm0; sar eax, 3` shifts the integer the float truncates to. A
+/// `double` passed on the stack and loaded as an integer is its bits too.
+#[test]
+fn a_float_parameter_shifts_its_bits_unless_converted() {
+    let bits = dc64(&[
+        0x66, 0x0f, 0x7e, 0xc0, // ASM: movd eax, xmm0
+        0xc1, 0xf8, 0x17, // ASM: sar eax, 23
+        0xc3, // ASM: ret
+    ]);
+    assert!(bits.contains("(int32_t)*(uint32_t*)&a1 >> 23;"), "{bits}");
+    let number = dc64(&[
+        0xf3, 0x0f, 0x2c, 0xc0, // ASM: cvttss2si eax, xmm0
+        0xc1, 0xf8, 0x03, // ASM: sar eax, 3
+        0xc3, // ASM: ret
+    ]);
+    assert!(number.contains("(int32_t)a1 >> 3;"), "{number}");
+    assert!(!number.contains("&a1"), "{number}");
+    let stacked = dc64(&[
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0, [rsp+0x28]
+        0x48, 0x8b, 0x44, 0x24, 0x28, // ASM: mov rax, [rsp+0x28]
+        0x48, 0xc1, 0xe8, 0x20, // ASM: shr rax, 32
+        0xc3, // ASM: ret
+    ]);
+    assert!(
+        stacked.contains("return *(uint64_t*)&a5 >> 32;"),
+        "{stacked}"
+    );
+}
+
+/// A shift of a promoted word into bit 31 stored as a dword computes in
+/// `unsigned int`: C's `int` shift there is undefined.
+#[test]
+fn a_narrow_shift_into_the_sign_bit_is_unsigned() {
+    let code = [
+        0x0f, 0xb7, 0x07, // ASM: movzx eax, word [rdi]
+        0xc1, 0xe0, 0x10, // ASM: shl eax, 16
+        0x89, 0x06, // ASM: mov [rsi], eax
+        0xc3, // ASM: ret
+    ];
+    let text = dc64(&code);
+    assert!(
+        text.contains("*(uint32_t*)rsi = (uint32_t)*(uint16_t*)rdi << 16;"),
+        "{text}"
+    );
+    agrees_with_the_emulator_64(&code);
+}
+
+/// A 32-bit sum returned from a 64-bit function zero-extends, so its text
+/// is the `unsigned int` sum, while the other path's 64-bit sum stays
+/// 64 bits.
+#[test]
+fn a_returned_dword_sum_wraps_at_32_bits() {
+    let text = dc64(&[
+        0x85, 0xd2, // ASM: test edx, edx
+        0x74, 0x05, // ASM: je +5
+        0x8b, 0x07, // ASM: mov eax, [rdi]
+        0x03, 0x06, // ASM: add eax, [rsi]
+        0xc3, // ASM: ret
+        0x48, 0x8b, 0x07, // ASM: mov rax, [rdi]
+        0x48, 0x03, 0x06, // ASM: add rax, [rsi]
+        0xc3, // ASM: ret
+    ]);
+    assert!(
+        text.contains("return *(uint32_t*)rdi + *(uint32_t*)rsi;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return *(uint64_t*)rdi + *(uint64_t*)rsi;"),
+        "{text}"
+    );
+}
+
+/// A float parameter moved whole into a general register reads its
+/// width: `movq` reads a `double`'s 64 bits, which the header declares,
+/// and a `movd` single shifted past 32 bits widens before the shift.
+#[test]
+fn a_float_parameter_moved_to_a_general_register_reads_its_width() {
+    let double = dc64(&[
+        0x66, 0x48, 0x0f, 0x7e, 0xc0, // ASM: movq rax, xmm0
+        0x48, 0xc1, 0xe8, 0x3f, // ASM: shr rax, 63
+        0xc3, // ASM: ret
+    ]);
+    assert!(
+        double.contains("// signature: uint64_t sub_401000(double a1)\n"),
+        "{double}"
+    );
+    assert!(double.contains("return *(uint64_t*)&a1 >> 63;"), "{double}");
+    let single = dc64(&[
+        0x66, 0x0f, 0x7e, 0xc0, // ASM: movd eax, xmm0
+        0x48, 0xc1, 0xe0, 0x20, // ASM: shl rax, 32
+        0xc3, // ASM: ret
+    ]);
+    assert!(
+        single.contains("// signature: uint64_t sub_401000(float a1)\n"),
+        "{single}"
+    );
+    assert!(
+        single.contains("return (uint64_t)*(uint32_t*)&a1 << 32;"),
+        "{single}"
     );
 }

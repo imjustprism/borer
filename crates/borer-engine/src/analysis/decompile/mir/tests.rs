@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use super::build::Builder;
 use super::eval::{Inputs, eval};
 use super::{Hole, Inst, MTy};
-use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, Key, Op, Ty};
+use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, FloatCast, Key, Op, Sign, Ty};
 use crate::analysis::decompile::fcmp::FPred;
 use crate::isa::x86::{ConditionCode, Register};
 
@@ -218,7 +218,7 @@ fn a_float_operation_computes_at_its_type() {
         b.body.node(v).map(|n| &n.inst),
         Some(Inst::Undef(Hole::Width))
     ));
-    let cast = Expr::Cast(Box::new(Expr::Sext(Box::new(rax()), 32)), Ty::F64);
+    let cast = FloatCast::FromInt(Sign::Signed).cast(Expr::Sext(Box::new(rax()), 32), Ty::F64);
     assert_eq!(
         run(64, &cast, &mut state(0xffff_fffe, 0)),
         Some((-2f64).to_bits())

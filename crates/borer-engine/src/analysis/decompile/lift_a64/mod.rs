@@ -44,7 +44,9 @@ pub(in crate::analysis::decompile) use shape::{
 
 use super::Ctx;
 use super::abi::a64::callee_saved;
-use super::expr::{Cc, Cond, Expr, Flags, Key, Op, Ty, fold, known_bits, mask, sign_extend};
+use super::expr::{
+    Cc, Cond, Expr, Flags, IntCast, Key, Op, Ty, fold, known_bits, mask, sign_extend,
+};
 use super::lift::{
     BlockFacts, BlockOut, Branch, Callee, EffectKind, Env, Exec, LiveFn, Pass, PhiFn,
 };
@@ -298,7 +300,7 @@ fn low(e: Expr, bits: u16) -> Expr {
 fn low64(e: Expr) -> Expr {
     match e {
         Expr::Var(Key::A64(Reg::V(_))) | Expr::Deref(_, Ty::U128) => {
-            Expr::Cast(Box::new(e), Ty::U64)
+            IntCast::Trunc.cast(e, Ty::U64)
         }
         other => other,
     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::isa::x86::{ConditionCode, Register};
 
-use super::{Cc, Cond, Expr, Flags, Key, Names, Op, Ty};
+use super::{Cc, Cond, Expr, Flags, FloatWidth, IntCast, Key, Names, Op, Ty};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::{Arch, Program, Section};
 
@@ -684,6 +684,22 @@ fn shapes() -> Vec<(Flags, Sets)> {
     ]
 }
 
+/// Builds an empty x86-64 image, a `ret` at its entry.
+fn empty_image() -> Program {
+    let mut bytes = vec![0u8; 0x2000];
+    bytes[0] = 0xc3;
+    Program::raw(
+        bytes,
+        Arch::X86_64,
+        0x40_0000,
+        Some(0x40_1000),
+        vec![
+            Section::mapped(".text", 0x40_1000, 0, 0x1000, false, true),
+            Section::mapped(".rdata", 0x40_2000, 0x1000, 0x1000, false, false),
+        ],
+    )
+}
+
 /// Builds the names a rendering needs, over an empty image.
 ///
 /// # Arguments
@@ -707,6 +723,7 @@ fn names<'a>(p: &'a Program, a: &'a Analysis, o: &'a Overlay) -> Names<'a> {
         word: 8,
         slot_types: Arc::default(),
         global_types: Arc::default(),
+        float_params: Arc::default(),
     }
 }
 
@@ -726,18 +743,7 @@ fn names<'a>(p: &'a Program, a: &'a Analysis, o: &'a Overlay) -> Names<'a> {
 /// inversion is checked here.
 #[test]
 fn a_condition_means_its_flags_and_inverts_to_its_negation() {
-    let mut bytes = vec![0u8; 0x2000];
-    bytes[0] = 0xc3;
-    let p = Program::raw(
-        bytes,
-        Arch::X86_64,
-        0x40_0000,
-        Some(0x40_1000),
-        vec![
-            Section::mapped(".text", 0x40_1000, 0, 0x1000, false, true),
-            Section::mapped(".rdata", 0x40_2000, 0x1000, 0x1000, false, false),
-        ],
-    );
+    let p = empty_image();
     let a = Analysis::compute(&p);
     let o = Overlay::default();
     let n = names(&p, &a, &o);
@@ -953,4 +959,50 @@ fn a_float_predicate_survives_inversion_and_spelling() {
             }
         }
     }
+}
+
+/// A difference of a truncation that a 64-bit compare reads whole widens
+/// its operand first.
+///
+/// The truncation is unsigned, and C computes its difference in
+/// `unsigned int`: with `rdi`'s low half 2, `(uint32_t)rdi - 5` is
+/// `0xfffffffd`, below `0xfffffffe`, where the machine's
+/// `0xfffffffffffffffd` is not.
+#[test]
+fn a_compared_difference_of_a_truncation_widens_it() {
+    let p = empty_image();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let n = names(&p, &a, &o);
+    let low = IntCast::Trunc.cast(Expr::Var(Key::Reg(Register::RDI)), Ty::U32);
+    let less = Expr::Bin(Op::Sub, Box::new(low), Box::new(Expr::Const(5)));
+    let below = Cond {
+        cc: Cc(ConditionCode::b),
+        flags: Flags::Cmp(less, Expr::Const(0xffff_fffe), 64),
+    };
+    assert_eq!(
+        below.render(&n, false),
+        "(uint64_t)(uint32_t)rdi - 5 < 0xfffffffe"
+    );
+}
+
+/// A 64-bit quotient of a float truncated to 32 bits by a signed divisor
+/// divides both unsigned at 64 bits.
+///
+/// The truncation zero-extends through `uint32_t`, and `uint64_t` makes
+/// C's division the machine's.
+#[test]
+fn an_unsigned_quotient_of_a_truncation_is_64_bits_wide() {
+    let p = empty_image();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let n = names(&p, &a, &o);
+    let cut =
+        IntCast::FromFloat(FloatWidth::Double).cast(Expr::Var(Key::Reg(Register::XMM0)), Ty::U32);
+    let divisor = Expr::Sext(Box::new(Expr::Var(Key::Reg(Register::RSI))), 32);
+    let quotient = Expr::Bin(Op::Div, Box::new(cut), Box::new(divisor));
+    assert_eq!(
+        quotient.render(&n),
+        "(uint64_t)(uint32_t)(int32_t)xmm0 / (int64_t)(int32_t)rsi"
+    );
 }

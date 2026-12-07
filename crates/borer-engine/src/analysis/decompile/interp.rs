@@ -42,7 +42,7 @@ use crate::isa::x86::Register;
 use super::ctext::{
     Ast, Base, Bin, CTy, Tok, Un, closing, expression, float_bits, float_of, split_top, tokens,
 };
-use super::expr::{Expr, Op, TEB_FIELDS, Ty, UnOp, abs_bits, fold, unary};
+use super::expr::{Expr, Op, Sign, TEB_FIELDS, Ty, UnOp, abs_bits, fold, unary};
 use super::floats::integer_to_float;
 use super::helper::{Helper, Operands, Yields, defines};
 use super::line::is_param_name;
@@ -1848,7 +1848,7 @@ impl Running<'_, '_> {
                 };
                 let dest = if tb == 32 { Ty::F32 } else { Ty::F64 };
                 Val {
-                    bits: integer_to_float(wide, v.ty.signed(), dest),
+                    bits: integer_to_float(wide, Sign::of(v.ty.signed()), dest),
                     ty: to,
                 }
             }

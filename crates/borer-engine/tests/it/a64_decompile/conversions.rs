@@ -1119,10 +1119,7 @@ fn arm64_interleaves_narrowings_and_conversions_are_c() {
 fn a_one_bit_sign_extension_is_no_byte_cast() {
     // ASM: sbfx x0, x0, #0, #1 / ret
     let (p, a, text) = decompiled_words(&[0x9340_0000, 0xd65f_03c0]);
-    assert!(
-        text.contains("((int64_t)((uint64_t)a1 << 63) >> 63)"),
-        "{text}"
-    );
+    assert!(text.contains("((int64_t)(a1 << 63) >> 63)"), "{text}");
     assert!(!text.contains("int8_t"), "{text}");
     let entry = p.entry.expect("entry");
     for seed in 1..=8 {
@@ -1132,5 +1129,220 @@ fn a_one_bit_sign_extension_is_no_byte_cast() {
             "seed {seed}: {text}\n{}",
             verify_tsv(&v)
         );
+    }
+}
+
+/// `ucvtf` of a negative integer converts its bits as an unsigned one.
+///
+/// The constant `-1`, a sign-extended `int32_t` and a select of `-1` all
+/// cast to `uint64_t` first: C would convert the negative number, where
+/// the machine's conversion is near 1.8e19.
+#[test]
+fn an_unsigned_conversion_of_a_negative_integer_is_unsigned() {
+    let cases: [(&[u32], &str); 3] = [
+        (
+            &[
+                0x9280_0000, // ASM: movn x0, #0
+                0x9e63_0000, // ASM: ucvtf d0, x0
+                0xd65f_03c0, // ASM: ret
+            ],
+            "return (double)(uint64_t)-1;",
+        ),
+        (
+            &[
+                0x9340_7c08, // ASM: sxtw x8, w0
+                0x9e63_0100, // ASM: ucvtf d0, x8
+                0xfd00_0020, // ASM: str d0, [x1]
+                0xd65f_03c0, // ASM: ret
+            ],
+            "*(double*)a2 = (double)(uint64_t)a1;",
+        ),
+        (
+            &[
+                0x7100_001f, // ASM: cmp w0, #0
+                0xda9f_13e8, // ASM: csetm x8, eq
+                0x9e63_0100, // ASM: ucvtf d0, x8
+                0xd65f_03c0, // ASM: ret
+            ],
+            "return (double)(uint64_t)(a1 != 0 ? 0 : -1);",
+        ),
+    ];
+    for (words, want) in cases {
+        let (_, _, text) = decompiled_words(words);
+        assert!(text.contains(want), "{text}");
+        agrees(words);
+    }
+}
+
+/// A 64-bit difference of a zero-extended word load is a 64-bit one: C's
+/// `unsigned int` difference would wrap at 2^32.
+#[test]
+fn a_stored_difference_of_a_word_load_widens_it() {
+    let words = [
+        0xb940_0001, // ASM: ldr w1, [x0]
+        0xd100_1421, // ASM: sub x1, x1, #5
+        0xf900_0041, // ASM: str x1, [x2]
+        0xd65f_03c0, // ASM: ret
+    ];
+    let (_, _, text) = decompiled_words(&words);
+    assert!(
+        text.contains("*(uint64_t*)a3 = (uint64_t)*(uint32_t*)a1 - 5;"),
+        "{text}"
+    );
+    agrees(&words);
+}
+
+/// `scvtf d0, x0` of a zero-extended word load converts the 64-bit
+/// register: the word is never negative there.
+#[test]
+fn a_signed_conversion_of_a_word_load_reads_64_bits() {
+    let words = [
+        0xb940_0020, // ASM: ldr w0, [x1]
+        0x9e62_0000, // ASM: scvtf d0, x0
+        0xd65f_03c0, // ASM: ret
+    ];
+    let (_, _, text) = decompiled_words(&words);
+    assert!(
+        text.contains("return (double)(int64_t)*(uint32_t*)a2;"),
+        "{text}"
+    );
+    agrees(&words);
+}
+
+/// A float parameter an integer operation reads is its bits.
+///
+/// So it is under a shift (`fmov w8, s0; asr w0, w8, #23`, `fmov x8, d0;
+/// asr x0, x8, #63` and `fmov x8, d0; lsr x0, x8, #63` after a float use
+/// of `d0`), and in the sign flip and magnitude of a parameter stored.
+#[test]
+fn a_moved_float_parameter_shifts_its_bits() {
+    let cases: [(&[u32], &str, &str); 5] = [
+        (
+            &[
+                0x1e61_4000, // ASM: fneg d0, d0
+                0xfd00_0000, // ASM: str d0, [x0]
+                0xd65f_03c0, // ASM: ret
+            ],
+            "void sub_401000(uint64_t *a1, double a2)",
+            "*(uint64_t*)a1 = *(uint64_t*)&a2 ^ 0x8000000000000000;",
+        ),
+        (
+            &[
+                0x1e20_c000, // ASM: fabs s0, s0
+                0xbd00_0000, // ASM: str s0, [x0]
+                0xd65f_03c0, // ASM: ret
+            ],
+            "void sub_401000(uint32_t *a1, float a2)",
+            "*(uint32_t*)a1 = *(uint32_t*)&a2 & 0x7fffffff;",
+        ),
+        (
+            &[
+                0x1e26_0008, // ASM: fmov w8, s0
+                0x1317_7d00, // ASM: asr w0, w8, #23
+                0xd65f_03c0, // ASM: ret
+            ],
+            "uint32_t sub_401000(float a1)",
+            "return (int64_t)(int32_t)*(uint32_t*)&a1 >> 23;",
+        ),
+        (
+            &[
+                0x9e66_0008, // ASM: fmov x8, d0
+                0x937f_fd00, // ASM: asr x0, x8, #63
+                0xd65f_03c0, // ASM: ret
+            ],
+            "uint64_t sub_401000(double a1)",
+            "return (int64_t)*(uint64_t*)&a1 >> 63;",
+        ),
+        (
+            &[
+                0x1e60_2801, // ASM: fadd d1, d0, d0
+                0xfd00_0001, // ASM: str d1, [x0]
+                0x9e66_0008, // ASM: fmov x8, d0
+                0xd37f_fd00, // ASM: lsr x0, x8, #63
+                0xd65f_03c0, // ASM: ret
+            ],
+            "uint64_t sub_401000(uint64_t *a1, double a2)",
+            "return *(uint64_t*)&a2 >> 63;",
+        ),
+    ];
+    reads_as(&cases);
+}
+
+/// A float parameter copied between `v` registers reads as its bits.
+///
+/// A move into a general register reads the width it moves, which also
+/// types the parameter, and a single's bits widen before an operation
+/// that carries past 32 bits.
+#[test]
+fn a_float_parameter_copied_then_moved_reads_its_bits() {
+    let cases: [(&[u32], &str, &str); 5] = [
+        (
+            &[
+                0x1e26_0008, // ASM: fmov w8, s0
+                0xd360_7d00, // ASM: lsl x0, x8, #32
+                0xd65f_03c0, // ASM: ret
+            ],
+            "uint64_t sub_401000(float a1)",
+            "return (uint64_t)*(uint32_t*)&a1 << 32;",
+        ),
+        (
+            &[
+                0x1e26_0008, // ASM: fmov w8, s0
+                0x1e26_0029, // ASM: fmov w9, s1
+                0x8b09_0100, // ASM: add x0, x8, x9
+                0xd65f_03c0, // ASM: ret
+            ],
+            "uint64_t sub_401000(float a1, float a2)",
+            "return (uint64_t)*(uint32_t*)&a1 + *(uint32_t*)&a2;",
+        ),
+        (
+            &[
+                0x1e60_4001, // ASM: fmov d1, d0
+                0x9e66_0028, // ASM: fmov x8, d1
+                0x9100_0500, // ASM: add x0, x8, #1
+                0xd65f_03c0, // ASM: ret
+            ],
+            "uint64_t sub_401000(double a1)",
+            "return *(uint64_t*)&a1 + 1;",
+        ),
+        (
+            &[
+                0x1e60_4001, // ASM: fmov d1, d0
+                0x9e66_0028, // ASM: fmov x8, d1
+                0x9e62_0100, // ASM: scvtf d0, x8
+                0xd65f_03c0, // ASM: ret
+            ],
+            "double sub_401000(double a1)",
+            "return (double)(int64_t)*(uint64_t*)&a1;",
+        ),
+        (
+            &[
+                0x1e20_4001, // ASM: fmov s1, s0
+                0x1e26_0028, // ASM: fmov w8, s1
+                0x4b08_03e0, // ASM: neg w0, w8
+                0xd65f_03c0, // ASM: ret
+            ],
+            "uint32_t sub_401000(float a1)",
+            "return -*(uint32_t*)&a1;",
+        ),
+    ];
+    reads_as(&cases);
+}
+
+/// Asserts each block's header and body lines and that its lift agrees
+/// with the emulator.
+///
+/// # Arguments
+///
+/// * `cases` - The words, the header's signature and a body line.
+fn reads_as(cases: &[(&[u32], &str, &str)]) {
+    for (words, header, body) in cases {
+        let (_, _, text) = decompiled_words(words);
+        assert!(
+            text.contains(&format!("// signature: {header}\n")),
+            "{text}"
+        );
+        assert!(text.contains(body), "{text}");
+        agrees(words);
     }
 }

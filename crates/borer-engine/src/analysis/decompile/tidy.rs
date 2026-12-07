@@ -135,7 +135,8 @@ pub fn effects_line(body: &str) -> Option<String> {
 /// * `ctx` - The decompilation's context: its stated prototype and
 ///   whether it returns in an SSE register.
 /// * `skip` - The passes left out.
-/// * `stated` - What the stated prototype returns, if one is stated.
+/// * `stated` - What the stated or the library prototype returns, if one
+///   applies.
 ///
 /// # Returns
 ///
@@ -148,7 +149,9 @@ pub(super) fn value_tails(
     stated: Option<lift::Returns>,
 ) -> (bool, cir::Tails) {
     let drops = skip.runs(Pass::DropReturnedValues)
-        && f.returns_value == Some(false)
+        && stated.map_or(f.returns_value == Some(false), |r| {
+            r == lift::Returns::Nothing
+        })
         && f.signature.is_none()
         && ctx.stated.is_none()
         && !ctx.ret_sse;

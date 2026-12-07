@@ -41,8 +41,9 @@ mod switch;
 pub(in crate::analysis::decompile) use conv::*;
 pub(crate) use effects::sets_without_reading;
 pub(in crate::analysis::decompile) use effects::*;
+use homes::late_fixed;
 pub(in crate::analysis::decompile) use homes::vector_saves;
-use homes::{Home, Homes, late_fixed};
+pub(in crate::analysis::decompile) use homes::{Home, Homes};
 pub(in crate::analysis::decompile) use pack::*;
 pub(in crate::analysis::decompile) use record::*;
 pub(in crate::analysis::decompile) use shared::*;
@@ -61,8 +62,9 @@ use crate::isa::x86::{
 
 use super::abi::{self, Conv, FASTCALL_X86, conv};
 use super::expr::{
-    Cc, Cond, Expr, Flags, Key, Names, Op, Ty, UnOp, bare, bitcast, either_width, fold, known_bits,
-    mask, mask_bits, sign_extend, table_index, unary, without_addend,
+    Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Names, Op, Sign, Ty, UnOp, bare,
+    bitcast, either_width, fold, known_bits, mask, mask_bits, sign_extend, table_index, unary,
+    without_addend,
 };
 use super::fcmp::FPred;
 use super::helper::Helper;
@@ -789,6 +791,11 @@ pub(super) struct Exec<'c, 'a> {
     /// variables whose early write-out waits until all are recorded
     /// ([`Exec::reg_write_all`]).
     pub(super) deferred: Option<Vec<Key>>,
+    /// The register a 32-bit write being recorded sets, when its value
+    /// may exceed 32 bits: written out at once, a value C computes in
+    /// `unsigned int` is rendered at 32 bits ([`Expr::computes_uint32`]),
+    /// though [`Env::narrow`] marks that width only after.
+    pub(super) low32_write: Option<Key>,
     /// Flag bits a later reader needs, in the block or after it: none when
     /// the flags are dead at the current instruction, every bit when the
     /// reader is out of sight.
@@ -935,6 +942,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             flags_needed: u32::MAX,
             big_written: BTreeMap::new(),
             deferred: None,
+            low32_write: None,
             assume: facts.assume,
             entry: facts.entry,
             seh_registered: !facts.unregistered,
@@ -1247,7 +1255,13 @@ pub(super) fn exec_block(
 /// * `v` - The value.
 /// * `n` - Name resolution.
 /// * `wide` - The function returns all 64 bits of the register.
-pub(super) fn returned_text(v: &Expr, n: &Names<'_>, wide: bool) -> String {
+/// * `narrow` - The register's width when a 32-bit write left it
+///   ([`Env::narrow`]): a value C computes in `unsigned int` is then
+///   rendered at 32 bits, which the write zero-extends.
+pub(super) fn returned_text(v: &Expr, n: &Names<'_>, wide: bool, narrow: Option<&u8>) -> String {
+    if n.word == 8 && narrow == Some(&32) && v.computes_uint32() {
+        return v.render_at(n, 32);
+    }
     let text = v.render(n);
     if wide && known_bits(v) >> 32 == 0 && names_code(v, &text) {
         format!("(uint32_t){text}")
@@ -1482,7 +1496,7 @@ fn integer_bits(v: &Expr) -> bool {
         Expr::Const(_) | Expr::Sext(..) | Expr::Cond(_) => true,
         Expr::Bin(op, ..) => !op.is_float(),
         Expr::Helper(..) => !v.is_float(),
-        Expr::Deref(_, ty) | Expr::Cast(_, ty) | Expr::Bitcast(_, ty) => {
+        Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) => {
             !matches!(ty, Ty::F32 | Ty::F64 | Ty::U128)
         }
         Expr::Var(Key::Reg(r)) => r.is_gpr(),
@@ -1510,7 +1524,7 @@ fn integer_bits(v: &Expr) -> bool {
 /// * `v` - The value a scalar float instruction reads.
 fn float_lane(v: &Expr) -> Option<u8> {
     match v {
-        Expr::Deref(_, ty) | Expr::Cast(_, ty) | Expr::Bitcast(_, ty) | Expr::FConst(_, ty) => {
+        Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) | Expr::FConst(_, ty) => {
             matches!(ty, Ty::F32 | Ty::F64).then_some(ty.bits())
         }
         Expr::Bin(op, l, r) if op.is_float() => Some(float_lane(l)?.max(float_lane(r)?)),
@@ -1828,12 +1842,8 @@ fn low_single(v: Expr) -> Expr {
         Expr::Bitcast(inner, Ty::U32 | Ty::U64) if inner.is_float() => *inner,
         other => other,
     };
-    Expr::Cast(
-        Box::new(Expr::Bin(
-            Op::And,
-            Box::new(v),
-            Box::new(Expr::Const(0xffff_ffff)),
-        )),
+    FloatCast::Encoding.cast(
+        Expr::Bin(Op::And, Box::new(v), Box::new(Expr::Const(0xffff_ffff))),
         Ty::F32,
     )
 }
@@ -1849,12 +1859,12 @@ fn low_single(v: Expr) -> Expr {
 /// * `high` - The value whose bits 63:32 survive.
 /// * `low` - The low lane.
 fn merged_as_double(high: &Expr, low: &Expr) -> Expr {
-    let bits = Expr::Cast(
-        Box::new(Expr::Bin(
+    let bits = FloatCast::Encoding.cast(
+        Expr::Bin(
             Op::And,
             Box::new(low.clone()),
             Box::new(Expr::Const(0xffff_ffff)),
-        )),
+        ),
         Ty::F64,
     );
     let high = Expr::Bin(
@@ -1862,10 +1872,7 @@ fn merged_as_double(high: &Expr, low: &Expr) -> Expr {
         Box::new(high.clone()),
         Box::new(Expr::Const(HIGH32)),
     );
-    Expr::Cast(
-        Box::new(Expr::Bin(Op::Or, Box::new(bits), Box::new(high))),
-        Ty::F64,
-    )
+    FloatCast::Encoding.cast(Expr::Bin(Op::Or, Box::new(bits), Box::new(high)), Ty::F64)
 }
 
 /// A 64-bit read of a value whose high bit is [`SIGN_ABOVE`].
@@ -1877,20 +1884,16 @@ fn merged_as_double(high: &Expr, low: &Expr) -> Expr {
 ///
 /// * `low` - The low lane, the negation or a later scalar single.
 fn sign_above_as_double(low: &Expr) -> Expr {
-    let bits = Expr::Cast(
-        Box::new(Expr::Bin(
+    let bits = FloatCast::Encoding.cast(
+        Expr::Bin(
             Op::And,
             Box::new(low.clone()),
             Box::new(Expr::Const(0xffff_ffff)),
-        )),
+        ),
         Ty::F64,
     );
-    Expr::Cast(
-        Box::new(Expr::Bin(
-            Op::Or,
-            Box::new(bits),
-            Box::new(Expr::Const(SIGN_ABOVE)),
-        )),
+    FloatCast::Encoding.cast(
+        Expr::Bin(Op::Or, Box::new(bits), Box::new(Expr::Const(SIGN_ABOVE))),
         Ty::F64,
     )
 }
@@ -1955,14 +1958,14 @@ fn lane_of_mask(v: &Expr, ty: Ty) -> Option<Expr> {
         return Some(if ty == Ty::F32 {
             Expr::Un(UnOp::Neg, Box::new(low_single(inner.clone())))
         } else {
-            Expr::Cast(Box::new(v.clone()), Ty::F64)
+            FloatCast::Encoding.cast(v.clone(), Ty::F64)
         });
     }
     if let Some((inner, _)) = mag_and(v) {
         return Some(if ty == Ty::F32 {
             Expr::Un(UnOp::Fabs, Box::new(low_single(inner.clone())))
         } else {
-            Expr::Cast(Box::new(v.clone()), Ty::F64)
+            FloatCast::Encoding.cast(v.clone(), Ty::F64)
         });
     }
     None
@@ -2125,7 +2128,7 @@ fn scalar_lane(v: Expr, ty: Ty) -> Expr {
     }
     let kept = have.min(want);
     let bits = Expr::Bin(Op::And, Box::new(v), Box::new(Expr::Const(mask_bits(kept))));
-    Expr::Cast(Box::new(bits), ty)
+    FloatCast::Encoding.cast(bits, ty)
 }
 
 /// The scalar select a bitwise blend of two values under a compare mask

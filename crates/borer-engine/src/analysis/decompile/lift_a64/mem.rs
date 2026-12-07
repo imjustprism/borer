@@ -14,8 +14,8 @@
 //! value in the compare register.
 
 use super::super::expr::{
-    Cc, Cond, Expr, Flags, Key, Op, Ty, UnOp, either_width, fold, mask, mask_bits, sign_extend,
-    ternary, unary,
+    Cc, Cond, Expr, Flags, FloatCast, Key, Op, Ty, UnOp, either_width, fold, mask, mask_bits,
+    sign_extend, ternary, unary,
 };
 use super::super::helper::Helper;
 use super::super::lift::EffectKind;
@@ -216,7 +216,7 @@ fn lane_sign(v: &Expr) -> bool {
         | Expr::Cond(_)
         | Expr::Ternary(_, _, _)
         | Expr::Sext(_, _)
-        | Expr::Cast(_, _)
+        | Expr::Cast(..)
         | Expr::Call(_, _)
         | Expr::Bitcast(_, _)
         | Expr::Helper(_, _) => false,
@@ -331,7 +331,7 @@ fn named_width(v: &Expr, ty_of: &dyn Fn(Key) -> Option<u8>) -> Option<u8> {
         | Expr::Deref(_, _)
         | Expr::Cond(_)
         | Expr::Sext(_, _)
-        | Expr::Cast(_, _)
+        | Expr::Cast(..)
         | Expr::Call(_, _)
         | Expr::Bitcast(_, _)
         | Expr::Helper(_, _) => None,
@@ -361,7 +361,7 @@ pub(super) fn float_ty_bits(ty: Ty) -> Option<u8> {
 /// * `v` - The value a store writes.
 pub(in crate::analysis::decompile) fn float_width(v: &Expr) -> Option<u8> {
     match v {
-        Expr::Deref(_, ty) | Expr::Cast(_, ty) | Expr::Bitcast(_, ty) | Expr::FConst(_, ty) => {
+        Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) | Expr::FConst(_, ty) => {
             matches!(ty, Ty::F32 | Ty::F64).then_some(ty.bits())
         }
         Expr::Bin(op, l, r) if op.is_float() => Some(float_width(l)?.max(float_width(r)?)),
@@ -409,7 +409,7 @@ fn float_fits(v: &Expr, bits: u8) -> bool {
 /// * `t` - The width the instruction computed it at.
 pub(in crate::analysis::decompile) fn bear_width(v: Expr, t: Ty) -> Expr {
     if v.is_float() && float_width(&v).is_none() {
-        Expr::Cast(Box::new(v), t)
+        FloatCast::Resize.cast(v, t)
     } else {
         v
     }
@@ -470,7 +470,7 @@ pub(super) fn as_encoding_at(v: Expr, bits: u16, known: Option<u8>) -> Expr {
     if have != want && matches!(want, 32 | 64) && matches!(have, 32 | 64) {
         let wide = if want == 32 { Ty::F32 } else { Ty::F64 };
         let kept = if have < want { have } else { want };
-        Expr::Cast(Box::new(encoding(v, kept)), wide)
+        FloatCast::Encoding.cast(encoding(v, kept), wide)
     } else {
         v
     }

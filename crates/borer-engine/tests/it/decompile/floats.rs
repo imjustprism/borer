@@ -904,9 +904,9 @@ fn a_spilled_double_is_no_pair_of_integer_fields() {
 /// Each body is `<zero xmm0>; cvtsi2sd xmm0, edi; cvttsd2si eax, xmm0;
 /// ret`, the System V shape a compiler gives `(int)(double)x`: the zeroing
 /// breaks the dependency `cvtsi2sd` has on what `xmm0` held, so the
-/// function takes `edi` alone. With no zeroing, `cvtsi2sd` keeps the high
-/// lanes it reads, and the same body takes `xmm0` as a second parameter,
-/// which shows the check sees one.
+/// function takes `edi` alone. With no zeroing it takes `edi` alone too:
+/// `cvtsi2sd` reads `xmm0` only for the high lanes it keeps, which no
+/// value of the function is.
 #[test]
 fn zeroing_a_vector_register_reads_no_parameter() {
     use borer_engine::program::BinaryFormat;
@@ -937,6 +937,34 @@ fn zeroing_a_vector_register_reads_no_parameter() {
             .find(|l| l.contains("sub_140001000("))
             .unwrap_or("");
         assert!(head.contains("a1"), "{zero:02x?}: {text}");
-        assert_eq!(head.contains("a2"), zero.is_empty(), "{zero:02x?}: {text}");
+        assert!(!head.contains("a2"), "{zero:02x?}: {text}");
     }
+}
+
+/// A System V library prototype types each register by its class.
+///
+/// `frexp`'s `double` arrives in `xmm0` and its `int *` in `rdi`, which
+/// the header lists first.
+#[test]
+fn a_library_prototype_types_system_v_registers_by_class() {
+    use borer_engine::program::{BinaryFormat, Symbol, SymbolKind};
+    let code = [
+        0xc7, 0x07, 0x00, 0x00, 0x00, 0x00, // ASM: mov dword [rdi], 0
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0, xmm0
+        0xc3, // ASM: ret
+    ];
+    let mut p = program64_with_data(&code, &[]);
+    p.format = BinaryFormat::Elf;
+    p.symbols.push(Symbol {
+        name: "frexp".to_owned(),
+        addr: 0x1_4000_1000,
+        kind: SymbolKind::Export,
+    });
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(
+        text.contains("// signature: double frexp(int *a1, double a2)\n"),
+        "{text}"
+    );
+    assert!(text.contains("*(uint32_t*)a1 = 0;"), "{text}");
+    assert!(text.contains("return a2 + a2;"), "{text}");
 }

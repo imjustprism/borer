@@ -74,11 +74,11 @@ use crate::isa::x86::{
 use super::abi::Conv;
 use super::arch::{self, Lifter};
 use super::expr::{
-    Cond, Expr, Flags, Key, Op, TLS_BASE, Ty, UnOp, a64_code, either_width, fold, known_bits, unary,
+    CastKind, Cond, Expr, Flags, IntCast, Key, Op, TLS_BASE, Ty, UnOp, a64_code, either_width,
+    fold, known_bits, unary,
 };
 use super::floats::{
-    agree, cast_integer, convert_float, float_arith, float_carried, float_of, float_scale_at,
-    float_to_int, float_un, integer_to_float, reinterpret_float,
+    agree, cast_float, float_arith, float_of, float_scale_at, float_to_int, float_un, operand_width,
 };
 use super::helper::{Helper, eval_call};
 use super::lift::{
@@ -1105,7 +1105,7 @@ fn named_slots(effects: &[Vec<Effect>], word: u64) -> BTreeMap<i64, u64> {
                 stack.push(l);
                 stack.push(r);
             }
-            Expr::Un(_, x) | Expr::Sext(x, _) | Expr::Cast(x, _) | Expr::Bitcast(x, _) => {
+            Expr::Un(_, x) | Expr::Sext(x, _) | Expr::Cast(x, ..) | Expr::Bitcast(x, _) => {
                 stack.push(x);
             }
             Expr::Cond(c) => cond_exprs(c, &mut stack),
@@ -1222,7 +1222,7 @@ fn overwritten_first(effects: &[Effect], off: i64) -> bool {
                     reads.push(l);
                     reads.push(rr);
                 }
-                Expr::Un(_, x) | Expr::Sext(x, _) | Expr::Cast(x, _) | Expr::Bitcast(x, _) => {
+                Expr::Un(_, x) | Expr::Sext(x, _) | Expr::Cast(x, ..) | Expr::Bitcast(x, _) => {
                     reads.push(x);
                 }
                 Expr::Cond(c) => cond_exprs(c, &mut reads),
@@ -1472,7 +1472,7 @@ fn floating(e: &Expr) -> bool {
     match e {
         Expr::FConst(..)
         | Expr::Deref(_, Ty::F32 | Ty::F64)
-        | Expr::Cast(_, Ty::F32 | Ty::F64)
+        | Expr::Cast(_, Ty::F32 | Ty::F64, _)
         | Expr::Bitcast(_, Ty::F32 | Ty::F64)
         | Expr::Un(UnOp::Sqrt | UnOp::Fabs, _) => true,
         Expr::Helper(Helper::Rint, _) => true,
@@ -1496,7 +1496,7 @@ fn floating(e: &Expr) -> bool {
 fn op_width(op: UnOp, x: &Expr, width: u8) -> u8 {
     match op {
         UnOp::Bswap | UnOp::Tzcnt | UnOp::Lzcnt | UnOp::Popcnt | UnOp::Bsf | UnOp::Bsr => match x {
-            Expr::Cast(_, ty) | Expr::Bitcast(_, ty) | Expr::Deref(_, ty) => ty.bits().min(width),
+            Expr::Cast(_, t, _) | Expr::Bitcast(_, t) | Expr::Deref(_, t) => t.bits().min(width),
             _ => width,
         },
         UnOp::Neg | UnOp::Not | UnOp::Sqrt | UnOp::Fabs => width,
@@ -1962,11 +1962,11 @@ impl<M: Bench> Text<'_, M> {
     fn float_bits(&self, e: &Expr) -> Option<u8> {
         match e {
             Expr::Deref(_, Ty::F32)
-            | Expr::Cast(_, Ty::F32)
+            | Expr::Cast(_, Ty::F32, _)
             | Expr::Bitcast(_, Ty::F32)
             | Expr::FConst(_, Ty::F32) => Some(32),
             Expr::Deref(_, Ty::F64)
-            | Expr::Cast(_, Ty::F64)
+            | Expr::Cast(_, Ty::F64, _)
             | Expr::Bitcast(_, Ty::F64)
             | Expr::FConst(_, Ty::F64) => Some(64),
             Expr::Bin(op, l, r) if op.is_float() => {
@@ -2004,38 +2004,6 @@ impl<M: Bench> Text<'_, M> {
             },
             _ => None,
         })
-    }
-
-    /// A float cast of a bitwise cut of a declared float, as the bits.
-    ///
-    /// A parameter declared at a float width has no float node, so
-    /// [`reinterpret_float`] does not see the cut. Converting the integer
-    /// the bits happen to be would be a different number.
-    ///
-    /// # Arguments
-    ///
-    /// * `e` - The cast's operand.
-    /// * `to` - The float the cast names.
-    /// * `depth` - How much deeper to look.
-    fn declared_encoding(&self, e: &Expr, to: Ty, depth: u8) -> Option<u64> {
-        let Expr::Bin(op @ (Op::And | Op::Or | Op::Xor), l, r) = e else {
-            return None;
-        };
-        if self.un_width(l).is_none() && self.un_width(r).is_none() {
-            return None;
-        }
-        let (a, b) = (self.eval_at(l, depth)?, self.eval_at(r, depth)?);
-        let v = match op {
-            Op::And => a & b,
-            Op::Or => a | b,
-            Op::Xor => a ^ b,
-            _ => return None,
-        };
-        match to {
-            Ty::F32 => Some(v & 0xffff_ffff),
-            Ty::F64 => Some(v),
-            Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => None,
-        }
     }
 
     /// [`Text::eval`] to a depth.
@@ -2116,39 +2084,17 @@ impl<M: Bench> Text<'_, M> {
             Expr::Sext(x, bits) => sext(self.eval_at(x, d)?, *bits),
             Expr::Bitcast(_, Ty::U128) => None,
             Expr::Bitcast(x, ty) => Some(self.eval_at(x, d)? & low(ty.bits())),
-            Expr::Cast(x, ty) => {
-                if *ty == Ty::U128 {
-                    return None;
-                }
-                if matches!(ty, Ty::F32 | Ty::F64) {
-                    if let Some(from) = self.float_bits(x) {
-                        return Some(convert_float(self.eval_at(x, d)?, Some(from), *ty));
-                    }
-                    if let Some(v) = float_carried(x, ty.bits(), |e| self.eval_at(e, d)) {
-                        return Some(v);
-                    }
-                    if let Some(v) = reinterpret_float(x, *ty, |e| self.eval_at(e, d)) {
-                        return Some(v);
-                    }
-                    if let Some(v) = self.declared_encoding(x, *ty, d) {
-                        return Some(v);
-                    }
-                    if let Some(from) = self.un_width(x) {
-                        return Some(convert_float(self.eval_at(x, d)?, Some(from), *ty));
-                    }
-                    let (v, signed) = cast_integer(x, |e| self.eval_at(e, d))?;
-                    return Some(integer_to_float(v, signed, *ty));
-                }
-                let v = self.eval_at(x, d)?;
-                let declared = match x.as_ref() {
-                    Expr::Var(Key::Param(_)) => self.un_width(x),
-                    _ => None,
-                };
-                match self.float_bits(x).or(declared) {
-                    Some(fb) => Some(float_to_int(v, fb, ty.bits())),
-                    None if floating(x) => None,
-                    None => Some(v & low(ty.bits())),
-                }
+            Expr::Cast(_, Ty::U128, _) => None,
+            Expr::Cast(x, ty, CastKind::Float(conv)) => {
+                let width = |e: &Expr| self.un_width(e);
+                cast_float(x, *ty, *conv, width, |e| self.eval_at(e, d))
+            }
+            Expr::Cast(x, ty, CastKind::Int(IntCast::FromFloat(_))) => {
+                let fb = operand_width(x, |e| self.un_width(e))?;
+                Some(float_to_int(self.eval_at(x, d)?, fb, ty.bits()))
+            }
+            Expr::Cast(x, ty, CastKind::Int(IntCast::Zext | IntCast::Trunc)) => {
+                Some(self.eval_at(x, d)? & low(ty.bits()))
             }
         }
     }

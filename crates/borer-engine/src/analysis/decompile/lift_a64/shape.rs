@@ -360,7 +360,8 @@ pub(in crate::analysis::decompile) fn declared_callee(
 }
 
 /// The arity the type library declares for the C library function a
-/// function is named after.
+/// function is named after
+/// ([`c_decl`](crate::analysis::decompile::header::c_decl)).
 ///
 /// # Arguments
 ///
@@ -372,11 +373,27 @@ pub(in crate::analysis::decompile) fn declared_callee(
 /// The positions, a bit per floating one, and whether a variable list
 /// follows; `None` when the library declares no function of its name.
 fn library_arity(ctx: &Ctx<'_>, f: &Function) -> Option<(usize, u8, bool)> {
-    let name = crate::analysis::name_of(ctx.analysis, ctx.overlay, f.entry);
-    let d =
-        crate::analysis::typelib::declared(crate::analysis::bare_name(&name), ctx.program.format)?;
+    let (d, _) = crate::analysis::decompile::header::c_decl(ctx, f)?;
     let p = lift::library_prototype(d, 64, ctx.program.format);
     Some((usize::from(p.params), p.floats, p.variadic))
+}
+
+/// Tells whether a function's register reads fit a declared arity.
+///
+/// They fit when the code reads no more integer and no more vector
+/// argument registers than the declaration passes, so code reading `x0`
+/// is no `double log(double)`.
+///
+/// # Arguments
+///
+/// * `ints` - The integer argument registers the code reads, `x0` on.
+/// * `floats_read` - The vector argument registers it reads, `v0` on.
+/// * `arity` - The declared positions, a bit per floating one, and
+///   whether a variable list follows.
+fn reads_fit(ints: usize, floats_read: usize, arity: (usize, u8, bool)) -> bool {
+    let (count, floats, _) = arity;
+    let vector = usize::try_from(floats.count_ones()).unwrap_or(usize::MAX);
+    ints <= count.saturating_sub(vector) && floats_read <= vector
 }
 
 /// Finds the argument registers a function reads before writing them on
@@ -477,8 +494,15 @@ pub(in crate::analysis::decompile) fn shape(
         .max()
         .unwrap_or(0);
     let declared = declared_arity(ctx, f, 0)
+        .filter(|&(count, floats, variadic, how)| match how {
+            crate::analysis::decompile::Declaration::Stated
+            | crate::analysis::decompile::Declaration::Attributed => true,
+            crate::analysis::decompile::Declaration::Prototype => {
+                reads_fit(ints, floats_read, (count, floats, variadic))
+            }
+        })
         .map(|(count, floats, variadic, _)| (count, floats, variadic))
-        .or_else(|| library_arity(ctx, f));
+        .or_else(|| library_arity(ctx, f).filter(|&d| reads_fit(ints, floats_read, d)));
     let (count, floats, variadic) = match declared {
         Some(d) => d,
         None => match code.get(entry).and_then(|c| variadic_fixed(c)) {

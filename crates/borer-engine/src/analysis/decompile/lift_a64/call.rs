@@ -432,7 +432,7 @@ impl Lift<'_, '_> {
             Some(_) | None => value,
         };
         let line = match &value {
-            Some(v) => format!("return {};", returned_text(v, &self.ex.names(), wide)),
+            Some(v) => format!("return {};", returned_text(v, &self.ex.names(), wide, None)),
             None => "return;".to_owned(),
         };
         self.ex.lines.push(line);

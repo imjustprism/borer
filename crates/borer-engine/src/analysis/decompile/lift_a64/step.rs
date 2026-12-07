@@ -13,7 +13,7 @@
 //! and a compare's flags carry their width.
 
 use super::super::expr::{
-    Cc, Cond, Expr, Flags, Op, Ty, UnOp, fold, mask, sign_extend, ternary, unary,
+    Cc, Cond, Expr, Flags, IntCast, Op, Ty, UnOp, fold, mask, sign_extend, ternary, unary,
 };
 use super::super::helper::Helper;
 use super::flags::{self, holds, next_reader};
@@ -816,7 +816,10 @@ impl Lift<'_, '_> {
                 let v = self.reg_at(reg, from);
                 let lane = from.min(bits);
                 let other = super::mem::float_width(&v).is_some_and(|w| u16::from(w) != lane);
-                if v.is_float()
+                let general = matches!(dst, Reg::X(_) | Reg::Sp | Reg::Zr);
+                if general && let Some(bits) = self.param_bits(reg, lane) {
+                    bits
+                } else if v.is_float()
                     && (matches!(dst, Reg::X(_) | Reg::Sp | Reg::Zr) || other || from != bits)
                 {
                     super::mem::as_integer_bits(v, lane)
@@ -953,7 +956,7 @@ fn cast(e: Expr, width: u16) -> Expr {
     if width >= 64 {
         e
     } else {
-        Expr::Cast(Box::new(e), Ty::U32)
+        IntCast::Trunc.cast(e, Ty::U32)
     }
 }
 

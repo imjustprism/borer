@@ -2380,7 +2380,7 @@ pub(super) fn fold_static(program: &Program, e: &Expr, depth: u8) -> Option<u64>
             let shift = 64u32.checked_sub(u32::from(*bits)).filter(|s| *s < 64)?;
             Some((v.checked_shl(shift)?.cast_signed() >> shift).cast_unsigned())
         }
-        Expr::Cast(inner, ty) if !matches!(ty, Ty::F32 | Ty::F64) => {
+        Expr::Cast(inner, ty, expr::CastKind::Int(expr::IntCast::Zext | expr::IntCast::Trunc)) => {
             let v = fold_static(program, inner, d)?;
             Some(match ty.bits() {
                 8 => v & 0xff,
@@ -2419,7 +2419,7 @@ pub(super) fn const_index(e: &Expr) -> Option<u64> {
     match e {
         Expr::Const(k) => Some(*k),
         Expr::Sext(inner, _) => const_index(inner),
-        Expr::Cast(inner, _) => const_index(inner),
+        Expr::Cast(inner, ..) => const_index(inner),
         _ => None,
     }
 }

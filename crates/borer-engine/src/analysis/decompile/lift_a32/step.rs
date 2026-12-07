@@ -6,7 +6,9 @@
 //! answers `None` for a form it does not model, which leaves the
 //! instruction unmodeled. Values are folded at 32 bits.
 
-use super::super::expr::{Expr, Flags, Key, Op, Ty, UnOp, fold, mask, sign_extend, ternary};
+use super::super::expr::{
+    Expr, Flags, IntCast, Key, Op, Ty, UnOp, fold, mask, sign_extend, ternary,
+};
 use super::super::helper::Helper;
 use super::super::lift_a64::flags::{answer, condition, value};
 use super::flags::{self, next_reader};
@@ -83,7 +85,7 @@ fn ones(n: u8) -> u64 {
 ///
 /// * `e` - The value.
 fn word(e: Expr) -> Expr {
-    Expr::Cast(Box::new(e), Ty::U32)
+    IntCast::Trunc.cast(e, Ty::U32)
 }
 
 impl Lift<'_, '_> {

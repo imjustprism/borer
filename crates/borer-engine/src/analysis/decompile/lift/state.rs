@@ -242,8 +242,8 @@ impl<'a> Exec<'_, 'a> {
         match &v {
             _ if bits >= self.word_ty().bits() => v,
             Expr::Const(_) => v,
-            Expr::Deref(_, ty) | Expr::Cast(_, ty) | Expr::Bitcast(_, ty) if ty.bits() == bits => v,
-            _ => Expr::Cast(Box::new(v), Ty::from_bits(bits)),
+            Expr::Deref(_, t) | Expr::Cast(_, t, _) | Expr::Bitcast(_, t) if t.bits() == bits => v,
+            _ => IntCast::Trunc.cast(v, Ty::from_bits(bits)),
         }
     }
 
@@ -829,12 +829,9 @@ impl<'a> Exec<'_, 'a> {
             _ => v,
         };
         let wide = known_bits(&merged) > 0xffff_ffff;
+        self.low32_write = (wide && r.size() == 4 && self.ctx.bitness == 64).then_some(key);
         self.assign(key, merged);
-        if wide
-            && r.size() == 4
-            && self.ctx.bitness == 64
-            && self.env.narrow.get(&key).is_none_or(|b| *b > 32)
-        {
+        if self.low32_write.take().is_some() && self.env.narrow.get(&key).is_none_or(|b| *b > 32) {
             self.env.narrow.insert(key, 32);
         }
     }
@@ -1340,16 +1337,15 @@ impl<'a> Exec<'_, 'a> {
     ///   as a register's does. A store narrower than a word keeps only the
     ///   value's low bits, so the masks those bits pass through are dropped
     ///   ([`crate::analysis::decompile::expr::low_bits_read`]).
-    pub(super) fn emit_store(&mut self, addr: Expr, ty: Ty, v: &Expr) {
+    pub(super) fn emit_store(&mut self, mut addr: Expr, ty: Ty, v: &Expr) {
         self.note_escape(v);
         self.note_escape(&addr);
-        let v = match ty {
+        let mut v = match ty {
             Ty::U8 | Ty::U16 | Ty::U32 => {
                 crate::analysis::decompile::expr::low_bits_read(v.clone(), ty.bits())
             }
             Ty::U64 | Ty::U128 | Ty::F32 | Ty::F64 => v.clone(),
         };
-        let (mut addr, mut v) = (addr, v);
         let word = self.word_ty();
         self.protect_memory_around(&mut [(&mut addr, word), (&mut v, ty)]);
         let v = &v;
@@ -1366,9 +1362,10 @@ impl<'a> Exec<'_, 'a> {
         }
         self.record(EffectKind::Store(Box::new((addr.clone(), ty, v.clone()))));
         let n = self.names();
+        let at = |e: &Expr| e.render_at(&n, ty.bits());
         let line = match addr {
             Expr::Const(a) if self.is_data(a) => {
-                format!("{} = {};", n.global_place(a, ty.bits()).0, v.render(&n))
+                format!("{} = {};", n.global_place(a, ty.bits()).0, at(v))
             }
             other => {
                 let lhs = Expr::deref(other, ty);
@@ -1386,8 +1383,8 @@ impl<'a> Exec<'_, 'a> {
                     {
                         format!("{} -= {};", lhs.render(&n), c.wrapping_neg())
                     }
-                    Some((sym, rhs)) => format!("{} {sym} {};", lhs.render(&n), rhs.render(&n)),
-                    None => format!("{} = {};", lhs.render(&n), v.render(&n)),
+                    Some((sym, rhs)) => format!("{} {sym} {};", lhs.render(&n), at(rhs)),
+                    None => format!("{} = {};", lhs.render(&n), at(v)),
                 }
             }
         };
@@ -1515,8 +1512,9 @@ impl<'a> Exec<'_, 'a> {
         };
         self.record(EffectKind::Assign(key, val.clone(), bits));
         let n = self.names();
+        let ty = Ty::from_size(usize::from(bits / 8), val.is_float());
         let name = match key {
-            Key::Slot(o) => n.slot_at(o, Ty::from_bits(bits)).0,
+            Key::Slot(o) => n.slot_at(o, ty).0,
             Key::Reg(_)
             | Key::Tmp(_)
             | Key::Param(_)
@@ -1530,6 +1528,7 @@ impl<'a> Exec<'_, 'a> {
         } else {
             val.clone()
         };
+        let at = self.written_bits(key, val, bits);
         let compound = match &shown {
             Expr::Bin(op, l, r) => match op.compound() {
                 Some(sym) if l.is_var(key) => Some((sym, (**r).clone())),
@@ -1543,7 +1542,7 @@ impl<'a> Exec<'_, 'a> {
                 format!("{name} -= {};", c.wrapping_neg())
             }
             Some((sym, rhs)) => format!("{name} {sym} {};", rhs.render(&n)),
-            None => format!("{name} = {};", shown.render(&n)),
+            None => format!("{name} = {};", shown.render_at(&n, at)),
         };
         self.lines.push(line);
     }

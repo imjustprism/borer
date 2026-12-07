@@ -487,7 +487,7 @@ fn constants(e: &Expr, out: &mut BTreeSet<u64>) {
         }
         Expr::Un(_, x)
         | Expr::Sext(x, _)
-        | Expr::Cast(x, _)
+        | Expr::Cast(x, ..)
         | Expr::Bitcast(x, _)
         | Expr::Deref(x, _) => {
             constants(x, out);
@@ -525,7 +525,7 @@ fn collect(e: &Expr, out: &mut BTreeSet<Key>) {
         }
         Expr::Un(_, x)
         | Expr::Sext(x, _)
-        | Expr::Cast(x, _)
+        | Expr::Cast(x, ..)
         | Expr::Bitcast(x, _)
         | Expr::Deref(x, _) => {
             collect(x, out);
@@ -557,7 +557,7 @@ fn reads_memory(e: &Expr) -> bool {
     match e {
         Expr::Deref(..) => true,
         Expr::Bin(_, l, r) | Expr::Ternary(_, l, r) => reads_memory(l) || reads_memory(r),
-        Expr::Un(_, x) | Expr::Sext(x, _) | Expr::Cast(x, _) | Expr::Bitcast(x, _) => {
+        Expr::Un(_, x) | Expr::Sext(x, _) | Expr::Cast(x, ..) | Expr::Bitcast(x, _) => {
             reads_memory(x)
         }
         Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().any(reads_memory),

@@ -104,6 +104,7 @@ pub(super) fn standalone_names<'a>(
         word: conv.word,
         slot_types: Arc::default(),
         global_types: Arc::default(),
+        float_params: Arc::default(),
     }
 }
 

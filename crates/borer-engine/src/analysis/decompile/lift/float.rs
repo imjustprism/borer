@@ -67,10 +67,29 @@ impl Exec<'_, '_> {
             && wide
             && !self.holds_float(instr.op1_register(), &v)
         {
-            Expr::Cast(Box::new(v), Ty::U64)
+            IntCast::Trunc.cast(v, Ty::U64)
         } else {
             v
         }
+    }
+
+    /// Reads the low lane of each float parameter in a value a `movd`
+    /// moves to a general register as its bits: `movss` merged it into
+    /// the lane as `a1 & 0xffffffff`, so the value is not the bare
+    /// parameter [`Exec::holds_float`] finds. A float use of it (`fabs`)
+    /// keeps its value.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value moved.
+    pub(super) fn param_bits(&self, v: Expr) -> Expr {
+        (0..self.ctx.params.len())
+            .filter_map(|i| u8::try_from(i).ok())
+            .map(|i| Expr::Var(Key::Param(i)))
+            .filter(|p| self.float_param(p))
+            .fold(v, |v, p| {
+                v.subst(&mask(p.clone(), 0xffff_ffff), &bitcast(p, Ty::U32))
+            })
     }
 
     /// Tells whether a value is a parameter the convention passes in a
@@ -197,7 +216,7 @@ impl Exec<'_, '_> {
     pub(super) fn float_source(&mut self, instr: &Instruction, k: u32, from: Ty) -> Expr {
         let lane = scalar_lane(self.val(instr, k), from);
         if matches!(&lane, Expr::Bin(op, ..) if op.is_float()) && float_lane(&lane).is_none() {
-            return Expr::Cast(Box::new(lane), from);
+            return FloatCast::Resize.cast(lane, from);
         }
         let Expr::Var(key) = lane else {
             return lane;
@@ -423,13 +442,12 @@ impl Exec<'_, '_> {
                 }
             }
             M::Fist | M::Fistp | M::Fisttp if instr.op0_kind() == OpKind::Memory => {
-                let st = self.st(0);
+                let mut st = self.st(0);
                 let ty = Self::mem_ty(instr);
-                let v = if mn == M::Fisttp {
-                    Expr::Cast(Box::new(st), ty)
-                } else {
-                    Expr::Cast(Box::new(Expr::Helper(Helper::Rint, vec![st])), ty)
-                };
+                if mn != M::Fisttp {
+                    st = Expr::Helper(Helper::Rint, vec![st]);
+                }
+                let v = IntCast::FromFloat(FloatWidth::Double).cast(st, ty);
                 if mn != M::Fist {
                     self.pop_st();
                 }
@@ -640,7 +658,7 @@ impl Exec<'_, '_> {
             }
             Expr::FConst(..) => v,
             other if matches!(self.addr(instr, 0), Expr::Sp(_)) => {
-                Expr::Cast(Box::new(other), Ty::F32)
+                FloatCast::Resize.cast(other, Ty::F32)
             }
             other => other,
         }
@@ -668,7 +686,7 @@ impl Exec<'_, '_> {
         let v = self.mem_read(instr, op);
         if integer {
             let bits = Self::mem_ty(instr).bits();
-            return Expr::Cast(Box::new(sign_extend(v, bits)), Ty::F64);
+            return FloatCast::FromInt(Sign::Signed).cast(sign_extend(v, bits), Ty::F64);
         }
         if let Expr::Var(Key::Global(addr, _)) = v
             && Self::mem_ty(instr) == Ty::F32
@@ -690,7 +708,7 @@ impl Exec<'_, '_> {
     /// * `v` - The operand.
     fn widened(v: Expr) -> Expr {
         if float_lane(&v) == Some(32) {
-            Expr::Cast(Box::new(v), Ty::F64)
+            FloatCast::Resize.cast(v, Ty::F64)
         } else {
             v
         }
@@ -1096,7 +1114,7 @@ impl Exec<'_, '_> {
         };
         let (l, r) = (&lane(l)?, &lane(r)?);
         let n = high_of(l, r).or_else(|| high_of(r, l))?;
-        Some(Expr::Cast(Box::new(n), Ty::F64))
+        Some(FloatCast::FromInt(Sign::Unsigned).cast(n, Ty::F64))
     }
 
     /// Lifts a vector instruction as `dst = mnemonic(sources...)`.

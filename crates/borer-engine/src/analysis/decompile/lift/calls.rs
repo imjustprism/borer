@@ -2624,15 +2624,13 @@ impl Exec<'_, '_> {
     ///
     /// * `target` - The callee's entry when known.
     pub(super) fn callee_returns_value(&self, target: Option<u64>) -> bool {
-        if let Some(p) = target.and_then(|t| self.ctx.overlay.prototypes.get(&t)) {
-            return p.ret.is_some();
-        }
-        let Some(f) = target.and_then(|t| self.ctx.analysis.function(t)) else {
-            return false;
-        };
-        match &f.signature {
-            Some(sig) => sig.ret != "void",
-            None => f.returns_value == Some(true),
+        let stated = target.and_then(|t| self.ctx.overlay.prototypes.get(&t));
+        let f = target.and_then(|t| self.ctx.analysis.function(t));
+        match (stated, f.map(|f| (f.signature.as_ref(), f.returns_value))) {
+            (Some(p), _) => p.ret.is_some(),
+            (None, Some((Some(sig), _))) => sig.ret != "void",
+            (None, Some((None, returns))) => returns == Some(true),
+            (None, None) => false,
         }
     }
 

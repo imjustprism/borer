@@ -9,7 +9,7 @@
 //! hold, a load that faults, a zero divisor, an [`Inst::Undef`]) is
 //! unknown, and so is everything computed from it.
 
-use super::super::expr::{Op, Ty, UnOp as EUn, sext as sext64};
+use super::super::expr::{Op, Sign, Ty, UnOp as EUn, sext as sext64};
 use super::super::floats::{
     convert_float, float_arith, float_of, float_to_int, float_un, integer_to_float,
 };
@@ -372,7 +372,7 @@ fn convert(from: MTy, to: MTy, signed: bool, v: u64, word: u8) -> Option<u64> {
         (None, Some(t)) => {
             let w = from.bits(word);
             let v = if signed { sext64(v, w) } else { v & low(w) };
-            Some(integer_to_float(v, signed, t))
+            Some(integer_to_float(v, Sign::of(signed), t))
         }
         (Some(fb), None) => match to {
             MTy::I(bits) if bits <= 64 => Some(float_to_int(v, fb, bits)),

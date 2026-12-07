@@ -589,3 +589,27 @@ fn the_replay_report_says_proved_vs_lift() {
         "{report}"
     );
 }
+
+/// A float truncated to an integer is proved at the width its instruction
+/// reads.
+///
+/// `cvttsd2si` of a `double` variable an earlier block computed, which
+/// the lift holds as the bare register, converts a 64-bit float on both
+/// sides.
+#[test]
+fn a_truncated_double_variable_is_proved() {
+    let code = [
+        0xf2, 0x0f, 0x10, 0x0f, // ASM: movsd xmm1, [rdi]
+        0xf2, 0x0f, 0x59, 0xc9, // ASM: mulsd xmm1, xmm1
+        0x85, 0xf6, // ASM: test esi, esi
+        0x74, 0x04, // ASM: je 0x401010
+        0xf2, 0x0f, 0x58, 0xc9, // ASM: addsd xmm1, xmm1
+        0xf2, 0x0f, 0x2c, 0xc1, // ASM: cvttsd2si eax, xmm1
+        0x83, 0xe0, 0x03, // ASM: and eax, 3
+        0xc3, // ASM: ret
+    ];
+    assert_eq!(
+        checked_as(&code, Arch::X86_64, BinaryFormat::Elf),
+        "// checked vs binary: statements as emitted, 3/3 blocks: 3 proved vs lift; unchecked: C spelling, later text passes"
+    );
+}

@@ -229,7 +229,8 @@ pub fn base_of(spelled: &str) -> (String, usize) {
 /// * `spelled` - The type as written.
 /// * `word` - The machine word in bits (32 or 64).
 /// * `format` - The binary's format: `long` is 32 bits on Windows and the
-///   word elsewhere.
+///   word elsewhere, and `long double` is a `double` on Windows and an x87
+///   value no register class this reads holds elsewhere.
 ///
 /// # Returns
 ///
@@ -241,6 +242,9 @@ pub fn pass_of(spelled: &str, word: u8, format: BinaryFormat) -> Option<Pass> {
     let (base, stars) = base_of(spelled);
     if stars > 0 {
         return Some(Pass::Pointer);
+    }
+    if base == "long double" {
+        return (format == BinaryFormat::Pe).then_some(Pass::Float(64));
     }
     let long = if format == BinaryFormat::Pe { 32 } else { word };
     let int = |bits, signed| Some(Pass::Int { bits, signed });

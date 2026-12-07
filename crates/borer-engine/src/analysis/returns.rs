@@ -171,7 +171,9 @@ impl Handed {
 /// [`Function::ret_float`](super::Function::ret_float) come from the call
 /// sites and the returning writes,
 /// [`Function::preserves_rax`](super::Function::preserves_rax) from the
-/// body alone.
+/// body alone. A function discovery knows never returns
+/// ([`Analysis::noreturn`]) gets no verdict: it hands nothing back, so
+/// what a caller reads after calling it is no result.
 ///
 /// # Arguments
 ///
@@ -341,7 +343,7 @@ pub(crate) fn infer(program: &Program, analysis: &mut Analysis) {
         .zip(facts)
         .zip(floats)
     {
-        f.returns_value = verdict;
+        f.returns_value = verdict.filter(|_| !analysis.noreturn.contains(&f.entry));
         f.ret_width = width;
         f.ret_partial = partial;
         f.preserves_rax = facts.preserves;

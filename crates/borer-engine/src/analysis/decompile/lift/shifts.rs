@@ -158,15 +158,10 @@ pub(super) fn double_shift_value(
             };
             let wide = fold(Op::Or, fold(Op::Shl, hi, Expr::Const(16), 32), lo, 32);
             let raw = if left {
-                let sh = Expr::Cast(Box::new(fold(Op::Shl, wide, cnt.clone(), 32)), Ty::U32);
+                let sh = IntCast::Trunc.cast(fold(Op::Shl, wide, cnt.clone(), 32), Ty::U32);
                 fold(Op::Shr, sh, Expr::Const(16), 32)
             } else {
-                fold(
-                    Op::Shr,
-                    Expr::Cast(Box::new(wide), Ty::U32),
-                    cnt.clone(),
-                    32,
-                )
+                fold(Op::Shr, IntCast::Trunc.cast(wide, Ty::U32), cnt.clone(), 32)
             };
             mask(raw, 0xffff)
         }

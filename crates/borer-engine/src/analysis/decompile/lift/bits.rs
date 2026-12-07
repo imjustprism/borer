@@ -14,6 +14,24 @@ use super::*;
 use crate::analysis::decompile::expr::ternary;
 
 impl Exec<'_, '_> {
+    /// The width a variable's written-out value renders at: 32 for the
+    /// 32-bit write being recorded ([`Exec::low32_write`]) when C computes
+    /// the value in `unsigned int`, which wraps there as the write does,
+    /// and the variable's own width otherwise.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The variable.
+    /// * `val` - Its value.
+    /// * `bits` - Its width.
+    pub(super) fn written_bits(&self, key: Key, val: &Expr, bits: u8) -> u8 {
+        if self.low32_write == Some(key) && val.computes_uint32() {
+            32
+        } else {
+            bits
+        }
+    }
+
     /// Lifts an instruction [`Exec::step`] has no arm for: one this module
     /// models, else [`Exec::unmodeled`].
     ///

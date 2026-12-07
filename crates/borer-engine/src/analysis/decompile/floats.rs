@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 
-use super::expr::{Expr, Key, Op, Ty, UnOp};
-use super::verify::{low, sext};
+use super::expr::{Expr, FloatCast, Key, Op, Sign, Ty, UnOp};
+use super::verify::low;
 use crate::num::lo32;
 
 /// The float the low `fb` bits of `v` encode.
@@ -66,66 +66,10 @@ pub(super) fn float_carried(
         | Expr::Cond(_)
         | Expr::Ternary(_, _, _)
         | Expr::Sext(_, _)
-        | Expr::Cast(_, _)
+        | Expr::Cast(..)
         | Expr::Call(_, _)
         | Expr::Bitcast(_, _)
         | Expr::Helper(_, _) => None,
-    }
-}
-
-/// A float cast of a bitwise cut of a float, as the bits, not the number.
-///
-/// The cut is the encoding ([`super::interp`] does the same for the
-/// operator). Casting those bits to a float keeps them, zero above a
-/// single: converting them would be the integer the bits happen to be.
-/// Anything other than that cut is `None`, and the cast converts by
-/// [`integer_to_float`].
-///
-/// # Arguments
-///
-/// * `e` - The cast's operand.
-/// * `to` - The float the cast names.
-/// * `leaf` - The bits of one operand.
-pub(super) fn reinterpret_float(
-    e: &Expr,
-    to: Ty,
-    leaf: impl FnMut(&Expr) -> Option<u64>,
-) -> Option<u64> {
-    cut(e, to, Expr::is_float, leaf)
-}
-
-/// A float cast of a bitwise cut, as the bits, when `float` says one of the
-/// cut's operands is a float ([`reinterpret_float`]).
-///
-/// # Arguments
-///
-/// * `e` - The cast's operand.
-/// * `to` - The float the cast names.
-/// * `float` - Tells whether an operand is a float.
-/// * `leaf` - The bits of one operand.
-fn cut(
-    e: &Expr,
-    to: Ty,
-    float: impl Fn(&Expr) -> bool,
-    mut leaf: impl FnMut(&Expr) -> Option<u64>,
-) -> Option<u64> {
-    let Expr::Bin(op @ (Op::And | Op::Or | Op::Xor), l, r) = e else {
-        return None;
-    };
-    if !float(l) && !float(r) {
-        return None;
-    }
-    let (a, b) = (leaf(l)?, leaf(r)?);
-    let v = match op {
-        Op::And => a & b,
-        Op::Or => a | b,
-        Op::Xor => a ^ b,
-        _ => return None,
-    };
-    match to {
-        Ty::F32 => Some(u64::from(lo32(v))),
-        Ty::F64 => Some(v),
-        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => None,
     }
 }
 
@@ -273,31 +217,6 @@ pub(super) fn float_un(op: UnOp, v: u64, bits: u8) -> Option<u64> {
     }
 }
 
-/// The integer a float cast converts, and whether that integer is signed.
-///
-/// A sign extension is signed, including from a full 64-bit register,
-/// which [`sext`] does not re-extend. Anything else is the unsigned value
-/// of its bits: an unsigned conversion masks a narrower source first, so
-/// the high bit of a 32-bit value is already clear.
-///
-/// # Arguments
-///
-/// * `inner` - The cast's operand.
-/// * `eval` - The bits of one subexpression.
-pub(super) fn cast_integer(
-    inner: &Expr,
-    mut eval: impl FnMut(&Expr) -> Option<u64>,
-) -> Option<(u64, bool)> {
-    match inner {
-        Expr::Sext(x, bits) => {
-            let v = eval(x)?;
-            let v = if *bits >= 64 { v } else { sext(v, *bits)? };
-            Some((v, true))
-        }
-        other => Some((eval(other)?, false)),
-    }
-}
-
 /// An integer rounded to `to`, the way `scvtf` and `ucvtf` do.
 ///
 /// The integer rounds once, straight to the width written: a 64-bit
@@ -305,20 +224,20 @@ pub(super) fn cast_integer(
 ///
 /// # Arguments
 ///
-/// * `v` - The integer's bits, already sign-extended when `signed`.
-/// * `signed` - Whether those bits are signed.
+/// * `v` - The integer's bits, already sign-extended when signed.
+/// * `sign` - Whether those bits are signed.
 /// * `to` - The float written. Anything else returns `v`.
 #[expect(
     clippy::cast_precision_loss,
     reason = "an integer converted to a float rounds, as the conversion does"
 )]
-pub(super) fn integer_to_float(v: u64, signed: bool, to: Ty) -> u64 {
-    match to {
-        Ty::F32 if signed => u64::from((v.cast_signed() as f32).to_bits()),
-        Ty::F32 => u64::from((v as f32).to_bits()),
-        Ty::F64 if signed => (v.cast_signed() as f64).to_bits(),
-        Ty::F64 => (v as f64).to_bits(),
-        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => v,
+pub(super) fn integer_to_float(v: u64, sign: Sign, to: Ty) -> u64 {
+    match (to, sign) {
+        (Ty::F32, Sign::Signed) => u64::from((v.cast_signed() as f32).to_bits()),
+        (Ty::F32, Sign::Unsigned) => u64::from((v as f32).to_bits()),
+        (Ty::F64, Sign::Signed) => (v.cast_signed() as f64).to_bits(),
+        (Ty::F64, Sign::Unsigned) => (v as f64).to_bits(),
+        (Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128, _) => v,
     }
 }
 
@@ -335,56 +254,68 @@ pub(super) fn declared_float(declared: &BTreeMap<Key, Ty>, e: &Expr) -> Option<u
     matches!(ty, Ty::F32 | Ty::F64).then(|| ty.bits())
 }
 
-/// A value cast to a float, as the machine converts it.
+/// A value cast to a float, as the conversion the cast names makes it.
 ///
-/// A float converts between the widths. A float operation the cast names a
-/// width for computes at that width ([`float_carried`]), and a bitwise cut
-/// of a float keeps its bits ([`reinterpret_float`]).
-///
-/// A bare variable is the float the lift declared it: the lifter leaves a
-/// register its name and records its float type beside the tree, where the
-/// text declares the variable with it. The name converts as that float
-/// (`fcvt d0, s0`), and the cut of a name declared wider than the cast
-/// keeps the bits (a double's register read again as a single); the cut of
-/// any other name is an integer's (`vcvt.f32.u32` of a single's register).
-/// Anything else is an integer too, which rounds once
-/// ([`integer_to_float`]).
+/// An integer rounds once ([`integer_to_float`]), at the sign the
+/// instruction read it. An encoding keeps the bits, zero above a single.
+/// A resize converts a float of a width `width` knows; a float operation
+/// that carries no width computes at the cast's ([`float_carried`]).
 ///
 /// # Arguments
 ///
 /// * `x` - The cast's operand.
 /// * `to` - The float written.
-/// * `width` - The float width an expression carries, `None` for an
-///   integer.
-/// * `declared` - The type each variable was declared with.
+/// * `conv` - The conversion.
+/// * `width` - The float width an expression carries or a variable was
+///   declared at, `None` for an integer.
 /// * `leaf` - The bits of one operand.
 ///
 /// # Returns
 ///
-/// The float's bits, or `None` where `leaf` cannot read an operand.
+/// The float's bits, or `None` where `leaf` cannot read an operand or a
+/// resized value has no width.
 pub(super) fn cast_float(
     x: &Expr,
     to: Ty,
+    conv: FloatCast,
     width: impl Fn(&Expr) -> Option<u8>,
-    declared: &BTreeMap<Key, Ty>,
     mut leaf: impl FnMut(&Expr) -> Option<u64>,
 ) -> Option<u64> {
-    let named = |e: &Expr| declared_float(declared, e);
-    if let Some(from) = width(x) {
-        return Some(convert_float(leaf(x)?, Some(from), to));
+    match conv {
+        FloatCast::FromInt(sign) => Some(integer_to_float(leaf(x)?, sign, to)),
+        FloatCast::Encoding => Some(leaf(x)? & low(to.bits())),
+        FloatCast::Resize => match operand_width(x, width) {
+            Some(from) => Some(convert_float(leaf(x)?, Some(from), to)),
+            None => float_carried(x, to.bits(), leaf),
+        },
     }
-    if let Some(v) = float_carried(x, to.bits(), &mut leaf) {
-        return Some(v);
-    }
-    let wider = |e: &Expr| named(e).is_some_and(|w| w > to.bits());
-    if let Some(v) = cut(x, to, |e| e.is_float() || wider(e), &mut leaf) {
-        return Some(v);
-    }
-    if let Some(from) = named(x) {
-        return Some(convert_float(leaf(x)?, Some(from), to));
-    }
-    let (v, signed) = cast_integer(x, &mut leaf)?;
-    Some(integer_to_float(v, signed, to))
+}
+
+/// The float width a conversion reads its operand at: the width `width`
+/// gives, else the width a global it reads is keyed by ([`global_width`]).
+///
+/// # Arguments
+///
+/// * `e` - The conversion's operand.
+/// * `width` - The float width an expression carries or a variable was
+///   declared at, `None` for an integer.
+pub(super) fn operand_width(e: &Expr, width: impl Fn(&Expr) -> Option<u8>) -> Option<u8> {
+    width(e).or_else(|| global_width(e))
+}
+
+/// The float width of a global a float conversion reads.
+///
+/// The lifter keys a global by its width alone, so the double an x87
+/// `fld qword [g]` loads is `Var(Global(g, 64))`.
+///
+/// # Arguments
+///
+/// * `e` - The conversion's operand.
+fn global_width(e: &Expr) -> Option<u8> {
+    let Expr::Var(Key::Global(_, bits @ (32 | 64))) = e else {
+        return None;
+    };
+    Some(*bits)
 }
 
 /// Converts a float's bits to the width a store gives it, rounding a

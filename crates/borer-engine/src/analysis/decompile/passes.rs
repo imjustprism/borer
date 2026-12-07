@@ -15,6 +15,9 @@ use super::origin::Traced;
 /// One text pass of the decompile pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Pass {
+    /// Renders a float parameter an integer operation reads as its bits,
+    /// `*(uint32_t*)&a1`, as the emitter first prints the text.
+    FloatParamBits,
     /// Folds the structurer's jumps on the tree ([`super::cir::fold`]).
     FoldJumps,
     /// Drops the values a function returning nothing returns.
@@ -133,8 +136,6 @@ pub enum Pass {
     StackArrays,
     /// Calls through a pointer as a function pointer.
     CallablePointers,
-    /// Reads a float stored as bits as a float.
-    FloatBitReads,
     /// Copies a float into or out of an integer local as its bits.
     FloatBitCopies,
     /// Folds the jumps the typing passes leave foldable.
@@ -158,6 +159,7 @@ pub enum Pass {
 impl Pass {
     /// Every pass, in the order the pipeline first runs it.
     pub const ALL: [Self; 66] = [
+        Self::FloatParamBits,
         Self::FoldJumps,
         Self::DropReturnedValues,
         Self::MergeChains,
@@ -215,7 +217,6 @@ impl Pass {
         Self::CopyRuns,
         Self::StackArrays,
         Self::CallablePointers,
-        Self::FloatBitReads,
         Self::FloatBitCopies,
         Self::RefoldJumps,
         Self::SpellFloatRelations,
@@ -230,6 +231,7 @@ impl Pass {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::FloatParamBits => "float_param_bits",
             Self::FoldJumps => "cir::fold_jumps",
             Self::DropReturnedValues => "drop_returned_values",
             Self::MergeChains => "merge_chains",
@@ -287,7 +289,6 @@ impl Pass {
             Self::CopyRuns => "copy_runs",
             Self::StackArrays => "stack_arrays",
             Self::CallablePointers => "callable_pointers",
-            Self::FloatBitReads => "float_bit_reads",
             Self::FloatBitCopies => "float_bit_copies",
             Self::RefoldJumps => "refold_jumps",
             Self::SpellFloatRelations => "spell_float_relations",

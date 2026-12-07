@@ -33,7 +33,7 @@ impl Expr {
             },
             Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Var(_) | Expr::FConst(..) => None,
             Expr::Bin(_, l, r) => min_opt(l.frame_read_base(), r.frame_read_base()),
-            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, _) | Expr::Bitcast(e, _) => {
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
                 e.frame_read_base()
             }
             Expr::Call(_, args) | Expr::Helper(_, args) => {
@@ -54,7 +54,7 @@ impl Expr {
         match self {
             Expr::Sp(k) => Some(*k),
             Expr::Bin(_, l, r) => min_opt(l.frame_address(), r.frame_address()),
-            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, _) | Expr::Bitcast(e, _) => {
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
                 e.frame_address()
             }
             Expr::Ternary(_, a, b) => min_opt(a.frame_address(), b.frame_address()),

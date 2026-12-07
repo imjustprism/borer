@@ -7,15 +7,17 @@ use super::*;
 /// condition is signed.
 ///
 /// A cast binds tighter than any binary operator, so non-atomic operands
-/// are parenthesized; an operand already carrying an `(int64_t)` cast
-/// takes no second one, and a negative constant an `int` holds is the
-/// signed literal it prints as (`a1 < -12345`). An unsigned ordering of a sign-extended value
-/// casts it to the unsigned type of the compared width: `ja` after `movsxd
+/// are parenthesized; an operand already carrying the signed cast of the
+/// compared width takes no second one, and a negative constant an `int` holds is the
+/// signed literal it prints as (`a1 < -12345`). An unsigned ordering of a
+/// value whose text is signed ([`signed_text`]) casts it to the unsigned
+/// type of the compared width: `ja` after `movsxd
 /// rbx, ecx; cmp ebx, 0x40f` finds `-1` above `0x40f`, which C's signed
 /// `(int64_t)(int32_t)a1 <= 0x40f` does not. So does an ordering of a
 /// difference C computes in `int` ([`int_difference`]), and a compare
 /// narrower than the machine's word of an operand that may be wider: `cmp
-/// edx, eax` compares the low halves of two 64-bit variables.
+/// edx, eax` compares the low halves of two 64-bit variables, and reads
+/// no bits of either above them ([`Expr::render_at`]).
 ///
 /// # Arguments
 ///
@@ -33,9 +35,16 @@ pub(super) fn compare(
     signed: bool,
     bits: u8,
 ) -> String {
+    let shown = |e: &Expr, prec: u8| match e {
+        Expr::Const(_) => paren_compared(e, n, prec),
+        _ => {
+            let (s, p) = e.render_in(n, false, false, bits > 32);
+            if p < prec { format!("({s})") } else { s }
+        }
+    };
     let cast = |e: &Expr| -> String {
         if signed && matches!(e, Expr::Const(_)) {
-            let text = paren_compared(e, n, UNARY);
+            let text = shown(e, UNARY);
             if text
                 .strip_prefix('-')
                 .and_then(|m| m.parse::<u32>().ok())
@@ -45,24 +54,23 @@ pub(super) fn compare(
             }
         }
         if signed && !matches!(e, Expr::Const(c) if *c < 1 << 31) {
-            let text = paren_compared(e, n, UNARY);
-            if bits == 64 && text.starts_with("(int64_t)") {
+            let text = shown(e, UNARY);
+            let ty = signed_ty(bits);
+            if text
+                .strip_prefix('(')
+                .and_then(|t| t.strip_prefix(ty))
+                .is_some_and(|t| t.starts_with(')'))
+            {
                 text
             } else {
                 format!("({}){text}", signed_ty(bits))
             }
-        } else if (!signed
-            && !matches!(rel, "==" | "!=")
-            && (matches!(e, Expr::Sext(..)) || int_difference(e)))
+        } else if (!signed && !matches!(rel, "==" | "!=") && (signed_text(e) || int_difference(e)))
             || (i64::from(bits) < n.word * 8 && value_bits(e) > u64::from(bits))
         {
-            format!(
-                "({}){}",
-                Ty::from_bits(bits).name(),
-                paren_compared(e, n, UNARY)
-            )
+            format!("({}){}", Ty::from_bits(bits).name(), shown(e, UNARY))
         } else {
-            paren_compared(e, n, 7)
+            shown(e, 7)
         }
     };
     format!("{} {rel} {}", cast(l), cast(r))

@@ -14,6 +14,7 @@ use super::helper::Helper;
 use super::opaque::Evidence;
 use crate::num::{lo16, lo32};
 
+mod cast;
 mod reach;
 mod select;
 
@@ -22,6 +23,7 @@ use select::{arm_under, known_select};
 pub(super) use super::expr_render::{
     Names, TEB_FIELDS, a64_code, a64_reg, bare, compact_literal, negative_magnitude, render_const,
 };
+pub(super) use cast::{CastKind, FloatCast, FloatWidth, IntCast, Sign, signed_ty};
 
 /// A text variable: something the emitted pseudo-C can name and assign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -650,8 +652,9 @@ pub(super) enum Expr {
     Ternary(Box<Cond>, Box<Expr>, Box<Expr>),
     /// Sign-extend the low `bits` of the operand to 64 bits.
     Sext(Box<Expr>, u8),
-    /// Convert the value to another type (`(float)x`, `(int32_t)x`).
-    Cast(Box<Expr>, Ty),
+    /// Convert the value to another type (`(float)x`, `(uint32_t)x`), as
+    /// the [`CastKind`] the instruction made says.
+    Cast(Box<Expr>, Ty, CastKind),
     /// The same bits read as another type of the same width: `movd eax,
     /// xmm0`, or a float stored and loaded back as an integer.
     Bitcast(Box<Expr>, Ty),
@@ -748,7 +751,7 @@ impl Expr {
             Expr::Un(_, e)
             | Expr::Deref(e, _)
             | Expr::Sext(e, _)
-            | Expr::Cast(e, _)
+            | Expr::Cast(e, ..)
             | Expr::Bitcast(e, _) => 1 + e.size(),
             Expr::Call(_, args) | Expr::Helper(_, args) => {
                 1 + args.iter().map(Expr::size).sum::<usize>()
@@ -786,7 +789,7 @@ impl Expr {
             Expr::Un(_, e)
             | Expr::Deref(e, _)
             | Expr::Sext(e, _)
-            | Expr::Cast(e, _)
+            | Expr::Cast(e, ..)
             | Expr::Bitcast(e, _) => e.any_var(pred),
             Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().any(|a| a.any_var(pred)),
             Expr::Cond(c) => c.any_var(pred),
@@ -808,7 +811,7 @@ impl Expr {
             Expr::Un(_, e)
             | Expr::Deref(e, _)
             | Expr::Sext(e, _)
-            | Expr::Cast(e, _)
+            | Expr::Cast(e, ..)
             | Expr::Bitcast(e, _) => e.partial_idiom(),
             Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().any(Expr::partial_idiom),
             Expr::Cond(_) => false,
@@ -826,7 +829,7 @@ impl Expr {
             Expr::Var(Key::Global(..)) => true,
             Expr::Const(_) | Expr::Str(_) | Expr::Sp(_) | Expr::Var(_) | Expr::FConst(..) => false,
             Expr::Bin(_, l, r) => l.mem_dependent() || r.mem_dependent(),
-            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, _) | Expr::Bitcast(e, _) => {
+            Expr::Un(_, e) | Expr::Sext(e, _) | Expr::Cast(e, ..) | Expr::Bitcast(e, _) => {
                 e.mem_dependent()
             }
             Expr::Call(_, args) | Expr::Helper(_, args) => args.iter().any(Expr::mem_dependent),
@@ -844,7 +847,7 @@ impl Expr {
             Expr::Un(_, e)
             | Expr::Deref(e, _)
             | Expr::Sext(e, _)
-            | Expr::Cast(e, _)
+            | Expr::Cast(e, ..)
             | Expr::Bitcast(e, _) => e.min_sp(),
             Expr::Call(_, args) | Expr::Helper(_, args) => {
                 args.iter().filter_map(Expr::min_sp).min()
@@ -876,7 +879,7 @@ impl Expr {
             Expr::Un(op, e) => Expr::Un(*op, Box::new(e.subst(from, to))),
             Expr::Deref(e, t) => Expr::Deref(Box::new(e.subst(from, to)), *t),
             Expr::Sext(e, b) => Expr::Sext(Box::new(e.subst(from, to)), *b),
-            Expr::Cast(e, t) => Expr::Cast(Box::new(e.subst(from, to)), *t),
+            Expr::Cast(e, t, c) => Expr::Cast(Box::new(e.subst(from, to)), *t, *c),
             Expr::Bitcast(e, t) => Expr::Bitcast(Box::new(e.subst(from, to)), *t),
             Expr::Call(f, args) => {
                 Expr::Call(f.clone(), args.iter().map(|a| a.subst(from, to)).collect())
@@ -913,7 +916,7 @@ impl Expr {
     pub(super) fn is_float(&self) -> bool {
         match self {
             Expr::FConst(..) => true,
-            Expr::Deref(_, ty) | Expr::Cast(_, ty) | Expr::Bitcast(_, ty) => {
+            Expr::Deref(_, ty) | Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) => {
                 matches!(ty, Ty::F32 | Ty::F64)
             }
             Expr::Bin(op, ..) => op.is_float(),
@@ -926,7 +929,7 @@ impl Expr {
                 matches!(f.as_str(), "__lane_f32" | "__lane_f64")
                     || super::lift_a64::mem::libm_width(f).is_some()
             }
-            Expr::Helper(h, _) => matches!(h, Helper::Fabs | Helper::Rint),
+            Expr::Helper(h, _) => *h == Helper::Fabs,
             Expr::Ternary(_, a, b) => a.is_float() || b.is_float(),
             Expr::Const(_)
             | Expr::Var(_)
@@ -1288,20 +1291,6 @@ impl Cond {
             }
             C::None | C::o | C::no | C::p | C::np => return None,
         })
-    }
-}
-
-/// Returns the C signed integer type of `bits` bits.
-///
-/// # Arguments
-///
-/// * `bits` - Width in bits; rounded up to the next C type.
-pub(super) fn signed_ty(bits: u8) -> &'static str {
-    match bits {
-        0..=8 => "int8_t",
-        9..=16 => "int16_t",
-        17..=32 => "int32_t",
-        _ => "int64_t",
     }
 }
 
@@ -2137,7 +2126,7 @@ fn invokes(e: &Expr) -> bool {
         Expr::Un(_, a)
         | Expr::Deref(a, _)
         | Expr::Sext(a, _)
-        | Expr::Cast(a, _)
+        | Expr::Cast(a, ..)
         | Expr::Bitcast(a, _) => invokes(a),
         Expr::Cond(c) => match &c.flags {
             Flags::Cmp(l, r, _)
@@ -2672,7 +2661,7 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
                 }
                 out.len() <= 2
             }
-            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, _) | Expr::Bitcast(a, _) => {
+            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, ..) | Expr::Bitcast(a, _) => {
                 leaves(a, out)
             }
             Expr::Bin(_, a, b) => leaves(a, out) && leaves(b, out),
@@ -2692,7 +2681,7 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
             Expr::Bin(Op::And | Op::Or | Op::Xor, ..) => true,
             Expr::Bin(_, a, b) => bitwise(a) || bitwise(b),
             Expr::Un(UnOp::Not, _) => true,
-            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, _) | Expr::Bitcast(a, _) => {
+            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, ..) | Expr::Bitcast(a, _) => {
                 bitwise(a)
             }
             _ => false,
@@ -2702,7 +2691,7 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
     fn nodes(e: &Expr) -> usize {
         match e {
             Expr::Bin(_, a, b) => 1 + nodes(a) + nodes(b),
-            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, _) | Expr::Bitcast(a, _) => {
+            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, ..) | Expr::Bitcast(a, _) => {
                 1 + nodes(a)
             }
             Expr::Ternary(_, a, b) => 1 + nodes(a) + nodes(b),
@@ -2770,7 +2759,7 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
         }
         match e {
             Expr::Bin(_, a, b) | Expr::Ternary(_, a, b) => mentions(a, x, y) || mentions(b, x, y),
-            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, _) | Expr::Bitcast(a, _) => {
+            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, ..) | Expr::Bitcast(a, _) => {
                 mentions(a, x, y)
             }
             _ => false,
@@ -2805,7 +2794,7 @@ fn mba_linear(op: Op, l: &Expr, r: &Expr, bits: u8) -> Option<Expr> {
             }
             Expr::Bin(Op::And | Op::Or | Op::Xor, a, b) => bitwise(a, x, y) && bitwise(b, x, y),
             Expr::Bin(_, a, b) | Expr::Ternary(_, a, b) => linear(a, x, y) && linear(b, x, y),
-            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, _) | Expr::Bitcast(a, _) => {
+            Expr::Un(_, a) | Expr::Sext(a, _) | Expr::Cast(a, ..) | Expr::Bitcast(a, _) => {
                 linear(a, x, y)
             }
             _ => true,
@@ -3095,7 +3084,8 @@ pub(super) fn fold(op: Op, l: Expr, r: Expr, bits: u8) -> Expr {
         return Expr::Const(v & m);
     }
     match (op, &l, &r) {
-        (Op::Xor | Op::Sub, a, b) if a == b => return Expr::Const(0),
+        (Op::Xor | Op::Sub | Op::USubO(_), a, b) if a == b => return Expr::Const(0),
+        (Op::USubO(_), Expr::Const(0), Expr::Cond(_)) => return r,
         (Op::Add | Op::Sub | Op::Or | Op::Xor | Op::Shl | Op::Shr | Op::Sar, _, Expr::Const(0)) => {
             return l;
         }
@@ -3118,12 +3108,8 @@ pub(super) fn fold(op: Op, l: Expr, r: Expr, bits: u8) -> Expr {
         }
         (Op::Add, Expr::Bin(Op::Add, x, c1), Expr::Const(c2)) => {
             if let Expr::Const(c1) = **c1 {
-                return fold(
-                    Op::Add,
-                    (**x).clone(),
-                    Expr::Const(c1.wrapping_add(*c2)),
-                    bits,
-                );
+                let c = Expr::Const(c1.wrapping_add(*c2));
+                return fold(Op::Add, (**x).clone(), c, bits);
             }
         }
         (Op::Sub, Expr::Const(0), _) => return unary(UnOp::Neg, r, bits),
@@ -3227,7 +3213,7 @@ pub(super) fn table_index(e: &Expr) -> Option<Expr> {
         Expr::Un(_, x)
         | Expr::Deref(x, _)
         | Expr::Sext(x, _)
-        | Expr::Cast(x, _)
+        | Expr::Cast(x, ..)
         | Expr::Bitcast(x, _) => table_index(x),
         Expr::Const(_)
         | Expr::Var(_)
@@ -3248,7 +3234,7 @@ pub(super) fn table_index(e: &Expr) -> Option<Expr> {
 /// * `e` - Any expression; unknown shapes yield all ones.
 pub(super) fn known_bits(e: &Expr) -> u64 {
     let typed_mask = |x: Option<&Expr>| match x {
-        Some(Expr::Cast(_, ty) | Expr::Bitcast(_, ty) | Expr::Deref(_, ty)) => mask_bits(ty.bits()),
+        Some(Expr::Cast(_, t, _) | Expr::Bitcast(_, t) | Expr::Deref(_, t)) => mask_bits(t.bits()),
         _ => u64::MAX,
     };
     match e {

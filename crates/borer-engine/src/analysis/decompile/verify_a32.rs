@@ -314,7 +314,7 @@ fn vfp(ran: &Ran<'_, Machine<'_>, ()>, out: &mut Verified) {
 )]
 mod tests {
     use super::{Machine, compare, run};
-    use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, Key, Op, Ty};
+    use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, FloatCast, Key, Op, Ty};
     use crate::analysis::decompile::lift_a32::decode_blocks;
     use crate::analysis::decompile::verify::{Ran, function_ctx};
     use crate::analysis::decompile::verify_testing::{AT, image, tried};
@@ -405,7 +405,7 @@ mod tests {
     fn a_vfp_difference_the_other_way_round_is_caught() {
         let d = |n| Box::new(Expr::Var(Key::A32(Reg::D(n))));
         let swapped = |ran: &mut Ran<'_, Machine<'_>, ()>| {
-            let wrong = Expr::Cast(Box::new(Expr::Bin(Op::FSub, d(2), d(1))), Ty::F64);
+            let wrong = FloatCast::Resize.cast(Expr::Bin(Op::FSub, d(2), d(1)), Ty::F64);
             ran.env.vals.insert(Key::A32(Reg::D(0)), wrong);
         };
         // ASM: vsub.f64 d0, d1, d2 ; bx lr

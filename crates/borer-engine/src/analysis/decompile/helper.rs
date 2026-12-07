@@ -1234,7 +1234,7 @@ fn rdtsc_part(part: u8) -> &'static str {
 /// * `word` - The machine word's width, the width of anything untyped.
 pub(super) fn arg_bits(e: &Expr, word: u8) -> u8 {
     match e {
-        Expr::Cast(_, ty) | Expr::Bitcast(_, ty) | Expr::Deref(_, ty) => ty.bits().min(word),
+        Expr::Cast(_, ty, _) | Expr::Bitcast(_, ty) | Expr::Deref(_, ty) => ty.bits().min(word),
         Expr::Const(_)
         | Expr::Var(_)
         | Expr::Str(_)

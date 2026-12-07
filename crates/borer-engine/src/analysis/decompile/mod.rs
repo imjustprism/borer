@@ -243,6 +243,8 @@ struct Ctx<'a> {
     escape_floor: Option<i64>,
     /// Some instruction (not a call) writes rax: `ret` returns it.
     rax_written: bool,
+    /// The library prototype the function follows ([`header::library`]).
+    library: Option<header::Library>,
     /// The function returns nothing: its signature says `void`, or it has
     /// none and no caller reads the return register after calling it, so a
     /// stale `rax` at `ret` is not a result.
@@ -388,6 +390,8 @@ struct Ctx<'a> {
     /// The program's import name tables, taken from the memo the first time
     /// the lift reads them ([`lift::ImportNames`]).
     imports: std::sync::OnceLock<std::sync::Arc<lift::ImportNames>>,
+    /// The float parameters by position ([`header::Params::floats`]).
+    float_params: std::sync::Arc<BTreeMap<u8, Ty>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -452,6 +456,7 @@ impl<'a> Ctx<'a> {
             word: self.conv.word,
             slot_types: self.slot_types.clone(),
             global_types: self.global_types.clone(),
+            float_params: self.float_params.clone(),
         }
     }
 }
@@ -800,6 +805,7 @@ fn new_ctx<'a>(
         globals: BTreeSet::new(),
         escape_floor: None,
         rax_written: false,
+        library: None,
         unused_result: false,
         variadic: false,
         this_param: false,
@@ -852,6 +858,7 @@ fn new_ctx<'a>(
         sites: BTreeSet::new(),
         returns_value: f.returns_value,
         imports: std::sync::OnceLock::new(),
+        float_params: std::sync::Arc::default(),
     }
 }
 
@@ -1470,17 +1477,13 @@ fn decompile_in<L: Lifter>(
     ctx.stack_params = shape.stack;
     ctx.arg_count = shape.count;
     ctx.arg_floats = shape.floats();
-    ctx.rax_written = L::writes_result(&ctx, &code);
+    let (stated_returns, declared_returns) = header::returns(&mut ctx, f, &shape);
+    ctx.rax_written = L::writes_result(&ctx, &code)
+        || matches!(
+            ctx.library.as_ref().map(|l| l.returns),
+            Some(lift::Returns::Int(_))
+        );
     let word = u8::try_from(bitness).unwrap_or(64);
-    let stated_returns = ctx.stated.map(|p| match &p.ret {
-        None => lift::Returns::Nothing,
-        Some(ty) => lift::Returns::of(ty.pass(&overlay.types, word, program.format), word),
-    });
-    ctx.unused_result = match (stated_returns, &f.signature) {
-        (Some(r), _) => r == lift::Returns::Nothing,
-        (None, Some(s)) => s.ret == "void",
-        (None, None) => f.returns_value == Some(false),
-    };
     let hidden =
         usize::from(ctx.stated.is_none() && f.signature.as_ref().is_some_and(|s| s.by_pointer));
     ctx.ret_lane = match stated_returns {
@@ -1494,7 +1497,7 @@ fn decompile_in<L: Lifter>(
             bitness,
         ),
     };
-    ctx.ret_float = match stated_returns {
+    ctx.ret_float = match declared_returns {
         Some(r) => matches!(r, lift::Returns::Float(_)),
         None => f
             .signature
@@ -1506,13 +1509,14 @@ fn decompile_in<L: Lifter>(
         && ctx.stated.is_none()
         && f.signature.is_none()
         && f.ret_float.is_none()
+        && ctx.library.is_none()
         && lift::sse_callee(&ctx, Some(f.entry)).returns;
     if ctx.ret_sse {
         ctx.ret_float = true;
         ctx.unused_result = false;
     }
     ctx.rax_written |= ctx.ret_float && (bitness == 64 || ctx.ret_sse);
-    let ret_width = match stated_returns {
+    let ret_width = match declared_returns {
         Some(lift::Returns::Float(w)) => Some(w),
         Some(lift::Returns::Nothing | lift::Returns::Int(_)) => None,
         None => ctx.ret_float.then(|| {
@@ -1567,9 +1571,10 @@ fn decompile_in<L: Lifter>(
     };
     lap.end(crate::timing::Step::Decode);
     let (_, _, mut recorded, _) = dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &[]);
+    let params = header::params::<L>(&ctx, f, &shape, &code, &succs);
+    ctx.float_params = params.floats.clone();
     ctx.frame.solve(&ctx.overlay.choices);
-    let floats: Vec<i64> = ctx.frame.floats().collect();
-    ctx.sites.extend(floats.into_iter().map(Site::Slot));
+    ctx.sites.extend(ctx.frame.floats().map(Site::Slot));
     widen_slots(&mut recorded);
     let mut succs_eh = succs.clone();
     for (root, feeders) in &plan.roots {
@@ -1702,18 +1707,18 @@ fn decompile_in<L: Lifter>(
     let ends = st.ends(&ctx, cleanup, skip);
     let spelled = ctx.spelled.take();
     let body = Traced::seeded(body, spelled.as_ref());
-    let (drops, tails) = value_tails(f, &ctx, skip, stated_returns);
+    let (drops, tails) = value_tails(f, &ctx, skip, declared_returns);
     let body = body.map(|b| cir::fold(b, &plan.regions, ends.as_ref(), tails));
     let body = body.map_if(drops, drop_returned_values);
-    let returns_nothing = match stated_returns {
+    let returns_nothing = match declared_returns {
         Some(r) => r == lift::Returns::Nothing,
-        None => f.signature.as_ref().map_or_else(
+        None => f.signature.as_ref().map(|s| s.ret.as_str()).map_or_else(
             || {
                 !body
                     .lines()
                     .any(|l| matches!(l.trim().strip_prefix("return "), Some(v) if v != ";"))
             },
-            |s| s.ret == "void",
+            |r| r == "void",
         ),
     };
     let [result_reg, second_reg] = L::result_keys(bitness).map(|k| ctx.names().key(k));
@@ -1746,36 +1751,23 @@ fn decompile_in<L: Lifter>(
         apply_results(b, &ctx.result_groups)
     });
     let names = ctx.names();
-    let mut user_typed = typed_globals(
-        overlay,
-        &ctx.globals,
-        &names,
-        u64::try_from(ctx.conv.word).unwrap_or(8),
-    );
+    let word_bytes = u64::try_from(ctx.conv.word).unwrap_or(8);
+    let mut user_typed = typed_globals(overlay, &ctx.globals, &names, word_bytes);
     user_typed.extend(declared::typed_pointers(
-        overlay,
-        f.entry,
-        &names,
-        u64::try_from(ctx.conv.word).unwrap_or(8),
+        overlay, f.entry, &names, word_bytes,
     ));
-    for (var, fields) in declared::debug_pointers(
-        &program.debug_types,
-        &ctx.debug_params,
-        &names,
-        u64::try_from(ctx.conv.word).unwrap_or(8),
-    )
-    .into_iter()
-    .chain(api_typed(
-        &body,
-        program.format,
-        u64::try_from(ctx.conv.word).unwrap_or(8),
-    ))
-    .chain(globals::debug_typed(
-        program,
-        &ctx.globals,
-        &names,
-        u64::try_from(ctx.conv.word).unwrap_or(8),
-    )) {
+    let debug_typed =
+        declared::debug_pointers(&program.debug_types, &ctx.debug_params, &names, word_bytes);
+    for (var, fields) in debug_typed
+        .into_iter()
+        .chain(api_typed(&body, program.format, word_bytes))
+        .chain(globals::debug_typed(
+            program,
+            &ctx.globals,
+            &names,
+            word_bytes,
+        ))
+    {
         if !user_typed.iter().any(|(v, _)| *v == var) {
             user_typed.push((var, fields));
         }
@@ -1792,13 +1784,12 @@ fn decompile_in<L: Lifter>(
     let value_return = body
         .lines()
         .any(|l| matches!(l.trim().strip_prefix("return "), Some(v) if v != ";"));
-    let typed = L::param_types(&ctx, &code, &succs, entry_block);
     let header::Head {
         name,
         ret_ty,
         params,
         wide,
-    } = header::head(&ctx, f, &shape, &names, &typed, value_return);
+    } = header::head(&ctx, f, &params, value_return);
     let suffix = f
         .signature
         .as_ref()

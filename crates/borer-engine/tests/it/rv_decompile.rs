@@ -1319,3 +1319,23 @@ fn a_second_result_register_keeps_its_init_under_its_guard() {
         "// sub_10020 @ 0x10020: 5 instructions, 4 blocks\n// signature: uint32_t sub_10020(uint32_t a1)\n// hands back x11: a caller reads it after the call\nuint32_t x11;\n\nif (a1 != 0) {\n  x11 = 0;\n  do {\n    x11 += 1;\n  } while (a1 != x11);\n}\nreturn a1;\n"
     );
 }
+
+/// `fcvt.d.lu` of a loaded word converts the sign-extended register as an
+/// unsigned integer.
+///
+/// `lw` sign-extends, so a negative word is a register above 2^63, and the
+/// unsigned conversion of it is near 1.8e19, not the negative number C
+/// would convert from the `int32_t`.
+#[test]
+fn an_unsigned_conversion_of_a_loaded_word_is_unsigned() {
+    let code = [
+        (0x0005_2503, 4), // ASM: lw a0, 0(a0)
+        (0xd235_7553, 4), // ASM: fcvt.d.lu fa0, a0
+        (0x0000_8067, 4), // ASM: ret
+    ];
+    let text = decompiled(&code, Arch::RiscV64).concat();
+    assert!(
+        text.contains("return (double)(uint64_t)(int32_t)*(uint32_t*)a1;"),
+        "{text}"
+    );
+}

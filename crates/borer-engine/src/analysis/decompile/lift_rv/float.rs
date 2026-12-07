@@ -23,7 +23,8 @@
 //! and only the bits an `fmv` or a store then shows differ.
 
 use super::super::expr::{
-    Cc, Cond, Expr, Flags, Key, Op, Ty, UnOp, bitcast, fold, mask, mask_bits, sign_extend,
+    Cc, Cond, Expr, Flags, FloatCast, Key, Op, Sign, Ty, UnOp, bitcast, fold, mask, mask_bits,
+    sign_extend,
 };
 use super::super::fcmp::FPred;
 use super::super::helper::Helper;
@@ -195,7 +196,7 @@ impl Lift<'_, '_> {
                 rm,
             } if to == Fmt::D || matches!(rm, RNE | DYN) => {
                 let x = self.fread(rs1, from)?;
-                self.write(rd, Expr::Cast(Box::new(x), ty(to)));
+                self.write(rd, FloatCast::Resize.cast(x, ty(to)));
             }
             FOp::Sqrt { .. }
             | FOp::Fused { .. }
@@ -378,13 +379,13 @@ impl Lift<'_, '_> {
             return None;
         }
         let v = self.get(rs1);
-        let n = match int {
-            IntFmt::W => Expr::Sext(Box::new(v), 32),
-            IntFmt::Wu => mask(v, mask_bits(32)),
-            IntFmt::L => Expr::Sext(Box::new(v), 64),
-            IntFmt::Lu => v,
+        let (n, sign) = match int {
+            IntFmt::W => (Expr::Sext(Box::new(v), 32), Sign::Signed),
+            IntFmt::Wu => (mask(v, mask_bits(32)), Sign::Unsigned),
+            IntFmt::L => (Expr::Sext(Box::new(v), 64), Sign::Signed),
+            IntFmt::Lu => (v, Sign::Unsigned),
         };
-        self.write(rd, Expr::Cast(Box::new(n), ty(fmt)));
+        self.write(rd, FloatCast::FromInt(sign).cast(n, ty(fmt)));
         Some(())
     }
 }

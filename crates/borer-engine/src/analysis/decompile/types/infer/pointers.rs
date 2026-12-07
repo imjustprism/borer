@@ -117,6 +117,16 @@ pub(super) fn pointed_at(lines: &[String], param: &str) -> Option<&'static str> 
     Some(ty)
 }
 
+/// The casts to an integer narrower than a pointer, signed or a truncation.
+const NARROW_CASTS: [&str; 6] = [
+    "(int8_t)",
+    "(int16_t)",
+    "(int32_t)",
+    "(uint8_t)",
+    "(uint16_t)",
+    "(uint32_t)",
+];
+
 /// Collects the widths and offsets of the loads and stores through one
 /// name, for [`pointed_at`].
 ///
@@ -132,7 +142,7 @@ pub(super) fn pointed_at(lines: &[String], param: &str) -> Option<&'static str> 
 ///
 /// Whether some access indexes from the name rather than reading at a
 /// constant offset ([`pointee_type`]), or `None` when a use casts the
-/// name to a narrow signed integer, which no pointer is.
+/// name to a narrow integer ([`NARROW_CASTS`]), which no pointer is.
 fn accesses(
     lines: &[String],
     name: &str,
@@ -149,10 +159,7 @@ fn accesses(
                 offsets.extend([0, 1]);
                 continue;
             }
-            if ["(int8_t)", "(int16_t)", "(int32_t)"]
-                .iter()
-                .any(|c| head.ends_with(c))
-            {
+            if NARROW_CASTS.iter().any(|c| head.ends_with(c)) {
                 return None;
             }
             for (ty, width) in LOAD_TYPES {

@@ -15,9 +15,11 @@ use std::collections::BTreeMap;
 
 use crate::isa::x86::ConditionCode;
 
-use super::super::expr::{Cc, Cond, Expr, Flags, Key, Op, Ty, UnOp as EUn, tls_slot};
+use super::super::expr::{
+    CastKind, Cc, Cond, Expr, Flags, FloatCast, IntCast, Key, Op, Sign, Ty, UnOp as EUn, tls_slot,
+};
 use super::super::fcmp::FPred;
-use super::super::floats::declared_float;
+use super::super::floats::{declared_float, operand_width};
 use super::super::helper::{Helper, Operands, arg_bits};
 use super::super::round_to_int::fcvt_float_width;
 use super::super::verify::EVAL_DEPTH;
@@ -229,11 +231,11 @@ impl<'a> Builder<'a> {
         let d = depth.checked_sub(1)?;
         match e {
             Expr::Deref(_, Ty::F32)
-            | Expr::Cast(_, Ty::F32)
+            | Expr::Cast(_, Ty::F32, _)
             | Expr::Bitcast(_, Ty::F32)
             | Expr::FConst(_, Ty::F32) => Some(32),
             Expr::Deref(_, Ty::F64)
-            | Expr::Cast(_, Ty::F64)
+            | Expr::Cast(_, Ty::F64, _)
             | Expr::Bitcast(_, Ty::F64)
             | Expr::FConst(_, Ty::F64) => Some(64),
             Expr::Var(Key::Tmp(id)) => self.float_width_in(self.temps.get(id)?, d),
@@ -414,25 +416,14 @@ impl<'a> Builder<'a> {
                 let x = self.lower(inner, d);
                 self.sext(x, *bits)
             }
-            Expr::Cast(inner, ty @ (Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64)) => {
-                let x = self.lower(inner, d);
-                let to = ty.bits();
-                match self.float_width(inner) {
-                    Some(fb) => {
-                        let x = self.reread(x, fb);
-                        self.emit(
-                            Inst::Convert {
-                                to: MTy::I(to),
-                                signed: true,
-                                x,
-                            },
-                            MTy::I(to),
-                        )
-                    }
-                    None => self.int(x, to),
-                }
+            Expr::Cast(_, Ty::U128, _) | Expr::Bitcast(_, Ty::U128) => self.undef(Hole::Width),
+            Expr::Cast(inner, ty, CastKind::Int(IntCast::FromFloat(_))) => {
+                self.truncate(inner, *ty, d)
             }
-            Expr::Cast(_, Ty::U128) | Expr::Bitcast(_, Ty::U128) => self.undef(Hole::Width),
+            Expr::Cast(inner, ty, CastKind::Int(IntCast::Zext | IntCast::Trunc)) => {
+                let x = self.lower(inner, d);
+                self.int(x, ty.bits())
+            }
             Expr::Bitcast(inner, ty) => {
                 let x = self.lower(inner, d);
                 let bits = self.int(x, ty.bits());
@@ -443,7 +434,7 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            Expr::Cast(inner, to @ (Ty::F32 | Ty::F64)) => self.float_cast(inner, *to, d),
+            Expr::Cast(inner, to, CastKind::Float(conv)) => self.float_cast(inner, *to, *conv, d),
             Expr::Helper(h, args) => self.helper(*h, args, d),
             Expr::Call(name, args) => {
                 let lane = match name.as_str() {
@@ -489,24 +480,85 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The float width a conversion reads `inner` at ([`operand_width`]),
+    /// a bare variable's the one its declaration gives.
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - The conversion's operand.
+    fn cast_width(&self, inner: &Expr) -> Option<u8> {
+        let declared = |e: &Expr| self.declared.and_then(|types| declared_float(types, e));
+        operand_width(inner, |e| self.float_width(e).or_else(|| declared(e)))
+    }
+
+    /// Lowers a float truncated toward zero to the signed integer `ty`, at
+    /// the width the float carries, a bare variable was declared at or a
+    /// global is keyed by; a float of no width is a hole.
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - The cast's operand.
+    /// * `ty` - The integer type.
+    /// * `d` - How much deeper to lower.
+    fn truncate(&mut self, inner: &Expr, ty: Ty, d: u8) -> Val {
+        let Some(fb) = self.cast_width(inner) else {
+            return self.undef(Hole::Width);
+        };
+        let x = self.lower(inner, d);
+        let x = self.reread(x, fb);
+        let to = MTy::I(ty.bits());
+        self.emit(
+            Inst::Convert {
+                to,
+                signed: true,
+                x,
+            },
+            to,
+        )
+    }
+
     /// Lowers a float cast of `inner` the way the expression evaluator
-    /// reads it: a float converted, a bare variable as the float it is
-    /// declared, a float operation its own type does not say computed at
-    /// the cast's width, a bitwise cut of a float's encoding or of a
-    /// variable declared wider than the cast reinterpreted, else an
-    /// integer converted.
+    /// reads it ([`super::super::floats::cast_float`]): an integer
+    /// converted at its sign, an encoding reinterpreted, and a resize of a
+    /// float converted, or of a float operation its own type does not say
+    /// computed at the cast's width.
     ///
     /// # Arguments
     ///
     /// * `inner` - The cast's operand.
     /// * `to` - [`Ty::F32`] or [`Ty::F64`].
+    /// * `conv` - The conversion.
     /// * `d` - How much deeper to lower.
-    fn float_cast(&mut self, inner: &Expr, to: Ty, d: u8) -> Val {
+    fn float_cast(&mut self, inner: &Expr, to: Ty, conv: FloatCast, d: u8) -> Val {
         let tb = to.bits();
         let ty = if tb == 32 { MTy::F32 } else { MTy::F64 };
-        let declared = self.declared;
-        let named = |e: &Expr| declared.and_then(|types| declared_float(types, e));
-        if let Some(fb) = self.float_width(inner).or_else(|| named(inner)) {
+        let signed = match conv {
+            FloatCast::FromInt(Sign::Signed) => true,
+            FloatCast::FromInt(Sign::Unsigned) => false,
+            FloatCast::Encoding => {
+                let x = self.lower(inner, d);
+                let x = self.int(x, 64);
+                return self.reread(x, tb);
+            }
+            FloatCast::Resize => return self.resize(inner, tb, d),
+        };
+        let x = self.lower(inner, d);
+        let x = self.int(x, 64);
+        self.emit(Inst::Convert { to: ty, signed, x }, ty)
+    }
+
+    /// Lowers a float resized to `tb` bits: a float of a width it carries
+    /// or a bare variable was declared at converted, or a float operation
+    /// its own type does not say computed at `tb`.
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - The cast's operand.
+    /// * `tb` - The width written, 32 or 64.
+    /// * `d` - How much deeper to lower.
+    fn resize(&mut self, inner: &Expr, tb: u8, d: u8) -> Val {
+        let ty = if tb == 32 { MTy::F32 } else { MTy::F64 };
+        if let Some(fb) = self.cast_width(inner) {
             let x = self.lower(inner, d);
             return if fb == tb {
                 self.reread(x, fb)
@@ -516,7 +568,7 @@ impl<'a> Builder<'a> {
         }
         let wrong = |e: &Expr| matches!(e, Expr::FConst(_, t) if t.bits() != tb);
         match inner {
-            Expr::Bin(op, _, _) if op.is_float() => return self.float_at(inner, tb, d),
+            Expr::Bin(op, _, _) if op.is_float() => self.float_at(inner, tb, d),
             Expr::Un(op @ (EUn::Sqrt | EUn::Fabs), x) if !wrong(x) => {
                 let x = self.lower(x, d);
                 let fop = if *op == EUn::Sqrt {
@@ -524,21 +576,11 @@ impl<'a> Builder<'a> {
                 } else {
                     FUnOp::Abs
                 };
-                return self.fun(fop, x, tb);
+                self.fun(fop, x, tb)
             }
             Expr::Un(EUn::Neg, x) if x.is_float() && !wrong(x) => {
                 let x = self.lower(x, d);
-                return self.fun(FUnOp::Neg, x, tb);
-            }
-            Expr::Bin(op @ (Op::And | Op::Or | Op::Xor), l, r)
-                if [l, r]
-                    .iter()
-                    .any(|e| e.is_float() || named(e).is_some_and(|w| w > tb)) =>
-            {
-                let (a, b) = (self.lower(l, d), self.lower(r, d));
-                let (a, b) = (self.int(a, 64), self.int(b, 64));
-                let v = self.int_bin(*op, a, b);
-                return self.reread(v, tb);
+                self.fun(FUnOp::Neg, x, tb)
             }
             Expr::Const(_)
             | Expr::FConst(..)
@@ -554,19 +596,8 @@ impl<'a> Builder<'a> {
             | Expr::Cast(..)
             | Expr::Bitcast(..)
             | Expr::Call(..)
-            | Expr::Helper(..) => {}
+            | Expr::Helper(..) => self.undef(Hole::Width),
         }
-        let (x, signed) = match inner {
-            Expr::Sext(x, bits) => {
-                let x = self.lower(x, d);
-                (self.sext(x, *bits), true)
-            }
-            other => {
-                let x = self.lower(other, d);
-                (self.int(x, 64), false)
-            }
-        };
-        self.emit(Inst::Convert { to: ty, signed, x }, ty)
     }
 
     /// Lowers a float operation whose operands carry no float type at the

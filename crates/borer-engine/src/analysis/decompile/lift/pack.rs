@@ -9,7 +9,10 @@
 
 use crate::isa::x86::{ConditionCode, Register};
 
-use super::super::expr::{Cc, Cond, Expr, Flags, Key, Op, Ty, UnOp, a64_code, a64_reg};
+use super::super::expr::{
+    CastKind, Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Op, Sign, Ty, UnOp,
+    a64_code, a64_reg,
+};
 use super::super::fcmp::FPred;
 use super::super::helper::Helper;
 use super::{ArgAt, Call, Callee, Effect, EffectKind, Routine, Shown};
@@ -113,6 +116,44 @@ fn ty_code(ty: Ty) -> u8 {
         Ty::F32 => 5,
         Ty::F64 => 6,
     }
+}
+
+/// The packed code of a conversion, which [`conv_of`] reads back.
+///
+/// # Arguments
+///
+/// * `conv` - The conversion.
+fn conv_code(conv: CastKind) -> u8 {
+    match conv {
+        CastKind::Int(IntCast::Zext) => 0,
+        CastKind::Int(IntCast::Trunc) => 1,
+        CastKind::Int(IntCast::FromFloat(FloatWidth::Double)) => 2,
+        CastKind::Int(IntCast::FromFloat(FloatWidth::Single)) => 7,
+        CastKind::Float(FloatCast::FromInt(Sign::Signed)) => 3,
+        CastKind::Float(FloatCast::Resize) => 4,
+        CastKind::Float(FloatCast::Encoding) => 5,
+        CastKind::Float(FloatCast::FromInt(Sign::Unsigned)) => 6,
+    }
+}
+
+/// The conversion a packed code names, or `None` for a code
+/// [`conv_code`] gives none.
+///
+/// # Arguments
+///
+/// * `code` - The packed code.
+fn conv_of(code: u8) -> Option<CastKind> {
+    Some(match code {
+        0 => CastKind::Int(IntCast::Zext),
+        1 => CastKind::Int(IntCast::Trunc),
+        2 => CastKind::Int(IntCast::FromFloat(FloatWidth::Double)),
+        7 => CastKind::Int(IntCast::FromFloat(FloatWidth::Single)),
+        3 => CastKind::Float(FloatCast::FromInt(Sign::Signed)),
+        4 => CastKind::Float(FloatCast::Resize),
+        5 => CastKind::Float(FloatCast::Encoding),
+        6 => CastKind::Float(FloatCast::FromInt(Sign::Unsigned)),
+        _ => return None,
+    })
 }
 
 /// The types by packed code.
@@ -413,9 +454,10 @@ impl Writer<'_> {
                 self.byte(*bits);
                 self.expr(x);
             }
-            Expr::Cast(x, ty) => {
+            Expr::Cast(x, ty, conv) => {
                 self.byte(10);
                 self.byte(ty_code(*ty));
+                self.byte(conv_code(*conv));
                 self.expr(x);
             }
             Expr::Bitcast(x, ty) => {
@@ -763,7 +805,10 @@ impl Reader<'_> {
             }
             10 => {
                 let ty = self.ty()?;
-                Expr::Cast(self.boxed()?, ty)
+                let conv = conv_of(self.byte()?)?;
+                let float = matches!(ty, Ty::F32 | Ty::F64);
+                (float == matches!(conv, CastKind::Float(_))).then_some(())?;
+                Expr::Cast(self.boxed()?, ty, conv)
             }
             14 => {
                 let ty = self.ty()?;
@@ -926,20 +971,52 @@ mod tests {
     use crate::isa::x86::{ConditionCode, Register};
 
     use super::{
-        Packed, ROUTINES, SHOWNS, TYS, UNOPS, op_code, op_of, pack, shown_code, ty_code, unop_code,
+        Packed, ROUTINES, SHOWNS, TYS, UNOPS, conv_code, conv_of, op_code, op_of, pack, shown_code,
+        ty_code, unop_code,
     };
-    use crate::analysis::decompile::expr::{Cc, Cond, Expr, Flags, Key, Op, Ty, UnOp};
+    use crate::analysis::decompile::expr::{
+        CastKind, Cc, Cond, Expr, Flags, FloatCast, FloatWidth, IntCast, Key, Op, Sign, Ty, UnOp,
+    };
     use crate::analysis::decompile::helper::Helper;
     use crate::analysis::decompile::lift::{
         ArgAt, Call, Callee, Effect, EffectKind, Routine, Shown,
     };
 
-    /// Every code a type, an operator or a call's showing packs to reads
-    /// back as itself.
+    /// Every code a type, a conversion, an operator or a call's showing
+    /// packs to reads back as itself.
     #[test]
     fn every_code_reads_back() {
         for ty in TYS {
             assert_eq!(TYS[usize::from(ty_code(ty))], ty);
+        }
+        let convs: Vec<u8> = (0..=u8::MAX).filter(|&c| conv_of(c).is_some()).collect();
+        assert_eq!(convs, [0, 1, 2, 3, 4, 5, 6, 7]);
+        for code in convs {
+            assert_eq!(conv_of(code).map(conv_code), Some(code));
+        }
+        let every = [
+            CastKind::Int(IntCast::Zext),
+            CastKind::Int(IntCast::Trunc),
+            CastKind::Int(IntCast::FromFloat(FloatWidth::Single)),
+            CastKind::Int(IntCast::FromFloat(FloatWidth::Double)),
+            CastKind::Float(FloatCast::FromInt(Sign::Signed)),
+            CastKind::Float(FloatCast::FromInt(Sign::Unsigned)),
+            CastKind::Float(FloatCast::Resize),
+            CastKind::Float(FloatCast::Encoding),
+        ];
+        for conv in every {
+            match conv {
+                CastKind::Int(
+                    IntCast::Zext
+                    | IntCast::Trunc
+                    | IntCast::FromFloat(FloatWidth::Single | FloatWidth::Double),
+                )
+                | CastKind::Float(
+                    FloatCast::FromInt(Sign::Signed | Sign::Unsigned)
+                    | FloatCast::Resize
+                    | FloatCast::Encoding,
+                ) => assert_eq!(conv_of(conv_code(conv)), Some(conv)),
+            }
         }
         for op in UNOPS {
             assert_eq!(UNOPS[usize::from(unop_code(op))], op);
@@ -1041,7 +1118,7 @@ mod tests {
                 kind: EffectKind::Return(Some(Expr::Ternary(
                     Box::new(cond.clone()),
                     Box::new(Expr::Sext(Box::new(var(Register::RDX)), 16)),
-                    Box::new(Expr::Cast(Box::new(Expr::Var(Key::Param(2))), Ty::U8)),
+                    Box::new(IntCast::Trunc.cast(Expr::Var(Key::Param(2)), Ty::U8)),
                 ))),
             },
             Effect {

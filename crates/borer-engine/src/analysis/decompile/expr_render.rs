@@ -7,8 +7,8 @@
 //! expressions into the text [`super::emit`] prints.
 
 use super::expr::{
-    ATOM, Cc, Cond, Expr, Flags, Key, LOGICAL, Op, Ty, UNARY, UnOp, fold, indexed, low_bits_read,
-    mask_bits, opaque_note, sext, signed_ty, term_of, tls_slot,
+    ATOM, CastKind, Cc, Cond, Expr, Flags, FloatCast, IntCast, Key, LOGICAL, Op, Sign, Ty, UNARY,
+    UnOp, fold, indexed, low_bits_read, mask_bits, opaque_note, sext, signed_ty, term_of, tls_slot,
 };
 use super::fcmp::FPred;
 use super::helper::Helper;
@@ -18,7 +18,11 @@ use crate::isa::x86::{ConditionCode, Register};
 use crate::num::lo32;
 use crate::program::{BinaryFormat, Program, SymbolKind};
 
+mod cast;
 mod compare;
+
+use cast::signed_cast;
+pub(super) use cast::{bits_of, operand};
 mod reg_shift;
 use compare::{compare, int_difference};
 
@@ -63,6 +67,10 @@ pub(super) struct Names<'a> {
     /// address: the width it was first accessed at, which its name reads
     /// and writes.
     pub global_types: std::sync::Arc<std::collections::BTreeMap<u64, Ty>>,
+    /// The type each parameter the signature declares `float` or `double`
+    /// has, by position: an integer operation reads its bits
+    /// ([`cast::bits_of`]).
+    pub float_params: std::sync::Arc<std::collections::BTreeMap<u8, Ty>>,
 }
 
 /// A data symbol's name as C can spell it.
@@ -512,7 +520,8 @@ impl Names<'_> {
     /// bytes above it: `*(uint32_t*)&local_c`, not `local_c`. A stack
     /// parameter read narrower than the word is its low bytes, `(uint16_t)
     /// a1`, and an access to bytes past its first reaches them through its
-    /// address, `*(uint16_t*)((uint8_t*)&a2 + 2)`.
+    /// address, `*(uint16_t*)((uint8_t*)&a2 + 2)`. An integer read of a
+    /// float parameter reads its bits, `*(uint64_t*)&a5`.
     ///
     /// # Arguments
     ///
@@ -537,8 +546,10 @@ impl Names<'_> {
             );
         }
         let name = self.slot(off);
-        if self.stack_param(off).is_some() {
-            return if matches!(ty, Ty::U8 | Ty::U16 | Ty::U32)
+        if let Some(i) = self.stack_param(off) {
+            return if self.float_params.contains_key(&i) && !matches!(ty, Ty::F32 | Ty::F64) {
+                (format!("*({}*)&{name}", ty.name()), UNARY)
+            } else if matches!(ty, Ty::U8 | Ty::U16 | Ty::U32)
                 && i64::from(ty.bits()) < self.word * 8
             {
                 (format!("({}){name}", ty.name()), UNARY)
@@ -739,35 +750,6 @@ fn wild_float(bits: u64, ty: Ty) -> Option<String> {
     Some(format!("{sign}0x{lead}{dot}{fraction}p{power}"))
 }
 
-/// Returns the C type a cast of `from` to `ty` spells.
-///
-/// A float type is its name. An integer is signed where the conversion is
-/// ([`signed_source`]) and unsigned elsewhere, as the machine's
-/// zero-extended or truncated bits are.
-///
-/// # Arguments
-///
-/// * `ty` - The target type.
-/// * `from` - The value cast.
-fn cast_name(ty: Ty, from: &Expr) -> &'static str {
-    match ty {
-        Ty::F32 | Ty::F64 | Ty::U128 => ty.name(),
-        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 if signed_source(from) => signed_ty(ty.bits()),
-        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => ty.name(),
-    }
-}
-
-/// Tells whether an integer cast of `from` converts a signed value: a
-/// float, which the machine truncates to a signed integer, or a sign
-/// extension.
-///
-/// # Arguments
-///
-/// * `from` - The value cast.
-fn signed_source(from: &Expr) -> bool {
-    from.is_float() || matches!(from, Expr::Sext(..))
-}
-
 /// The low bits an `and` mask clears, when it clears only those.
 ///
 /// A mask with its top bit set and fewer than twelve low bits off is a
@@ -908,6 +890,35 @@ impl Expr {
         self.render_prec(n, false, false).0
     }
 
+    /// Renders the expression as C text for a destination `bits` wide,
+    /// which reads none of its bits above that width ([`cast::computes_narrow`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - Name resolution for variables and globals.
+    /// * `bits` - The destination's width.
+    pub(super) fn render_at(&self, n: &Names<'_>, bits: u8) -> String {
+        self.render_in(n, false, false, bits > 32).0
+    }
+
+    /// Tells whether C computes the value in `unsigned int`, and so wraps it
+    /// at 32 bits as a 32-bit write of the machine does
+    /// ([`Expr::render_at`] renders it there).
+    ///
+    /// One in `int` sign-extends below zero where the machine
+    /// zero-extends, and a 64-bit one keeps the bits the machine clears.
+    pub(super) fn computes_uint32(&self) -> bool {
+        let narrow = match self {
+            Expr::Bin(Op::Shl, l, _) => c_narrow(l),
+            Expr::Bin(Op::Add | Op::Sub | Op::Mul, l, r) => converted(c_narrow(l), c_narrow(r)),
+            other => c_narrow(other),
+        };
+        match narrow {
+            Some(Narrow::UInt) => true,
+            Some(Narrow::Int) | None => false,
+        }
+    }
+
     /// Renders the expression with its outermost precedence.
     ///
     /// Operands are parenthesized when their precedence is lower, when they
@@ -936,15 +947,17 @@ impl Expr {
     /// The machine's arithmetic is 64 bits wide where C computes a narrow
     /// operand in `int` or `unsigned int`: `*(uint16_t*)p << 0x20` shifts
     /// the word out of an `int` where `shl rax, 0x20` keeps it. Where the
-    /// upper bits are read and the text's shift or product would lose them
-    /// ([`computes_narrow`]), its left operand is cast to `uint64_t`; under
-    /// a mask to 32 bits or fewer they are not read, and the text stays as
-    /// it is. C's `>>`, `/` and `%` on a signed operand are the signed
-    /// ones, so a logical shift, quotient or remainder whose operand's text
-    /// is signed ([`signed_text`]) casts it to the unsigned word first:
-    /// `(uint64_t)(int64_t)(int32_t)x >> 1`. A cut to a width, which
-    /// elsewhere prints as the signed type of that width, is the unsigned
-    /// one under a logical shift: `(uint64_t)v1 >> 32`.
+    /// upper bits are read and the text's shift, product, sum or difference
+    /// would lose them ([`cast::computes_narrow`]), its left operand is cast to
+    /// `uint64_t`; under a mask to 32 bits or fewer they are not read, and
+    /// the text stays as it is, except that one C computes in `int` is cast
+    /// to `unsigned int` there, as a shift into bit 31 of an `int` is
+    /// undefined: `(uint32_t)*(uint16_t*)p << 16`. C's `>>`, `/` and `%` on a signed operand
+    /// are the signed ones, so a logical shift, quotient or remainder whose
+    /// operand's text is signed ([`signed_text`]) casts it to the unsigned
+    /// word first: `(uint64_t)(int64_t)(int32_t)x >> 1`, and a float
+    /// truncated to a narrower integer goes through that width's unsigned
+    /// type: `(uint32_t)(int32_t)a1 >> 3`.
     ///
     /// # Arguments
     ///
@@ -991,14 +1004,7 @@ impl Expr {
                     .collect();
                 (format!("{h}({})", args.join(", ")), ATOM)
             }
-            Expr::Cast(e, ty) => {
-                let (es, ep) = match &**e {
-                    Expr::Sext(inner, bits) => (sext_operand(inner, *bits, n, false), UNARY),
-                    other => other.render_prec(n, false, false),
-                };
-                let es = if ep < UNARY { format!("({es})") } else { es };
-                (format!("({}){es}", cast_name(*ty, e)), UNARY)
-            }
+            Expr::Cast(e, ty, kind) => cast::render_cast(e, *ty, *kind, n),
             Expr::Bitcast(e, ty) => render_bitcast(e, *ty, n),
             Expr::Bin(op, l, r) => {
                 if *op == Op::And
@@ -1017,8 +1023,9 @@ impl Expr {
                 }
                 if let (Op::Rol(16) | Op::Ror(16), Expr::Const(8)) = (op, r.as_ref()) {
                     let half = match l.as_ref() {
-                        Expr::Deref(_, Ty::U16) | Expr::Cast(_, Ty::U16) => l.render(n),
-                        other => Expr::Cast(Box::new(low_bits_read(other.clone(), 16)), Ty::U16)
+                        Expr::Deref(_, Ty::U16) | Expr::Cast(_, Ty::U16, _) => l.render(n),
+                        other => IntCast::Trunc
+                            .cast(low_bits_read(other.clone(), 16), Ty::U16)
                             .render(n),
                     };
                     return (format!("{}({half})", Helper::Bswap), ATOM);
@@ -1037,14 +1044,15 @@ impl Expr {
                     (Op::Add | Op::Sub | Op::Mul | Op::Shl | Op::And | Op::Or | Op::Xor, _) => wide,
                     _ => true,
                 };
-                let widen = wide && !address && n.word == 8 && computes_narrow(*op, l, r);
-                let widened = |(s, sp): (String, u8)| {
-                    if widen {
+                let (lb, rb) = (cast::bits_in(*op, l, n), cast::bits_in(*op, r, n));
+                let (l, r) = (lb.as_ref(), rb.as_ref());
+                let widen = cast::widen_to(address, *op, l, r, wide, n.word);
+                let widened = |(s, sp): (String, u8)| match widen {
+                    Some(ty) => {
                         let s = if sp < UNARY { format!("({s})") } else { s };
-                        (format!("(uint64_t){s}"), UNARY)
-                    } else {
-                        (s, sp)
+                        (format!("({ty}){s}"), UNARY)
                     }
+                    None => (s, sp),
                 };
                 let extended = |e: &Expr, (s, sp): (String, u8)| {
                     if wide
@@ -1060,7 +1068,7 @@ impl Expr {
                     }
                 };
                 if *op == Op::Add
-                    && let Expr::Const(c) = **r
+                    && let Expr::Const(c) = *r
                     && let Some(m) = negative_magnitude(c, n.word)
                 {
                     let (ls, lp) = extended(l, widened(l.render_in(n, hexo, sum, inner)));
@@ -1078,7 +1086,7 @@ impl Expr {
                         .map_or_else(|| e.render_in(n, hexo, sum, inner), |t| (t, ATOM)),
                     _ => e.render_in(n, hexo, sum, inner),
                 };
-                let (ls, lp) = match (op, &**l) {
+                let (ls, lp) = match (op, l) {
                     (Op::Shr, Expr::Const(v)) if negative_magnitude(*v, n.word).is_some() => {
                         (render_const_in(*v, true, n.word), ATOM)
                     }
@@ -1093,7 +1101,7 @@ impl Expr {
                 };
                 let float_cut = matches!(op, Op::And | Op::Or | Op::Xor)
                     && l.is_float()
-                    && !matches!(l.as_ref(), Expr::Var(_));
+                    && !matches!(l, Expr::Var(_));
                 let wrapped = lp < p || other_family(l) || float_cut;
                 let ls = if wrapped { format!("({ls})") } else { ls };
                 let cast = |ty: &str, ls: String| {
@@ -1122,7 +1130,7 @@ impl Expr {
                                 format!("(int64_t){text}")
                             }
                         };
-                        let rs = match **r {
+                        let rs = match *r {
                             Expr::Const(c) => c.cast_signed().to_string(),
                             _ => rs,
                         };
@@ -1131,31 +1139,18 @@ impl Expr {
                             p,
                         )
                     }
-                    Op::Shr
-                        if let Expr::Cast(inner, ty @ (Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64)) =
-                            &**l
-                            && !inner.is_float() =>
-                    {
-                        let (s, sp) = inner.render_prec(n, false, false);
-                        let s = if sp < UNARY { format!("({s})") } else { s };
-                        (format!("({}){s} >> {rs}", ty.name()), p)
-                    }
                     Op::Shr | Op::Div | Op::Rem
                         if signed_text(l) || (*op != Op::Shr && signed_text(r)) =>
                     {
-                        let rs = match **r {
+                        let rs = match *r {
                             Expr::Const(c) if *op != Op::Shr => c.to_string(),
                             _ => rs,
                         };
-                        let unsigned = if n.word == 4 { "uint32_t" } else { "uint64_t" };
-                        (format!("{} {} {rs}", cast(unsigned, ls), op.sym()), p)
-                    }
-                    Op::Div | Op::Rem if matches!(**r, Expr::Const(_)) => {
-                        let rs = match **r {
-                            Expr::Const(c) => c.to_string(),
-                            _ => rs,
-                        };
+                        let ls = cast::unsigned_left(l, r, *op, n.word, |ty| cast(ty, ls));
                         (format!("{ls} {} {rs}", op.sym()), p)
+                    }
+                    Op::Div | Op::Rem if let Expr::Const(c) = *r => {
+                        (format!("{ls} {} {c}", op.sym()), p)
                     }
                     Op::And if low_clear(r).is_some() => {
                         let cleared = low_clear(r).map_or(0, |c| c);
@@ -1173,16 +1168,14 @@ impl Expr {
                 }
             }
             Expr::Un(op, e) => match op.helper() {
-                Some(f) if matches!(op, UnOp::Bswap) => {
-                    let s = match e.as_ref() {
-                        Expr::Cast(x, ty @ (Ty::U8 | Ty::U16 | Ty::U32)) => {
-                            format!("({}){}", ty.name(), x.render(n))
-                        }
-                        other => other.render(n),
+                Some(f) => {
+                    let es = e.render(n);
+                    let es = match signed_cast(e) {
+                        Some(ty) => format!("({}){es}", ty.name()),
+                        None => es,
                     };
-                    (format!("{f}({s})"), ATOM)
+                    (format!("{f}({es})"), ATOM)
                 }
-                Some(f) => (format!("{f}({})", e.render(n)), ATOM),
                 None => {
                     let (es, ep) = number(e, n, hex);
                     let es = if ep < UNARY { format!("({es})") } else { es };
@@ -1292,7 +1285,7 @@ fn render_bitcast(e: &Expr, ty: Ty, n: &Names<'_>) -> (String, u8) {
 ///
 /// The text, at cast precedence or wholly parenthesized.
 fn sext_operand(e: &Expr, bits: u8, n: &Names<'_>, hex: bool) -> String {
-    let (s, p) = e.render_prec(n, hex, false);
+    let (s, p) = bits_of(e, n).render_prec(n, hex, false);
     let s = if p < UNARY { format!("({s})") } else { s };
     match bits {
         8 | 16 | 32 => format!("({}){s}", signed_ty(bits)),
@@ -1868,8 +1861,8 @@ fn converted(a: Option<Narrow>, b: Option<Narrow>) -> Option<Narrow> {
 /// is `unsigned int`; a constant is the type its literal is (a negative one
 /// renders as `-m`, an `int`, except in a bitwise operation, which spells
 /// it in hex); a cast to a narrow type is the type it spells
-/// ([`cast_name`]), and `bswap` and the bit counts are their operand's; an operation that would lose bits
-/// is widened when it renders ([`computes_narrow`]), so it is 64 bits wide.
+/// ([`cast::cast_name`]), and `bswap` and the bit counts are their operand's; an operation that would lose bits
+/// is widened when it renders ([`cast::computes_narrow`]), so it is 64 bits wide.
 ///
 /// # Arguments
 ///
@@ -1885,10 +1878,16 @@ fn c_narrow(e: &Expr) -> Option<Narrow> {
             0x8000_0000..=0xffff_ffff => Some(Narrow::UInt),
             v => negative_magnitude(v, 8).map(|_| Narrow::Int),
         },
-        Expr::Deref(_, Ty::U8 | Ty::U16) | Expr::Cond(_) => Some(Narrow::Int),
-        Expr::Deref(_, Ty::U32) => Some(Narrow::UInt),
-        Expr::Cast(x, Ty::U32) if !signed_source(x) => Some(Narrow::UInt),
-        Expr::Cast(_, Ty::U8 | Ty::U16 | Ty::U32) => Some(Narrow::Int),
+        Expr::Deref(_, Ty::U8 | Ty::U16) | Expr::Bitcast(_, Ty::U8 | Ty::U16) | Expr::Cond(_) => {
+            Some(Narrow::Int)
+        }
+        Expr::Deref(_, Ty::U32) | Expr::Bitcast(_, Ty::U32) => Some(Narrow::UInt),
+        Expr::Cast(_, Ty::U32, CastKind::Int(IntCast::Zext | IntCast::Trunc)) => Some(Narrow::UInt),
+        Expr::Cast(
+            _,
+            Ty::U8 | Ty::U16 | Ty::U32,
+            CastKind::Int(IntCast::Zext | IntCast::Trunc | IntCast::FromFloat(_)),
+        ) => Some(Narrow::Int),
         Expr::Un(
             UnOp::Neg
             | UnOp::Not
@@ -1900,16 +1899,14 @@ fn c_narrow(e: &Expr) -> Option<Narrow> {
             | UnOp::Bsr,
             x,
         ) => c_narrow(x),
-        Expr::Bin(op @ (Op::Shl | Op::Mul), l, r) => {
-            if computes_narrow(*op, l, r) {
-                None
-            } else if *op == Op::Shl {
-                c_narrow(l)
-            } else {
-                converted(c_narrow(l), c_narrow(r))
+        Expr::Bin(op @ (Op::Shl | Op::Mul | Op::Add | Op::Sub), l, r) => {
+            let (lt, rt) = (c_narrow(l), c_narrow(r));
+            match (narrow_loss(*op, l, r, lt, rt), op) {
+                (Some(_), _) => None,
+                (None, Op::Shl) => lt,
+                (None, _) => converted(lt, rt),
             }
         }
-        Expr::Bin(Op::Add | Op::Sub, l, r) => converted(c_narrow(l), c_narrow(r)),
         Expr::Bin(Op::Shr, l, _) => c_narrow(l),
         Expr::Bin(Op::Div | Op::Rem, l, r) => converted(c_narrow(l), c_narrow(r)),
         Expr::Bin(Op::And | Op::Or | Op::Xor, l, r) => converted(hexed(l), hexed(r)),
@@ -1927,7 +1924,7 @@ fn c_narrow(e: &Expr) -> Option<Narrow> {
 fn value_bits(e: &Expr) -> u64 {
     match e {
         Expr::Const(v) => u64::from(64 - v.leading_zeros()),
-        Expr::Deref(_, ty) => u64::from(ty.bits()).min(64),
+        Expr::Deref(_, ty) | Expr::Bitcast(_, ty) => u64::from(ty.bits()).min(64),
         Expr::Cond(_) => 1,
         Expr::Bin(op, l, r) => {
             let (a, b) = (value_bits(l), value_bits(r));
@@ -1947,34 +1944,38 @@ fn value_bits(e: &Expr) -> u64 {
     }
 }
 
-/// Tells whether C computes a 64-bit left shift or product of the machine
-/// narrower than it is, so that its text loses bits the machine keeps.
-///
-/// In `int` a result loses bits past 31, in `unsigned int` past 32. A sum
-/// or a difference is left as it is: the lifter keeps a 32-bit one unmasked
-/// where nothing reads its upper half, and C's narrow sum is then the
-/// machine's.
+/// Returns the narrow C type in which [`cast::computes_narrow`] finds the text
+/// of `l op r` loses bits, given each operand's narrow type.
 ///
 /// # Arguments
 ///
 /// * `op` - The operator.
-/// * `l` - The left operand: the value shifted, for a shift.
+/// * `l` - The left operand.
 /// * `r` - The right operand.
-fn computes_narrow(op: Op, l: &Expr, r: &Expr) -> bool {
+/// * `lt` - The left operand's narrow type ([`c_narrow`]).
+/// * `rt` - The right operand's.
+fn narrow_loss(
+    op: Op,
+    l: &Expr,
+    r: &Expr,
+    lt: Option<Narrow>,
+    rt: Option<Narrow>,
+) -> Option<Narrow> {
     let (ty, bits) = match (op, r) {
-        (Op::Shl, Expr::Const(c)) => (c_narrow(l), value_bits(l).saturating_add(*c)),
-        (Op::Shl, _) => (c_narrow(l), 64),
-        (Op::Mul, _) => (
-            converted(c_narrow(l), c_narrow(r)),
-            value_bits(l) + value_bits(r),
-        ),
-        _ => return false,
+        (Op::Shl, Expr::Const(c)) => (lt, value_bits(l).saturating_add(*c)),
+        (Op::Shl, _) => (lt, 64),
+        (Op::Mul, _) => (converted(lt, rt), value_bits(l) + value_bits(r)),
+        (Op::Add | Op::Sub, _) => {
+            let ty = converted(lt, rt).filter(|t| *t == Narrow::UInt)?;
+            let carry = op == Op::Sub || value_bits(l).max(value_bits(r)) >= 32;
+            return carry.then_some(ty);
+        }
+        _ => return None,
     };
-    match ty {
-        None => false,
-        Some(Narrow::Int) => bits > 31,
-        Some(Narrow::UInt) => bits > 32,
-    }
+    ty.filter(|t| match t {
+        Narrow::Int => bits > 31,
+        Narrow::UInt => bits > 32,
+    })
 }
 
 /// Renders a load of `ty` at `a` as `*(name*)a`, or as the array element
@@ -2124,8 +2125,8 @@ fn ternary(c: &Cond, a: &Expr, b: &Expr, n: &Names<'_>, how: (bool, bool, bool))
     let text = format!(
         "({} ? {} : {})",
         c.render(n, false),
-        a.render(n),
-        b.render(n)
+        a.render_in(n, false, false, how.2).0,
+        b.render_in(n, false, false, how.2).0
     );
     (text, ATOM)
 }
@@ -2134,7 +2135,8 @@ fn ternary(c: &Cond, a: &Expr, b: &Expr, n: &Names<'_>, how: (bool, bool, bool))
 /// be negative, so that C's `>>`, `/` and `%` on it are the signed ones.
 ///
 /// A sign extension renders as `(int64_t)(intN_t)x`, an arithmetic shift
-/// and a signed quotient or remainder as an `int64_t` operation, and an
+/// and a signed quotient or remainder as an `int64_t` operation, a float
+/// truncated to an integer as its signed type ([`signed_cast`]), and an
 /// `int` difference goes below zero ([`int_difference`]); a sum, product
 /// or bitwise operation keeps the sign when its other operand is no
 /// unsigned 64-bit value, by the usual conversions.
@@ -2154,6 +2156,7 @@ fn signed_text(e: &Expr) -> bool {
         }
         Expr::Bin(Op::Shl, l, _) => signed_text(l),
         Expr::Un(UnOp::Neg | UnOp::Not, x) => signed_text(x) || int_difference(e),
+        Expr::Cast(..) => signed_cast(e).is_some(),
         _ => false,
     }
 }

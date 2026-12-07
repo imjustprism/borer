@@ -188,6 +188,23 @@ impl Exec<'_, '_> {
         (alike && regs.iter().all(|k| self.env.vals.contains_key(k))).then_some(*like)
     }
 
+    /// Emits a tail call as the function's return: `return f(a);` when
+    /// the callee hands a value back and the function returns it, else the
+    /// call and a bare `return;` ([`Ctx::unused_result`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `call` - The call's text.
+    /// * `hands_back` - The callee may return a value.
+    pub(in crate::analysis::decompile) fn return_call(&mut self, call: &str, hands_back: bool) {
+        if hands_back && !self.ctx.unused_result {
+            emit_line!(self, format!("return {call};"));
+        } else {
+            emit_line!(self, format!("{call};"));
+            emit_line!(self, "return;".to_owned());
+        }
+    }
+
     /// Emits a tail call's line: `return f(args);` when the function hands
     /// the callee's result back, else the call and a bare `return;`.
     ///
@@ -210,13 +227,10 @@ impl Exec<'_, '_> {
         let names = self.names();
         let mut rendered: Vec<String> = args.iter().map(|(_, e)| e.render(&names)).collect();
         self.name_arguments(reached, &mut rendered);
-        let call = abi::call_text(text, &rendered);
-        if !self.ctx.unused_result && returns != Returns::Nothing {
-            self.lines.push(format!("return {call};"));
-        } else {
-            self.lines.push(format!("{call};"));
-            self.lines.push("return;".to_owned());
-        }
+        self.return_call(
+            &abi::call_text(text, &rendered),
+            returns != Returns::Nothing,
+        );
     }
 
     /// Returns the stack words a call passes, read where the stack

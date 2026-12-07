@@ -18,7 +18,9 @@
 //! the sign operations, which are bit operations at heart, mask the sign
 //! bits instead.
 
-use super::super::expr::{Expr, Flags, Key, Op, Ty, UnOp, bitcast, fold, ternary, unary};
+use super::super::expr::{
+    Expr, Flags, FloatCast, Key, Op, Sign, Ty, UnOp, bitcast, fold, ternary, unary,
+};
 use super::super::helper::Helper;
 use super::super::round_to_int::RoundToInt;
 use super::flags::{self, next_reader};
@@ -42,7 +44,7 @@ use crate::num::lo8;
 /// * `src` - The width the instruction reads, [`Ty::F32`] or [`Ty::F64`].
 fn lane_bits(v: Expr, src: Ty) -> Expr {
     let bits = Expr::Bin(Op::Xor, Box::new(v), Box::new(Expr::FConst(0, src)));
-    Expr::Cast(Box::new(bits), src)
+    FloatCast::Encoding.cast(bits, src)
 }
 
 /// The float type of a scalar width.
@@ -259,6 +261,41 @@ impl Lift<'_, '_> {
         if super::shape::arg_reg(usize::from(i), self.ex.ctx.arg_floats) == Some(reg) {
             self.ex.ctx.reg_ty.entry(key).or_insert(t);
         }
+    }
+
+    /// The bits of the float parameter a `v` register holds, as a move of it
+    /// into a general register reads them: `*(uint32_t*)&a1`.
+    ///
+    /// The parameter is one the convention passes in a `v` register,
+    /// whichever `v` register holds it now, so the header declares it a
+    /// float and its name in an integer operation would read as the number.
+    /// The width moved is the precision read, which types the parameter
+    /// when nothing read it before: a 64-bit move reads a `double`. A
+    /// single copied between `v` registers arrives as its low 32 bits.
+    ///
+    /// # Arguments
+    ///
+    /// * `reg` - The `v` register.
+    /// * `lane` - The width moved, 32 or 64.
+    pub(super) fn param_bits(&mut self, reg: Reg, lane: u16) -> Option<Expr> {
+        let v = match self.reg_at(reg, lane) {
+            Expr::Bin(Op::And, v, m) if lane == 32 && *m == Expr::Const(0xffff_ffff) => *v,
+            v => v,
+        };
+        let Expr::Var(Key::Param(i)) = v else {
+            return None;
+        };
+        let Some(arg @ Reg::V(_)) = super::shape::arg_reg(usize::from(i), self.ex.ctx.arg_floats)
+        else {
+            return None;
+        };
+        let (float, bits) = match lane {
+            32 => (Ty::F32, Ty::U32),
+            64 => (Ty::F64, Ty::U64),
+            _ => return None,
+        };
+        self.note(arg, float);
+        Some(bitcast(v, bits))
     }
 
     /// A store of a `v` register that still holds its incoming parameter
@@ -715,23 +752,23 @@ impl Lift<'_, '_> {
             | Opnd::Cond(_)
             | Opnd::Other => self.source(i, 1, from)?,
         };
-        let n = if signed {
-            Expr::Sext(Box::new(raw), width8(from))
+        let (n, sign) = if signed {
+            (Expr::Sext(Box::new(raw), width8(from)), Sign::Signed)
         } else {
-            low(raw, from)
+            (low(raw, from), Sign::Unsigned)
         };
         let v = match i.operands.get(2) {
             Some(Opnd::Imm(fbits)) if *fbits != 0 && *fbits <= u64::from(from) => {
-                let wide = Expr::Cast(Box::new(n), Ty::F64);
+                let wide = FloatCast::FromInt(sign).cast(n, Ty::F64);
                 let scale = small_pow2(*fbits, Ty::F64);
                 let q = fold(Op::FDiv, wide, scale, 64);
                 if t == Ty::F32 {
-                    Expr::Cast(Box::new(q), Ty::F32)
+                    FloatCast::Resize.cast(q, Ty::F32)
                 } else {
                     q
                 }
             }
-            Some(Opnd::None) | None => Expr::Cast(Box::new(n), t),
+            Some(Opnd::None) | None => FloatCast::FromInt(sign).cast(n, t),
             _ => return None,
         };
         self.note(dst, t);
@@ -804,9 +841,9 @@ impl Lift<'_, '_> {
         self.note_float(i, 1, src);
         let x = self.float_read(i, 1, from)?;
         let v = if self.at_source_width(&x, from) {
-            Expr::Cast(Box::new(x), t)
+            FloatCast::Resize.cast(x, t)
         } else {
-            Expr::Cast(Box::new(lane_bits(x, src)), t)
+            FloatCast::Resize.cast(lane_bits(x, src), t)
         };
         self.note(dst, t);
         self.write(dst, to, v);

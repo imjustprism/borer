@@ -743,3 +743,112 @@ fn a_float_sum_keeps_its_grouping() {
     let text = dc64(&[0xf2, 0x0f, 0x58, 0xca, 0xf2, 0x0f, 0x58, 0xc1, 0xc3]);
     assert!(text.contains(" + ("), "{text}");
 }
+
+/// A library-named function takes its prototype's parameter types
+/// whatever its body returns.
+///
+/// Its text reads a float parameter an integer operation reads as the
+/// parameter's bits: the header and the body type the parameters from one
+/// list.
+#[test]
+fn a_library_named_function_reads_its_float_parameters_as_bits() {
+    let code = [
+        0x81, 0x64, 0x24, 0x04, 0xff, 0xff, 0xff, 0x7f, // ASM: and dword [esp+4], 0x7fffffff
+        0x8b, 0x54, 0x24, 0x08, // ASM: mov edx, [esp+8]
+        0x81, 0xe2, 0x00, 0x00, 0x00, 0x80, // ASM: and edx, 0x80000000
+        0x09, 0x54, 0x24, 0x04, // ASM: or [esp+4], edx
+        0xd9, 0x44, 0x24, 0x04, // ASM: fld dword [esp+4]
+        0xc3, // ASM: ret
+    ];
+    let text = decompiled(&named_pe(&code, "copysignf"), 0x401000);
+    assert!(
+        text.contains("// signature: float copysignf(float a1, float a2)\n"),
+        "{text}"
+    );
+    assert!(text.contains("*(uint32_t*)&a2 & 0x80000000"), "{text}");
+    assert!(!text.contains(" a2 & "), "{text}");
+}
+
+/// A function named for a library prototype whose only result is a call's
+/// takes the prototype's types for its header.
+#[test]
+fn a_library_named_function_returning_a_call_takes_its_prototype() {
+    let mut code = vec![
+        0xff, 0x74, 0x24, 0x08, // ASM: push dword [esp+8]
+        0xff, 0x74, 0x24, 0x08, // ASM: push dword [esp+8]
+        0xe8, 0xf7, 0x00, 0x00, 0x00, // ASM: call 0x401104
+        0x83, 0xc4, 0x08, // ASM: add esp, 8
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x104, 0xcc);
+    code.extend_from_slice(&[
+        0xd9, 0x44, 0x24, 0x04, // ASM: fld dword [esp+4]
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&named_pe(&code, "copysignf"), 0x401000);
+    assert!(
+        text.contains("// signature: float copysignf(float a1, float a2)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return sub_401104(*(uint32_t*)&a1, *(uint32_t*)&a2);"),
+        "{text}"
+    );
+}
+
+/// A float stored into a float stack parameter's slot is a float store,
+/// whether it is a sum or a constant: the slot is the parameter.
+#[test]
+fn a_float_stored_into_a_float_parameter_stores_the_number() {
+    let store = |value: &[u8]| {
+        let mut code = vec![0xd9, 0x44, 0x24, 0x04]; // ASM: fld dword [esp+4]
+        code.extend_from_slice(value);
+        code.extend_from_slice(&[
+            0xd9, 0x5c, 0x24, 0x04, // ASM: fstp dword [esp+4]
+            0x8d, 0x44, 0x24, 0x04, // ASM: lea eax, [esp+4]
+            0x50, // ASM: push eax
+        ]);
+        let next = u32::try_from(code.len() + 5).expect("small");
+        code.push(0xe8); // ASM: call 0x401100
+        code.extend_from_slice(&(0x100 - next).to_le_bytes());
+        code.extend_from_slice(&[
+            0x59, // ASM: pop ecx
+            0xc3, // ASM: ret
+        ]);
+        code.resize(0x100, 0xcc);
+        code.push(0xc3); // ASM: ret
+        dc(&code)
+    };
+    let sum = store(&[0xd8, 0xc0]); // ASM: fadd st0, st0
+    assert!(
+        sum.contains("// signature: uint32_t sub_401000(float a1)\n"),
+        "{sum}"
+    );
+    assert!(
+        sum.contains("\na1 = (float)((double)a1 + (double)a1);"),
+        "{sum}"
+    );
+    let one = store(&[0xdd, 0xd8, 0xd9, 0xe8]); // ASM: fstp st0; fld1
+    assert!(
+        one.contains("// signature: uint32_t sub_401000(float a1)\n"),
+        "{one}"
+    );
+    assert!(one.contains("\na1 = 1.0f;"), "{one}");
+}
+
+/// A PE image of `code` whose function at 0x401000 the symbol table names.
+///
+/// # Arguments
+///
+/// * `code` - The bytes of `.text`.
+/// * `name` - The function's symbol.
+fn named_pe(code: &[u8], name: &str) -> Program {
+    let mut p = image(code);
+    p.format = BinaryFormat::Pe;
+    p.symbols.push(Symbol {
+        name: name.to_owned(),
+        addr: 0x401000,
+        kind: SymbolKind::Export,
+    });
+    p
+}

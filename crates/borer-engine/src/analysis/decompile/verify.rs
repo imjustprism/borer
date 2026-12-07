@@ -47,10 +47,12 @@ use crate::isa::x86::{
 
 use super::arch::X86;
 use super::expr::{
-    Cond, Expr, Flags, Key, TLS_BASE, Ty, UnOp, either_width, fold, tls_slot, unary,
+    CastKind, Cond, Expr, Flags, IntCast, Key, TLS_BASE, Ty, UnOp, either_width, fold, tls_slot,
+    unary,
 };
 use super::floats::{
-    agree, cast_float, convert_float, float_arith, float_of, float_scale_at, float_to_int, float_un,
+    agree, cast_float, convert_float, declared_float, float_arith, float_of, float_scale_at,
+    float_to_int, float_un, operand_width,
 };
 use super::helper::{Helper, eval_call};
 use super::lift::Env;
@@ -880,16 +882,17 @@ pub(super) fn eval<M: Bench>(
         Expr::Bitcast(inner, ty) if ty.bits() <= 64 => {
             Some(eval(inner, st, reads, d)? & low(ty.bits()))
         }
-        Expr::Cast(inner, ty) if ty.bits() <= 64 && !matches!(ty, Ty::F32 | Ty::F64) => {
-            let v = eval(inner, st, reads, d)?;
-            if let Some(fb) = float_bits(inner, st) {
-                return Some(float_to_int(v, fb, ty.bits()));
-            }
-            Some(v & low(ty.bits()))
+        Expr::Cast(_, Ty::U128, _) => None,
+        Expr::Cast(inner, ty, CastKind::Int(IntCast::FromFloat(_))) => {
+            let fb = operand_width(inner, |e| declared_width(e, st))?;
+            Some(float_to_int(eval(inner, st, reads, d)?, fb, ty.bits()))
         }
-        Expr::Cast(inner, ty @ (Ty::F32 | Ty::F64)) => {
-            let width = |e: &Expr| float_bits(e, st);
-            cast_float(inner, *ty, width, &st.reg_ty, |e| eval(e, st, reads, d))
+        Expr::Cast(inner, ty, CastKind::Int(IntCast::Zext | IntCast::Trunc)) => {
+            Some(eval(inner, st, reads, d)? & low(ty.bits()))
+        }
+        Expr::Cast(inner, ty, CastKind::Float(conv)) => {
+            let width = |e: &Expr| declared_width(e, st);
+            cast_float(inner, *ty, *conv, width, |e| eval(e, st, reads, d))
         }
         Expr::Helper(h, args) => {
             if let Helper::RoundToInt(round) = h {
@@ -928,11 +931,11 @@ pub(super) fn eval<M: Bench>(
 pub(super) fn float_bits<M: Bench>(e: &Expr, st: &State<'_, M>) -> Option<u8> {
     match e {
         Expr::Deref(_, Ty::F32)
-        | Expr::Cast(_, Ty::F32)
+        | Expr::Cast(_, Ty::F32, _)
         | Expr::Bitcast(_, Ty::F32)
         | Expr::FConst(_, Ty::F32) => Some(32),
         Expr::Deref(_, Ty::F64)
-        | Expr::Cast(_, Ty::F64)
+        | Expr::Cast(_, Ty::F64, _)
         | Expr::Bitcast(_, Ty::F64)
         | Expr::FConst(_, Ty::F64) => Some(64),
         Expr::Var(Key::Tmp(id)) => float_bits(st.temps.get(id)?, st),
@@ -942,6 +945,17 @@ pub(super) fn float_bits<M: Bench>(e: &Expr, st: &State<'_, M>) -> Option<u8> {
         Expr::Helper(Helper::Rint, args) => args.first().and_then(|a| float_bits(a, st)),
         _ => None,
     }
+}
+
+/// The float width an expression carries ([`float_bits`]) or a bare
+/// variable was declared at ([`State::reg_ty`]), `None` for an integer.
+///
+/// # Arguments
+///
+/// * `e` - The expression.
+/// * `st` - The starting state.
+fn declared_width<M: Bench>(e: &Expr, st: &State<'_, M>) -> Option<u8> {
+    float_bits(e, st).or_else(|| declared_float(&st.reg_ty, e))
 }
 
 /// Reads the value a float store stores as the float it is.

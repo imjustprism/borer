@@ -5,6 +5,7 @@ use super::*;
 use crate::analysis::members::{Receiver::This, asserts_a_member};
 use crate::analysis::protos::CallConv;
 use crate::analysis::typelib::Pass;
+use lift::Homes;
 
 /// Accesses through one parameter: the widths and offsets seen.
 #[derive(Default)]
@@ -474,12 +475,23 @@ fn drop_clobbered(
 /// as its suffix (`ucomisd`, `movss`). A packed double instruction names a
 /// double too (`andpd`, `movapd`): no compiler picks one for singles. A
 /// packed single one names none, since compilers use `andps` and `movaps`
-/// on doubles as well, and an integer one names none.
+/// on doubles as well, and an integer one names none. A move into a
+/// general register reads the width it moves: `movd` a single, `movq` a
+/// double.
 ///
 /// # Arguments
 ///
 /// * `instr` - The instruction.
 fn vector_read_bytes(instr: &Instruction) -> Option<usize> {
+    let to_general = instr.op1_kind() == OpKind::Register
+        && instr.op1_register().is_vector_register()
+        && instr.op0_kind() == OpKind::Register
+        && !instr.op0_register().is_vector_register();
+    match instr.mnemonic() {
+        Mnemonic::Movd | Mnemonic::Vmovd if to_general => return Some(4),
+        Mnemonic::Movq | Mnemonic::Vmovq if to_general => return Some(8),
+        _ => {}
+    }
     let name = format!("{:?}", instr.mnemonic()).to_ascii_lowercase();
     let name = name
         .strip_prefix('v')
@@ -983,11 +995,8 @@ pub(super) fn declared_arity(
             ))
         }
         None => {
-            let name = name_of(ctx.analysis, ctx.overlay, f.entry);
-            let p = crate::analysis::prototypes::declared(
-                crate::analysis::bare_name(&name),
-                if words { 32 } else { 64 },
-            )?;
+            let (name, _) = header::c_name(ctx, f)?;
+            let p = crate::analysis::prototypes::declared(&name, if words { 32 } else { 64 })?;
             Some((
                 usize::from(p.params) + lead,
                 shifted(p.floats).unwrap_or(0),
@@ -1443,7 +1452,10 @@ pub(super) fn call_stack_arity(ctx: &Ctx<'_>, instr: &Instruction) -> Option<usi
 /// from the entry that no call precedes (a call clobbers them), whatever
 /// the order of the blocks in the image. A slot's
 /// argument travels in one register or the other, so where both are read
-/// the integer one is taken and the floating-point read is a leftover. A
+/// the one read as a value is taken over one only saved to the stack
+/// ([`Homes::saves`]) or only merged into (`cvtsi2sd xmm0, eax` keeps
+/// `xmm0`'s upper lane, [`reads_no_value`]), and the integer one where both
+/// are alike. A
 /// register passed on untouched to a callee or a jump's target that reads
 /// it is read by proxy ([`lift::forwarded_reads`]): `this` reaches a
 /// method's wrapper through `ecx` the wrapper never names. A push of a
@@ -1467,18 +1479,31 @@ pub(super) fn detect_params(
     entry: usize,
 ) -> Vec<Register> {
     let mut found: Vec<Register> = Vec::new();
+    let mut valued: BTreeSet<Register> = BTreeSet::new();
     let mut factory = InstructionInfoFactory::new();
     let forward = |found: &mut Vec<Register>, written: &BTreeSet<Register>, regs: Vec<Register>| {
         for r in regs {
+            let r = lift::canon(r, ctx.bitness);
             if ctx.conv.slot(r).is_some() && !written.contains(&r) && !found.contains(&r) {
                 found.push(r);
             }
         }
     };
-    type Path = (usize, BTreeSet<Register>, Vec<Option<(Register, bool)>>);
+    type Path = (
+        usize,
+        BTreeSet<Register>,
+        Vec<Option<(Register, bool)>>,
+        Homes,
+    );
     let mut seen: BTreeSet<(usize, BTreeSet<Register>)> = BTreeSet::new();
-    let mut work: Vec<Path> = vec![(entry, BTreeSet::new(), Vec::new())];
-    while let Some((b, mut written, mut pushed)) = work.pop() {
+    let start = (
+        entry,
+        BTreeSet::new(),
+        Vec::new(),
+        Homes::new(ctx.bitness, ctx.conv),
+    );
+    let mut work: Vec<Path> = vec![start];
+    while let Some((b, mut written, mut pushed, mut homes)) = work.pop() {
         if !seen.insert((b, written.clone())) {
             continue;
         }
@@ -1488,23 +1513,13 @@ pub(super) fn detect_params(
         let mut stopped = false;
         let mut here = BTreeSet::new();
         for instr in instrs {
+            let home = homes.step(instr, ctx.bitness);
             if instr.mnemonic() == Mnemonic::Push {
                 if instr.op0_kind() == OpKind::Memory {
-                    for r in [instr.memory_base(), instr.memory_index()] {
-                        let r = lift::canon(r, ctx.bitness);
-                        if ctx.conv.slot(r).is_some()
-                            && !written.contains(&r)
-                            && !found.contains(&r)
-                        {
-                            found.push(r);
-                        }
-                    }
+                    let mem = vec![instr.memory_base(), instr.memory_index()];
+                    forward(&mut found, &written, mem);
                 }
-                let reg = (instr.op0_kind() == OpKind::Register)
-                    .then(|| lift::canon(instr.op0_register(), ctx.bitness))
-                    .filter(|r| ctx.conv.slot(*r).is_some())
-                    .map(|r| (r, written.contains(&r)));
-                pushed.push(reg);
+                pushed.push(pushed_arg(ctx, instr, &written));
                 continue;
             }
             if matches!(
@@ -1512,12 +1527,7 @@ pub(super) fn detect_params(
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
                 let arity = call_stack_arity(ctx, instr).unwrap_or(pushed.len());
-                let args: Vec<Register> = pushed
-                    .iter()
-                    .rev()
-                    .take(arity)
-                    .filter_map(|p| p.filter(|(_, written)| !written).map(|(r, _)| r))
-                    .collect();
+                let args = stack_args(&pushed, arity);
                 pushed.clear();
                 forward(&mut found, &written, args);
                 if crate::analysis::render::preserves_registers(ctx.analysis, ctx.overlay, instr)
@@ -1534,16 +1544,12 @@ pub(super) fn detect_params(
                 instr.flow_control(),
                 FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
             ) {
-                forward(
-                    &mut found,
-                    &written,
-                    lift::forwarded_reads(ctx, &mut factory, instr),
-                );
+                let reads = lift::forwarded_reads(ctx, &mut factory, instr);
+                forward(&mut found, &written, reads);
                 continue;
             }
             let info = factory.info(instr);
-            let set_only = lift::sets_without_reading(instr)
-                .then(|| lift::canon(instr.op0_register(), ctx.bitness));
+            let unread = |r| reads_no_value(instr, r, ctx.bitness);
             let mut writes: Vec<Register> = Vec::new();
             for ur in info.used_registers() {
                 let r = lift::canon(ur.register(), ctx.bitness);
@@ -1551,17 +1557,16 @@ pub(super) fn detect_params(
                     continue;
                 }
                 match ur.access() {
-                    OpAccess::Read | OpAccess::CondRead if set_only == Some(r) => {}
-                    OpAccess::ReadWrite | OpAccess::ReadCondWrite if set_only == Some(r) => {
-                        writes.push(r);
-                    }
+                    OpAccess::Read | OpAccess::CondRead if unread(r) => {}
+                    OpAccess::ReadWrite | OpAccess::ReadCondWrite if unread(r) => writes.push(r),
                     OpAccess::Read
                     | OpAccess::CondRead
                     | OpAccess::ReadWrite
                     | OpAccess::ReadCondWrite => {
-                        if !written.contains(&r) && !found.contains(&r) {
-                            found.push(r);
-                        }
+                        forward(&mut found, &written, vec![r]);
+                        let saves = homes.saves(instr, home.as_ref(), r, ctx.bitness)
+                            || rewrites_only(instr, ur.access(), r, ctx.bitness);
+                        valued.extend(Some(r).filter(|r| !written.contains(r) && !saves));
                         if matches!(ur.access(), OpAccess::ReadWrite) {
                             writes.push(r);
                         }
@@ -1575,13 +1580,177 @@ pub(super) fn detect_params(
         }
         if !stopped {
             for &next in succs.get(b).into_iter().flatten() {
-                work.push((next, written.clone(), pushed.clone()));
+                work.push((next, written.clone(), pushed.clone(), homes.clone()));
             }
         }
     }
-    found.sort_by_key(|r| (ctx.conv.slot(*r), ctx.conv.args.iter().all(|a| a != r)));
+    one_per_slot(ctx, found, &valued)
+}
+
+/// Returns the argument registers the last `arity` pushes put on the
+/// stack unwritten, the last pushed first.
+///
+/// # Arguments
+///
+/// * `pushed` - Each push's register and whether the path wrote it first.
+/// * `arity` - How many stack words the call takes.
+fn stack_args(pushed: &[Option<(Register, bool)>], arity: usize) -> Vec<Register> {
+    pushed
+        .iter()
+        .rev()
+        .take(arity)
+        .filter_map(|p| p.filter(|(_, written)| !written).map(|(r, _)| r))
+        .collect()
+}
+
+/// Returns the argument register a `push` puts on the stack, with whether
+/// the path wrote it first, or `None` for anything else pushed.
+///
+/// # Arguments
+///
+/// * `ctx` - Convention and bitness.
+/// * `instr` - The `push`.
+/// * `written` - The registers the path wrote so far.
+fn pushed_arg(
+    ctx: &Ctx<'_>,
+    instr: &Instruction,
+    written: &BTreeSet<Register>,
+) -> Option<(Register, bool)> {
+    (instr.op0_kind() == OpKind::Register)
+        .then(|| lift::canon(instr.op0_register(), ctx.bitness))
+        .filter(|r| ctx.conv.slot(*r).is_some())
+        .map(|r| (r, written.contains(&r)))
+}
+
+/// Keeps one register per argument slot, in slot order: the one read as a
+/// value over one only saved or merged into, and the integer one where
+/// both are alike.
+///
+/// # Arguments
+///
+/// * `ctx` - Convention and bitness.
+/// * `found` - The registers read before written.
+/// * `valued` - Those of them some instruction reads as a value.
+fn one_per_slot(
+    ctx: &Ctx<'_>,
+    mut found: Vec<Register>,
+    valued: &BTreeSet<Register>,
+) -> Vec<Register> {
+    let rank = |r: &Register| (!valued.contains(r), !ctx.conv.args.contains(r));
+    found.sort_by_key(|r| (ctx.conv.slot(*r), rank(r)));
     found.dedup_by_key(|r| ctx.conv.slot(*r));
     found
+}
+
+/// Tells whether an instruction reads a register for no value.
+///
+/// A set-only idiom does not ([`lift::sets_without_reading`]), and a
+/// scalar write uses its vector destination only for the lanes it keeps:
+/// it merges into it, so
+/// `cvtsi2sd xmm0, eax` or `movss xmm0, xmm1` reads `xmm0` only for its
+/// upper lanes, and a VEX form (`vcvtsi2sd xmm0, xmm1, eax`) takes them
+/// from its first source, unless a mask merges into the destination
+/// (`vsqrtss xmm0{k1}, xmm0, xmm1`) or the form stores (`vmovss [rcx],
+/// xmm1`).
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+/// * `r` - The register read, canonical.
+/// * `bitness` - 32 or 64.
+fn reads_no_value(instr: &Instruction, r: Register, bitness: u32) -> bool {
+    use Mnemonic as M;
+    if lift::sets_without_reading(instr) {
+        return lift::canon(instr.op0_register(), bitness) == r;
+    }
+    let kept = match instr.mnemonic() {
+        M::Cvtsi2ss
+        | M::Cvtsi2sd
+        | M::Cvtss2sd
+        | M::Cvtsd2ss
+        | M::Sqrtss
+        | M::Sqrtsd
+        | M::Roundss
+        | M::Roundsd
+        | M::Rcpss
+        | M::Rsqrtss
+        | M::Movss
+        | M::Movsd
+        | M::Movlpd
+        | M::Movlps
+        | M::Movhpd
+        | M::Movhps
+        | M::Pinsrb
+        | M::Pinsrw
+        | M::Pinsrd
+        | M::Pinsrq
+        | M::Insertps
+        | M::Cvtpi2ps => 0,
+        M::Vcvtsi2ss
+        | M::Vcvtsi2sd
+        | M::Vcvtss2sd
+        | M::Vcvtsd2ss
+        | M::Vsqrtss
+        | M::Vsqrtsd
+        | M::Vroundss
+        | M::Vroundsd
+        | M::Vrcpss
+        | M::Vrsqrtss
+        | M::Vmovss
+        | M::Vmovsd
+        | M::Vcvtusi2ss
+        | M::Vcvtusi2sd
+        | M::Vrcp14ss
+        | M::Vrcp14sd
+        | M::Vrsqrt14ss
+        | M::Vrsqrt14sd
+        | M::Vrndscaless
+        | M::Vrndscalesd
+        | M::Vmovlpd
+        | M::Vmovlps
+        | M::Vmovhpd
+        | M::Vmovhps
+        | M::Vpinsrb
+        | M::Vpinsrw
+        | M::Vpinsrd
+        | M::Vpinsrq
+        | M::Vinsertps
+            if instr.op0_kind() == OpKind::Register
+                && instr.op_count() >= 3
+                && instr.op_mask() == Register::None =>
+        {
+            1
+        }
+        _ => return false,
+    };
+    let names = |k: u32| {
+        instr.op_kind(k) == OpKind::Register && lift::canon(instr.op_register(k), bitness) == r
+    };
+    names(kept) && (kept + 1..instr.op_count()).all(|k| !names(k))
+}
+
+/// Tells whether a legacy SSE instruction reads a vector register only as
+/// the destination it rewrites.
+///
+/// That is `addsd xmm0, xmm1`, or a merge no list names, and may be no
+/// value: such a read loses a slot to the integer register, as a register
+/// only saved does.
+///
+/// # Arguments
+///
+/// * `instr` - The instruction.
+/// * `access` - How it uses the register.
+/// * `r` - The register read, canonical.
+/// * `bitness` - 32 or 64.
+fn rewrites_only(instr: &Instruction, access: OpAccess, r: Register, bitness: u32) -> bool {
+    let names = |k: u32| {
+        instr.op_kind(k) == OpKind::Register && lift::canon(instr.op_register(k), bitness) == r
+    };
+    instr.encoding() == crate::isa::x86::EncodingKind::Legacy
+        && r.is_xmm()
+        && matches!(access, OpAccess::ReadWrite | OpAccess::ReadCondWrite)
+        && names(0)
+        && (1..instr.op_count()).all(|k| !names(k))
 }
 
 /// The argument registers a call reads, as a call is rendered.

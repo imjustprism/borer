@@ -355,7 +355,7 @@ impl Ran<'_, Machine<'_>, ()> {
 )]
 mod tests {
     use super::{Machine, Sweep};
-    use crate::analysis::decompile::expr::{Expr, Flags, Key, Op, Ty};
+    use crate::analysis::decompile::expr::{Expr, Flags, FloatCast, Key, Op, Ty};
     use crate::analysis::decompile::verify::{Ran, function_ctx};
     use crate::analysis::decompile::verify_testing::{AT, image, tried};
     use crate::analysis::{Analysis, Overlay};
@@ -398,7 +398,7 @@ mod tests {
     fn a_float_difference_the_other_way_round_is_caught() {
         let v = |n| Box::new(Expr::Var(Key::A64(Reg::V(n))));
         let swapped = |ran: &mut Ran<'_, Machine<'_>, ()>| {
-            let wrong = Expr::Cast(Box::new(Expr::Bin(Op::FSub, v(2), v(1))), Ty::F64);
+            let wrong = FloatCast::Resize.cast(Expr::Bin(Op::FSub, v(2), v(1)), Ty::F64);
             ran.env.vals.insert(Key::A64(Reg::V(0)), wrong);
         };
         // ASM: fsub d0, d1, d2 ; ret

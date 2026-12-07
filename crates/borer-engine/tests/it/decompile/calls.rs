@@ -763,11 +763,13 @@ fn a_register_read_past_an_attributed_signature_stays_a_parameter() {
     assert!(caller.contains("Cls::Two(1, 2, 3, 4, 5);"), "{caller}");
 }
 
-/// An export named after an API takes the API's arity.
+/// An export named after an API takes the API's prototype.
 ///
 /// Kernel32's `SetLastError` is one `jmp [RtlSetLastWin32Error]` to an
 /// import no header declares, and it takes the one argument
-/// `SetLastError` takes, which it passes on.
+/// `SetLastError` takes, at the library's type, which it passes on. The
+/// library says it returns nothing, so the tail call is a statement and
+/// the function hands nothing back.
 #[test]
 fn an_export_named_after_an_api_takes_its_arity() {
     let code = [0xff, 0x25, 0xfa, 0x0f, 0x00, 0x00];
@@ -776,12 +778,63 @@ fn an_export_named_after_an_api_takes_its_arity() {
         &[0; 8],
         &[(0x1_4000_2000, "ntdll.dll!RtlSetLastWin32Error")],
     );
-    let a = Analysis::compute(&p);
+    let text = named_decompile(&p, "SetLastError");
+    assert!(
+        text.contains("// signature: void SetLastError(DWORD a1)\n"),
+        "{text}"
+    );
+    assert!(text.contains("\nRtlSetLastWin32Error(a1);"), "{text}");
+    assert!(!text.contains("return RtlSetLastWin32Error"), "{text}");
+}
+
+/// A function named for a library prototype that returns nothing hands
+/// nothing back, though its body leaves a value in `eax`: `exit` is
+/// `void`, and its write of `eax` is incidental.
+#[test]
+fn a_library_void_function_returns_nothing() {
+    let code = [
+        0x89, 0xc8, // ASM: mov eax, ecx
+        0xc3, // ASM: ret
+    ];
+    let text = named_decompile(&program64_with_data(&code, &[]), "exit");
+    assert_eq!(
+        text,
+        "// exit @ 0x140001000: 2 instructions, 1 blocks\n// signature: void exit(int a1)\n\nreturn;\n"
+    );
+}
+
+/// A library function returns its value where the lift credits no write.
+///
+/// `memcpy` hands back what the import it calls last, which nothing says
+/// returns a value, leaves in `rax`.
+#[test]
+fn a_library_function_returns_its_value_past_a_missed_write() {
+    let code = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+        0xff, 0x15, 0xf6, 0x0f, 0x00, 0x00, // ASM: call [rip+0xff6]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
+        0xc3, // ASM: ret
+    ];
+    let p = program64_with_imports(&code, &[0; 8], &[(0x1_4000_2000, "copier.dll!CopyBytes")]);
+    let text = named_decompile(&p, "memcpy");
+    assert!(
+        text.contains("// signature: void *memcpy(void *a1, const void *a2, size_t a3)\n"),
+        "{text}"
+    );
+    assert!(text.contains("return CopyBytes("), "{text}");
+}
+
+/// Decompiles the function at 0x140001000 under an overlay name.
+///
+/// # Arguments
+///
+/// * `p` - The program.
+/// * `name` - The name the overlay gives the function.
+fn named_decompile(p: &borer_engine::program::Program, name: &str) -> String {
+    let a = Analysis::compute(p);
     let mut o = Overlay::default();
-    o.names.insert(0x1_4000_1000, "SetLastError".to_owned());
-    let text = decompile(&p, &a, &o, 0x1_4000_1000).unwrap_or_default();
-    assert!(text.contains("SetLastError(uint64_t a1)"), "{text}");
-    assert!(text.contains("return RtlSetLastWin32Error(a1);"), "{text}");
+    o.names.insert(0x1_4000_1000, name.to_owned());
+    decompile(p, &a, &o, 0x1_4000_1000).unwrap_or_default()
 }
 
 /// A register a leaf callee never writes keeps its value across the call.

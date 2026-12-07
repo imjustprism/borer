@@ -1454,66 +1454,6 @@ pub(super) fn callable_pointers(text: &str, word: &str) -> String {
     lines.join("\n") + "\n"
 }
 
-/// Writes a bitwise operation on a float parameter as an operation on its
-/// bits.
-///
-/// `movd eax, xmm0` and the sign and magnitude masks read a float's
-/// encoding, and the text says `a1 & 0xffffffff` with `a1` a `float`:
-/// C has no bitwise operators on floats. An operand of `&`, `|`, `^`,
-/// `<<` or `>>` that is a `float` parameter is `*(uint32_t*)&a1`, a
-/// `double` one `*(uint64_t*)&a1`: the bits the instruction read.
-///
-/// # Arguments
-///
-/// * `text` - A decompiled function, header lines included.
-///
-/// # Returns
-///
-/// The text with those reads spelled as bit reads.
-pub(super) fn float_bit_reads(text: &str) -> String {
-    let Some(sig) = text.lines().find_map(|l| l.strip_prefix("// signature: ")) else {
-        return text.to_owned();
-    };
-    let floats: Vec<(String, &'static str)> = sig
-        .split(['(', ',', ')'])
-        .filter_map(|p| {
-            let p = p.trim();
-            let (ty, name) = p.rsplit_once(' ')?;
-            let bits = match ty {
-                "float" => "uint32_t",
-                "double" => "uint64_t",
-                _ => return None,
-            };
-            is_param_name(name).then(|| (name.to_owned(), bits))
-        })
-        .collect();
-    if floats.is_empty() {
-        return text.to_owned();
-    }
-    const BITWISE: [&str; 5] = [" & ", " | ", " ^ ", " << ", " >> "];
-    let mut changed = false;
-    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    for line in lines.iter_mut().filter(|l| !l.starts_with("//")) {
-        for (name, bits) in &floats {
-            for at in word_positions(line, name).into_iter().rev() {
-                let head = line.get(..at).unwrap_or("");
-                let tail = line.get(at + name.len()..).unwrap_or("");
-                let operand = BITWISE
-                    .iter()
-                    .any(|op| tail.starts_with(op) || head.ends_with(op));
-                if operand && !head.ends_with('&') && !head.ends_with('*') {
-                    line.replace_range(at..at + name.len(), &format!("*({bits}*)&{name}"));
-                    changed = true;
-                }
-            }
-        }
-    }
-    if !changed {
-        return text.to_owned();
-    }
-    lines.join("\n") + "\n"
-}
-
 /// What joins the kept half of a scalar single's merge to its new low
 /// lane ([`single_merge`]); a text without it holds no merge.
 const MERGE_KEEP: &str = " & 0xffffffff00000000) | (";
