@@ -401,7 +401,10 @@ fn an_export_table_past_the_ordinal_space_is_not_read() {
     let original = bytes.clone();
     let len = bytes.len();
     let (p, extra) = measured(|| load(bytes));
-    assert_eq!(p.headers.implausible_exports, Some(0x7fff_ffff));
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(borer_engine::headers::ExportsUnread::Ordinals(0x7fff_ffff))
+    );
     assert!(
         !p.symbols.iter().any(|s| s.kind == SymbolKind::Export),
         "an export came out of a refused table"

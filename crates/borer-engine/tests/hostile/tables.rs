@@ -10,6 +10,7 @@
 
 use borer_engine::analysis::render::{protection_tsv, triage};
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::headers::ExportsUnread;
 use borer_engine::program::{Program, SymbolKind};
 use borer_engine::text::OUTSIDE_MAX;
 
@@ -206,7 +207,10 @@ fn an_export_directory_in_its_sections_alignment_slack_is_refused() {
     );
     let (original, len) = (bytes.clone(), bytes.len());
     let (p, extra) = measured(|| load(bytes));
-    assert_eq!(p.headers.implausible_exports, Some(0x10_0000));
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Ordinals(0x10_0000))
+    );
     assert_eq!(of_kind(&p, SymbolKind::Export), []);
     assert!(
         extra < len,
@@ -741,7 +745,10 @@ fn a_bss_row_at_file_offset_zero_leaves_the_export_entry_hidden_quietly() {
     let mut b = pe(&secs, &[(EXPORT_DIR, RDATA, 40)]);
     put32(&mut b, PE_AT + 24 + OPTIONAL + 2 * 40 + 20, 0);
     let p = load(b);
-    assert_eq!(p.headers.implausible_exports, Some(0x10_0000));
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Ordinals(0x10_0000))
+    );
     assert!(
         !p.headers.lenient.iter().any(|w| w == HIDDEN),
         "{:?}",
@@ -1768,17 +1775,26 @@ fn tables_sharing_their_words_share_one_allowance_within_the_heap_bar() {
     assert_eq!(of_kind(&p, SymbolKind::Import).len(), 10_000);
     assert_eq!(of_kind(&p, SymbolKind::Export), []);
     assert!(p.headers.delay_imports.is_empty());
-    let notes = &p.headers.lenient;
-    for note in [
-        format!(
-            "export table implausible (65534 symbols, past the 3209 left of {SHARED}): not read"
-        ),
-        format!(
-            "delay-load table implausible (3210+ descriptors and entries, past the limit of 3209, {SHARED}): not read"
-        ),
-    ] {
-        assert!(notes.contains(&note), "{notes:?}");
-    }
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Symbols {
+            wanted: 65_534,
+            left: 3_209
+        })
+    );
+    let summary = p.summary();
+    let exports = format!(
+        "export table implausible (65534 symbols, past the 3209 left of {SHARED}): not read"
+    );
+    assert!(summary.contains(&exports), "{summary}");
+    let delay = format!(
+        "delay-load table implausible (3210+ descriptors and entries, past the limit of 3209, {SHARED}): not read"
+    );
+    assert!(
+        p.headers.lenient.contains(&delay),
+        "{:?}",
+        p.headers.lenient
+    );
 }
 
 /// Returns a PE32 whose `.rdata`, `rdata_len` bytes long, holds one import
@@ -1830,4 +1846,71 @@ fn long_names_to_the_allowance_load_within_the_heap_bar() {
     let p = within_the_heap_bar(b);
     assert_eq!(p.headers.implausible_imports, None);
     assert_eq!(of_kind(&p, SymbolKind::Import).len(), 13_208);
+}
+
+/// Returns a PE32 of a `.rdata` of 0x1000 bytes, a file of 5,632 bytes that
+/// allows 281 symbols.
+///
+/// Its export table counts `exports` addresses from 0x100, each in `.text`;
+/// when `delay` is not zero, its delay-load table imports `delay` ordinals
+/// of `D.dll` from 0x800.
+fn exports_then_delay(exports: usize, delay: usize) -> Vec<u8> {
+    let mut rdata = vec![0u8; 0x1000];
+    put32(&mut rdata, 20, u32::try_from(exports).expect("fits"));
+    put32(&mut rdata, 28, RDATA + 0x100);
+    for k in 0..exports {
+        put32(&mut rdata, 0x100 + 4 * k, 0x1000);
+    }
+    let mut dirs = vec![(EXPORT_DIR, RDATA, 40)];
+    if delay > 0 {
+        put32(&mut rdata, 0x40, 1);
+        put32(&mut rdata, 0x44, RDATA + 0x80);
+        put32(&mut rdata, 0x4c, RDATA + 0x800);
+        put32(&mut rdata, 0x50, RDATA + 0x800);
+        rdata[0x80..0x86].copy_from_slice(b"D.dll\0");
+        for k in 0..delay {
+            put32(&mut rdata, 0x800 + 4 * k, 0x8000_0001);
+        }
+        dirs.push((DELAY_DIR, RDATA + 0x40, 64));
+    }
+    let b = pe32(&with_rdata(rdata), &dirs);
+    assert_eq!(b.len(), 5_632);
+    b
+}
+
+/// The 200 exports read leave the delay-load table 81 of the 281 symbols
+/// its file allows, and its 200 entries are refused.
+#[test]
+fn exports_read_leave_the_delay_load_table_what_is_left() {
+    let _serial = serial();
+    let p = load(exports_then_delay(200, 200));
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 200);
+    assert!(p.headers.delay_imports.is_empty());
+    let note = format!(
+        "delay-load table implausible (82+ descriptors and entries, past the limit of 81, {SHARED}): not read"
+    );
+    assert!(p.headers.lenient.contains(&note), "{:?}", p.headers.lenient);
+}
+
+/// An export table of as many symbols as its file allows, 281, is read, and
+/// one of 282 is refused and says why.
+#[test]
+fn an_export_table_one_past_what_is_left_is_refused() {
+    let _serial = serial();
+    let p = load(exports_then_delay(281, 0));
+    assert_eq!(p.headers.implausible_exports, None);
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 281);
+    let p = load(exports_then_delay(282, 0));
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Symbols {
+            wanted: 282,
+            left: 281
+        })
+    );
+    assert_eq!(of_kind(&p, SymbolKind::Export), []);
+    let summary = p.summary();
+    let note =
+        format!("export table implausible (282 symbols, past the 281 left of {SHARED}): not read");
+    assert!(summary.contains(&note), "{summary}");
 }

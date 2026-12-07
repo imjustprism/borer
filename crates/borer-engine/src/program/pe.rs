@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use super::{Symbol, SymbolKind, caught};
-use crate::headers::{ImportName, ImportOrigins, OrdinalName};
+use crate::headers::{ExportsUnread, ImportName, ImportOrigins, OrdinalName};
 use crate::num::{from_usize, u16_le, u32_le, word_le};
 
 /// Loosens PE header fields the Windows loader ignores or goblin copies
@@ -1058,7 +1058,7 @@ fn read_exports(
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
     left: u64,
-) -> Option<ExportRefusal> {
+) -> Option<ExportsUnread> {
     let dir = pe
         .header
         .optional_header
@@ -1069,7 +1069,7 @@ fn read_exports(
     let (functions, count) = (field(20), field(24));
     let most = functions.max(count);
     if most > EXPORTS_MAX {
-        return Some(ExportRefusal::Ordinals(most));
+        return Some(ExportsUnread::Ordinals(most));
     }
     let table = |rva: u32, len: u32, width: usize| {
         let start = layout.map(rva).map(|m| m.off);
@@ -1108,7 +1108,7 @@ fn read_exports(
         .filter(|&(index, seen)| !*seen && address(index).is_some_and(|rva| rva != 0));
     let wanted = u64::from(count) + from_usize(unnamed.count());
     if wanted > left {
-        return Some(ExportRefusal::Symbols { wanted, left });
+        return Some(ExportsUnread::Symbols { wanted, left });
     }
     symbols.reserve_exact(usize::try_from(wanted).unwrap_or_default());
     for (k, ptr) in (0usize..).map_while(|k| Some((k, name(k)?))) {
@@ -1131,20 +1131,6 @@ fn read_exports(
     None
 }
 
-/// Why [`read_exports`] refused an export table.
-enum ExportRefusal {
-    /// The larger of the directory's two counts passes [`EXPORTS_MAX`].
-    Ordinals(u32),
-    /// The table would add more symbols than the load has left.
-    Symbols {
-        /// The symbols it would add at most: every name, and every address
-        /// no name reaches that is not zero.
-        wanted: u64,
-        /// The symbols the load had left ([`SYMBOL_BYTES`]).
-        left: u64,
-    },
-}
-
 /// What [`pe_symbols`] read beside the symbols.
 #[derive(Debug, Default)]
 pub(super) struct PeTables {
@@ -1155,9 +1141,8 @@ pub(super) struct PeTables {
     /// The count of descriptors and entries the import table reached when it
     /// was refused.
     pub(super) refused_imports: Option<u64>,
-    /// The larger of the export directory's two counts when it passes
-    /// [`EXPORTS_MAX`] and the table was refused.
-    pub(super) refused_exports: Option<u32>,
+    /// Why the export table was not read, `None` when it was.
+    pub(super) refused_exports: Option<ExportsUnread>,
     /// The modules of the import descriptors read, sorted, each once, as the
     /// file spells them and taken through the name budget: the empty string
     /// for one whose name is empty or reads nowhere.
@@ -1254,14 +1239,7 @@ pub(super) fn pe_symbols(
         &mut tables,
         &mut damage,
     );
-    match read_exports(pe, bytes, &layout, names, symbols, left(symbols)) {
-        Some(ExportRefusal::Ordinals(most)) => tables.refused_exports = Some(most),
-        Some(ExportRefusal::Symbols { wanted, left }) => tables.notes.push(format!(
-            "export table implausible ({wanted} symbols, past the {left} left of {}): not read",
-            shared_allowance()
-        )),
-        None => {}
-    }
+    tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, left(symbols));
     if tables.refused_imports.is_none() {
         let first = symbols.len();
         let delay = walk(Imports::Delay, left(symbols));
@@ -1354,7 +1332,7 @@ pub(crate) fn refused(table: &str, reached: u64) -> String {
 
 /// Returns how a refusal note names the symbols a load may add from its
 /// tables ([`SYMBOL_BYTES`]).
-fn shared_allowance() -> String {
+pub(crate) fn shared_allowance() -> String {
     format!(
         "one symbol per {SYMBOL_BYTES} file bytes, shared by the import, delay-load and export tables"
     )

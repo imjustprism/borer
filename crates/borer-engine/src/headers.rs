@@ -44,6 +44,39 @@ pub struct ExceptionHandler {
     pub data: u64,
 }
 
+/// Why the loader did not read a PE's export table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportsUnread {
+    /// The larger of its two counts, more than a sixteen-bit ordinal
+    /// reaches: a damaged header.
+    Ordinals(u32),
+    /// It would add more symbols than the load had left of the one per 20
+    /// file bytes it shares with the import and delay-load tables, read
+    /// before it.
+    Symbols {
+        /// The symbols it would add at most: every name, and every address
+        /// no name reaches that is not zero.
+        wanted: u64,
+        /// The symbols the load had left.
+        left: u64,
+    },
+}
+
+impl ExportsUnread {
+    /// Returns the summary's note on the export table not read and why.
+    fn note(self) -> String {
+        match self {
+            Self::Ordinals(n) => format!(
+                "export table implausible ({n} entries, more than an ordinal reaches): not read"
+            ),
+            Self::Symbols { wanted, left } => format!(
+                "export table implausible ({wanted} symbols, past the {left} left of {}): not read",
+                crate::program::pe::shared_allowance()
+            ),
+        }
+    }
+}
+
 /// Where the loader took an import's name from when the file does not
 /// state it whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -227,9 +260,9 @@ pub struct Headers {
     /// directory, whose every word read as an import, or a list of empty
     /// descriptors.
     pub implausible_imports: Option<u64>,
-    /// The PE export directory was not read because it claims this many
-    /// entries, more than a sixteen-bit ordinal reaches: a damaged header.
-    pub implausible_exports: Option<u32>,
+    /// The PE export directory was not read, and why; `None` when it was
+    /// read or the file has none.
+    pub implausible_exports: Option<ExportsUnread>,
     /// ELF program interpreter (the dynamic loader path).
     pub interpreter: Option<String>,
     /// ELF: the `[start, end)` address ranges of the loader metadata the
@@ -603,11 +636,7 @@ impl Headers {
         if let Some(n) = self.implausible_imports {
             notes.push(crate::program::pe::refused("import table", n));
         }
-        if let Some(n) = self.implausible_exports {
-            notes.push(format!(
-                "export table implausible ({n} entries, more than an ordinal reaches): not read"
-            ));
-        }
+        notes.extend(self.implausible_exports.map(ExportsUnread::note));
         if !notes.is_empty() {
             let _ = writeln!(out, "notes:   {}", notes.join("   "));
         }
