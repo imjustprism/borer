@@ -3247,6 +3247,10 @@ pub(super) fn table_index(e: &Expr) -> Option<Expr> {
 ///
 /// * `e` - Any expression; unknown shapes yield all ones.
 pub(super) fn known_bits(e: &Expr) -> u64 {
+    let typed_mask = |x: Option<&Expr>| match x {
+        Some(Expr::Cast(_, ty) | Expr::Bitcast(_, ty) | Expr::Deref(_, ty)) => mask_bits(ty.bits()),
+        _ => u64::MAX,
+    };
     match e {
         Expr::Const(c) => *c,
         Expr::Cond(_) => 1,
@@ -3263,22 +3267,14 @@ pub(super) fn known_bits(e: &Expr) -> u64 {
         },
         Expr::Ternary(_, a, b) => known_bits(a) | known_bits(b),
         Expr::Bin(Op::MulHi(w) | Op::Rol(w) | Op::Ror(w), ..) => mask_bits(*w),
-        Expr::Un(UnOp::Bswap, x) => match x.as_ref() {
-            Expr::Cast(_, ty) | Expr::Bitcast(_, ty) | Expr::Deref(_, ty) if ty.bits() < 64 => {
-                mask_bits(ty.bits())
-            }
-            _ => u64::MAX,
-        },
+        Expr::Un(UnOp::Bswap, x) => typed_mask(Some(x)),
         Expr::Helper(Helper::Cls, _) => 0x3f,
+        Expr::Helper(Helper::Crc32c(_), _) => 0xffff_ffff,
+        Expr::Helper(Helper::Pdep(w) | Helper::Pext(w), _) => mask_bits(*w),
         Expr::Helper(Helper::RoundToInt(round), _) if round.bits() == 32 => 0xffff_ffff,
-        Expr::Helper(Helper::Rbit | Helper::Rev16 | Helper::Rev32, args) => match args.first() {
-            Some(Expr::Cast(_, ty) | Expr::Bitcast(_, ty) | Expr::Deref(_, ty))
-                if ty.bits() <= 64 =>
-            {
-                mask_bits(ty.bits())
-            }
-            _ => u64::MAX,
-        },
+        Expr::Helper(Helper::Rbit | Helper::Rev16 | Helper::Rev32, args) => {
+            typed_mask(args.first())
+        }
         Expr::Var(Key::Reg(r)) if r.size() == 4 => 0xffff_ffff,
         Expr::Var(Key::Global(_, bits)) => mask_bits(*bits),
         Expr::Var(_)

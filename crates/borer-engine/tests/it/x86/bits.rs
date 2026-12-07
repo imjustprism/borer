@@ -238,16 +238,26 @@ fn pdep_pext_and_crc32_agree_with_the_emulator() {
     agrees_with_the_emulator_64(&[&ones[..], &code].concat());
 }
 
-/// `crc32` and `pdep` read as the helper calls they are, not as assembly.
+/// `crc32`, `pdep` and `pext` read as the helper calls they are, not as
+/// assembly, and a 32-bit result read as 64 bits needs no mask.
 #[test]
-fn crc32_and_pdep_read_as_helper_calls() {
+fn crc32_pdep_and_pext_read_as_helper_calls() {
     let text = dc64(&[
         0xf2, 0x0f, 0x38, 0xf0, 0xc1, // ASM: crc32 eax, cl
         0xc4, 0xe2, 0xfb, 0xf5, 0xc2, // ASM: pdep rax, rax, rdx
         0xc3, // ASM: ret
     ]);
+    let pext = dc64(&[
+        0xc4, 0xe2, 0x72, 0xf5, 0xc2, // ASM: pext eax, ecx, edx
+        0xc4, 0xc2, 0xfb, 0xf5, 0xc0, // ASM: pdep rax, rax, r8
+        0xc3, // ASM: ret
+    ]);
     assert!(
-        text.ends_with("\nreturn pdep64(crc32c8(rax, a1) & 0xffffffff, a2);\n"),
+        pext.ends_with("\nreturn pdep64(pext32(a1, a2), a3);\n"),
+        "{pext}"
+    );
+    assert!(
+        text.ends_with("\nreturn pdep64(crc32c8(rax, a1), a2);\n"),
         "{text}"
     );
     assert!(text.contains("static inline uint32_t crc32c8(uint64_t a, uint64_t b) {"));
