@@ -646,15 +646,16 @@ fn reads_as_the_file_states_it(slot: usize, overlay: usize) {
 const HIDDEN: &str = "the export entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off";
 
 /// An export entry over a row's address, in a header whose data directories
-/// run on through the section table, leaves the parser the row it maps the
-/// load configuration through.
+/// run on through the section table, is hidden from the parser all the same
+/// and the hiding named.
 ///
 /// The row's name ends in the directory count, sixteen; the load
-/// configuration in `.text` names a handler table, so the image is
-/// `safeseh`. Zeroed for the parse, the row mapped `.text` at the image base
-/// and the configuration was not found.
+/// configuration in `.text` names a handler table. Zeroed for the parse, the
+/// row maps `.text` at the image base and the configuration is not found,
+/// which the warning says may happen: the parser would otherwise reserve the
+/// export tables the entry names at the counts their directory states.
 #[test]
-fn an_export_entry_over_a_rows_address_leaves_the_load_configuration_found() {
+fn an_export_entry_over_a_rows_address_is_hidden_and_named() {
     let _serial = serial();
     let mut b = short_optional_header(".rw\0\u{10}", 0x58);
     let opt = PE_AT + 24;
@@ -665,11 +666,11 @@ fn an_export_entry_over_a_rows_address_leaves_the_load_configuration_found() {
     put32(&mut b, text_at + 0x40, 0x40_1180);
     put32(&mut b, text_at + 0x44, 1);
     let p = load(b);
-    let summary = p.summary();
-    let words: Vec<&str> = summary.split_whitespace().collect();
-    assert!(words.contains(&"safeseh"), "{summary}");
-    assert!(!words.contains(&"no-safeseh"), "{summary}");
-    assert!(!p.headers.lenient.iter().any(|w| w == HIDDEN));
+    assert!(
+        p.headers.lenient.iter().any(|w| w == HIDDEN),
+        "{:?}",
+        p.headers.lenient
+    );
 }
 
 /// A TLS callback list read through a section over the headers, at the

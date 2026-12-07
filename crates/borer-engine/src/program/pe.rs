@@ -1555,8 +1555,10 @@ struct Entry {
 /// Decides, for each data directory entry of [`HIDDEN`] a PE states,
 /// whether it is zeroed for the parse.
 ///
-/// A zeroed entry makes the parser skip its table; each is, unless it
-/// overlaps the headers it describes and the parser's walks are cheap.
+/// A zeroed entry makes the parser skip its table. The export entry always
+/// is, since the parser reserves its tables at the counts the directory
+/// states and borer never reads them; the TLS entry is, unless it overlaps
+/// the headers it describes and the parser's walks are cheap.
 ///
 /// The parser walks those tables inside its parse ([`HIDDEN`]); borer reads
 /// them itself ([`pe_symbols`]) and never uses the parser's. The parsed
@@ -1568,14 +1570,12 @@ struct Entry {
 ///
 /// An entry inside the section table, or in bytes a section maps, is part of
 /// what the parser and the header readers read, and zeroed it would change
-/// their answers ([`entangled`]). Such an entry is left in place, so every
+/// their answers ([`entangled`]). Such a TLS entry is left in place, so every
 /// reader sees the file's own bytes, unless the file is longer than
-/// [`ENTANGLED_LEN_MAX`] or the parser's walk of whatever tables the entries
-/// name could cost more than [`WALK_MAX`] ([`walk_cost`]), or, for the
-/// export entry, the parser's tables would pass [`EXPORT_PARSE_PER_BYTE`]
-/// ([`export_parse_heap`]); then it is hidden all the same, and
-/// [`pe_symbols`] says so. An entry that overlaps nothing
-/// is hidden whatever the others are.
+/// [`ENTANGLED_LEN_MAX`] or the parser's walk of its table could cost more
+/// than [`WALK_MAX`] ([`walk_cost`]). An entangled entry that is hidden all
+/// the same, the export entry always, is named in a warning
+/// ([`pe_symbols`]): answers read through it may be off.
 ///
 /// # Arguments
 ///
@@ -1606,82 +1606,31 @@ fn disarm(bytes: &[u8]) -> [Option<Entry>; HIDDEN.len()] {
     let cheap = entries.iter().flatten().any(|h| h.entangled)
         && bytes.len() <= ENTANGLED_LEN_MAX
         && walk_cost(bytes) <= WALK_MAX;
-    let len = from_usize(bytes.len());
     for h in entries.iter_mut().flatten() {
-        let fits = h.slot != EXPORT_SLOT
-            || export_parse_heap(bytes, &h.saved) <= len.saturating_mul(EXPORT_PARSE_PER_BYTE);
-        if cheap && h.entangled && fits {
+        if cheap && h.entangled && h.slot != EXPORT_SLOT {
             h.fate = Fate::Kept;
         }
     }
     entries
 }
 
-/// Heap bytes per file byte goblin's parse of an export table left in place
-/// may reserve ([`export_parse_heap`]): half the bar of 8, the rest left to
-/// the load around it.
-const EXPORT_PARSE_PER_BYTE: u64 = 4;
-
-/// Returns the heap goblin's parse of the export table the entry `saved`
-/// names reserves, from the counts its directory states.
+/// Longest file, in bytes (256 KiB), whose entangled TLS entry is left in
+/// place for the parser ([`disarm`]).
 ///
-/// goblin 0.10.7 (`pe/export.rs`) reserves four bytes per name pointer, two
-/// per ordinal and eight per address entry at the stated counts, then an
-/// `Export` of 88 bytes per name pointer it read.
-///
-/// # Arguments
-///
-/// * `bytes` - The whole file.
-/// * `saved` - The export entry as the file states it.
-///
-/// The directory is looked for through every row that could hold it, as far
-/// as the parser reads past a row's raw size ([`PAGE`]), and the largest
-/// counts found are taken; a directory no row holds, or whose counts the
-/// file ends before, is not parsed.
-///
-/// # Returns
-///
-/// The bytes, at most.
-fn export_parse_heap(bytes: &[u8], saved: &[u8; DIRECTORY_ENTRY]) -> u64 {
-    let rva = u32_le(saved, 0).unwrap_or(0);
-    raw_rows(bytes)
-        .filter_map(|r| {
-            let rel = rva.checked_sub(r.va)?;
-            if u64::from(rel) >= u64::from(r.raw) + PAGE {
-                return None;
-            }
-            let at = usize::try_from(r.off.checked_add(rel)?).ok()?;
-            let count = |k: usize| {
-                at.checked_add(k)
-                    .and_then(|o| u32_le(bytes, o))
-                    .map(u64::from)
-            };
-            Some(8 * count(20)? + 94 * count(24)?)
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-/// Longest file, in bytes (256 KiB), whose entangled data directory entries
-/// are left in place for the parser ([`disarm`]).
-///
-/// goblin 0.10.7 (`pe/export.rs`) reserves its tables at the counts the
-/// directory states, each limited only by the file's length, so an export
-/// entry is left in place only when that reservation stays within
-/// [`EXPORT_PARSE_PER_BYTE`] ([`export_parse_heap`]), and [`give_back`]
-/// drops the tables once the parse is done. Its TLS parse
+/// goblin 0.10.7's TLS parse
 /// (`pe/tls.rs`) reserves nothing ahead (`Vec::new` and `push`) and holds one
 /// eight-byte value per callback word read: two bytes of heap per file byte
 /// for a PE32's four-byte words, up to four with the slack of a vector grown
 /// by doubling. [`give_back`] drops that list before borer reads its own
 /// ([`read_tls`]), reserved at its exact length, two bytes of heap per file
-/// byte, so the two are never held at once. The entangled files the tests build to keep their
-/// entries are at most 133,632 bytes, the one that keeps a TLS list of
+/// byte, so the two are never held at once. The cap holds the parser's list
+/// to about 1.5 MiB at its peak. The entangled files the tests build to keep
+/// their entries are at most 133,632 bytes, the one that keeps a TLS list of
 /// 32,769 callbacks.
 const ENTANGLED_LEN_MAX: usize = 256 << 10;
 
-/// Most section-row checks and name bytes the parser's walks of an export
-/// and a TLS table may each cost before an entangled entry is hidden from it
+/// Most section-row checks the parser's walk of a TLS table may cost, as
+/// [`walk_cost`] bounds it, before an entangled TLS entry is hidden from it
 /// all the same ([`disarm`]).
 ///
 /// A row check or a byte read costs a few nanoseconds, so 2^26 of them, about
@@ -1710,8 +1659,6 @@ pub(super) fn section_table(bytes: &[u8]) -> Option<usize> {
 /// One section table row as the file states it: where its file bytes are.
 #[derive(Clone, Copy)]
 struct RawRow {
-    /// `VirtualAddress`, relative to the image base.
-    va: u32,
     /// `SizeOfRawData`, in bytes.
     raw: u32,
     /// `PointerToRawData`, a file offset.
@@ -1736,7 +1683,6 @@ fn raw_rows(bytes: &[u8]) -> impl Iterator<Item = RawRow> + '_ {
     (0..count).map_while(move |k| {
         let row = bytes.get(table?.checked_add(k.checked_mul(SECTION_ROW)?)?..)?;
         Some(RawRow {
-            va: u32_le(row, 12)?,
             raw: u32_le(row, 16)?,
             off: u32_le(row, 20)?,
         })
@@ -1777,27 +1723,16 @@ fn entangled(bytes: &[u8], at: usize) -> bool {
 /// Bytes the parser rounds a section's file offset down to.
 const SECTOR: u64 = 0x200;
 
-/// Returns an upper bound on what the parser's walk of any export table, or
-/// of any TLS table, in `bytes` costs, wherever the table maps: section-row
-/// checks plus bytes read to a NUL.
+/// Returns an upper bound on what the parser's walk of any TLS table in
+/// `bytes` costs, wherever the table maps, in section-row checks.
 ///
-/// goblin 0.10.7 (`pe/export.rs`) refuses a count past the file's length and
-/// reads each table contiguously until the file ends, so a table holds at
-/// most a quarter of the file's bytes as four-byte name pointers. For each
-/// name `Export::parse` maps the name and the address it reaches, each by
-/// one scan of every row (`utils::find_offset`), and reads the name and, for
-/// a forwarder, its text to a NUL; the address table's own entries map
-/// nothing. A strict parse that fails is followed by a permissive one that
-/// walks again. So the walk costs at most 2 parses * `len / 4` names * 2 *
-/// (`rows` + `run` + 1) = `len` * (`rows` + `run` + 1), `run` the longest
-/// stretch of the file without a NUL.
-///
-/// goblin's TLS parse (`pe/tls.rs`) maps four directory fields and then at
-/// most one callback per word of the file from where `AddressOfCallBacks`
-/// maps, each by a scan of every row, and a failed strict parse is followed
-/// by a permissive one: at most 2 * (`len` / 4 + 5) * `rows` <= `len` *
-/// `rows`, inside the export bound. So either walk left in place costs at
-/// most [`WALK_MAX`], both together at most twice it.
+/// goblin 0.10.7's TLS parse (`pe/tls.rs`) maps four directory fields and
+/// then at most one callback per word of the file from where
+/// `AddressOfCallBacks` maps, each by a scan of every row, and a failed
+/// strict parse is followed by a permissive one: at most 2 * (`len` / 4 +
+/// 5) * `rows` <= `len` * `rows`. The bound, `len` * (`rows` + `run` + 1)
+/// with `run` the longest stretch of the file without a NUL, is looser than
+/// that, so a walk left in place costs at most [`WALK_MAX`].
 ///
 /// # Arguments
 ///
@@ -1817,9 +1752,9 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 /// parsed over it.
 ///
 /// A hidden entry was zeroed for the parse, and a kept one may have met a
-/// row-name patch ([`loosen_pe`]), so both are given back. The TLS list and
-/// the export tables the parser read for a kept entry are dropped: borer
-/// reads its own ([`read_tls`], [`read_exports`]). The header's
+/// row-name patch ([`loosen_pe`]), so both are given back. The TLS list the
+/// parser read for a kept entry is dropped: borer reads its own
+/// ([`read_tls`]). The header's
 /// entry holds what the file states and, beside it, the file offset just
 /// past the entry (the parser's own entries hold that offset relative to the
 /// optional header; nothing reads it). The parser reads the data directories
@@ -1835,8 +1770,6 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 /// * `l` - What [`loosen_pe`] changed.
 pub(super) fn give_back(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], l: &Loosened) {
     pe.tls_data = None;
-    pe.export_data = None;
-    pe.exports = Vec::new();
     let table = section_table(bytes);
     for h in l.entries.iter().flatten() {
         for (k, &b) in h.saved.iter().enumerate() {
