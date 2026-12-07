@@ -218,6 +218,68 @@ fn an_evex_opmask_stays_asm() {
     );
 }
 
+/// `pdep`, `pext` and `crc32` at every width agree with the emulator as
+/// the helper calls they lift to, on random operands, a zero mask and an
+/// all-ones mask.
+///
+/// ASM: pdep eax, ecx, edx; pext r8d, ecx, edx; pdep r9, rcx, rdx; pext
+/// r10, rcx, rdx; crc32 r11d, cl; crc32 esi, dx; crc32 edi, ecx; crc32
+/// rbx, rdx; ret.
+#[test]
+fn pdep_pext_and_crc32_agree_with_the_emulator() {
+    let code = [
+        0xc4, 0xe2, 0x73, 0xf5, 0xc2, 0xc4, 0x62, 0x72, 0xf5, 0xc2, 0xc4, 0x62, 0xf3, 0xf5, 0xca,
+        0xc4, 0x62, 0xf2, 0xf5, 0xd2, 0xf2, 0x44, 0x0f, 0x38, 0xf0, 0xd9, 0x66, 0xf2, 0x0f, 0x38,
+        0xf1, 0xf2, 0xf2, 0x0f, 0x38, 0xf1, 0xf9, 0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xda, 0xc3,
+    ];
+    agrees_with_the_emulator_64(&code);
+    agrees_with_the_emulator_64(&[&[0x31, 0xd2][..], &code].concat()); // ASM: xor edx, edx
+    let ones = [0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff]; // ASM: mov rdx, -1
+    agrees_with_the_emulator_64(&[&ones[..], &code].concat());
+}
+
+/// `crc32` and `pdep` read as the helper calls they are, not as assembly.
+#[test]
+fn crc32_and_pdep_read_as_helper_calls() {
+    let text = dc64(&[
+        0xf2, 0x0f, 0x38, 0xf0, 0xc1, // ASM: crc32 eax, cl
+        0xc4, 0xe2, 0xfb, 0xf5, 0xc2, // ASM: pdep rax, rax, rdx
+        0xc3, // ASM: ret
+    ]);
+    assert!(
+        text.ends_with("\nreturn pdep64(crc32c8(rax, a1) & 0xffffffff, a2);\n"),
+        "{text}"
+    );
+    assert!(text.contains("static inline uint32_t crc32c8(uint64_t a, uint64_t b) {"));
+}
+
+/// `crc32` from memory at every width and into a 64-bit register from a
+/// byte agrees with the emulator, the remainder zero-extended.
+#[test]
+fn crc32_forms_agree_with_the_emulator() {
+    let forms: [&[u8]; 5] = [
+        &[0xf2, 0x48, 0x0f, 0x38, 0xf0, 0xc1, 0xc3], // ASM: crc32 rax, cl; ret
+        &[0xf2, 0x0f, 0x38, 0xf0, 0x01, 0xc3],       // ASM: crc32 eax, byte [rcx]; ret
+        &[0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x01, 0xc3], // ASM: crc32 eax, word [rcx]; ret
+        &[0xf2, 0x0f, 0x38, 0xf1, 0x01, 0xc3],       // ASM: crc32 eax, dword [rcx]; ret
+        &[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x01, 0xc3], // ASM: crc32 rax, qword [rcx]; ret
+    ];
+    for code in forms {
+        agrees_with_the_emulator_64(code);
+    }
+}
+
+/// `pdep`, `pext` and `crc32` agree with the emulator in 32-bit code.
+#[test]
+fn pdep_pext_and_crc32_in_32_bit_code_agree_with_the_emulator() {
+    agrees_with_the_emulator(&[
+        0xc4, 0xe2, 0x73, 0xf5, 0xda, // ASM: pdep ebx, ecx, edx
+        0xc4, 0xe2, 0x72, 0xf5, 0xf2, // ASM: pext esi, ecx, edx
+        0xf2, 0x0f, 0x38, 0xf0, 0xc1, // ASM: crc32 eax, cl
+        0xc3, // ASM: ret
+    ]);
+}
+
 /// A 64-bit BMI operation on a zero-extended dword load reads it as 64
 /// bits: the complement of `andn` and the decrement of `blsmsk` act on
 /// all of them, so a zero dword gives all ones, not `0xffffffff`.

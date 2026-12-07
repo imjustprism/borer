@@ -11,8 +11,8 @@ use super::{Emulator, Stop, lo64, mask, op_bits, operand_bytes, remainder, sign_
 use crate::isa::x86::{Instruction, Mnemonic, OpKind, Register};
 use crate::num::{lo32, saturating_usize};
 
-/// Whether `m` is one of the BMI1 and BMI2 instructions
-/// [`Emulator::bmi`] runs.
+/// Whether `m` is one of the BMI1 and BMI2 instructions, or `crc32`,
+/// which [`Emulator::bmi`] runs.
 ///
 /// # Arguments
 ///
@@ -31,7 +31,74 @@ pub(super) fn is_bmi(m: Mnemonic) -> bool {
             | Mnemonic::Blsi
             | Mnemonic::Blsmsk
             | Mnemonic::Mulx
+            | Mnemonic::Pdep
+            | Mnemonic::Pext
+            | Mnemonic::Crc32
     )
+}
+
+/// The polynomial of CRC-32C (Castagnoli), bit-reflected.
+const CRC32C_REFLECTED: u64 = 0x82f6_3b78;
+
+/// Returns the CRC-32C `crc32` computes: `crc` carried over the low `bits`
+/// of `v`, least significant bit first, with no inversion.
+///
+/// SPEC: Intel SDM Vol. 2, CRC32: the bit-reflected CRC of the source with
+/// the polynomial `0x11edc6f41`; each bit of the source in turn, from bit
+/// 0, is shifted into the reflected remainder.
+///
+/// # Arguments
+///
+/// * `crc` - The remainder so far; its low 32 bits are read.
+/// * `v` - The data.
+/// * `bits` - How many of its low bits to take: 8, 16, 32 or 64.
+pub(crate) fn crc32c(crc: u64, v: u64, bits: u32) -> u64 {
+    (0..bits.min(64)).fold(crc & 0xffff_ffff, |r, k| {
+        let low = (r ^ v >> k) & 1;
+        r >> 1 ^ (CRC32C_REFLECTED & low.wrapping_neg())
+    })
+}
+
+/// Returns the set bits of `m` one at a time, lowest first, each as its
+/// own value.
+///
+/// # Arguments
+///
+/// * `m` - The mask.
+fn set_bits(m: u64) -> impl Iterator<Item = u64> {
+    std::iter::successors((m != 0).then_some(m), |&rest| {
+        let next = rest & (rest - 1);
+        (next != 0).then_some(next)
+    })
+    .map(|rest| rest & rest.wrapping_neg())
+}
+
+/// Returns `pdep x, m`: the low bits of `x`, in order, at the set bits of
+/// `m`.
+///
+/// # Arguments
+///
+/// * `x` - The source.
+/// * `m` - The mask, already cut to the operand width.
+pub(crate) fn pdep(x: u64, m: u64) -> u64 {
+    set_bits(m)
+        .zip(0u32..)
+        .filter(|&(_, k)| x >> k & 1 == 1)
+        .fold(0, |r, (bit, _)| r | bit)
+}
+
+/// Returns `pext x, m`: the bits of `x` at the set bits of `m`, packed
+/// into the low bits in order.
+///
+/// # Arguments
+///
+/// * `x` - The source.
+/// * `m` - The mask, already cut to the operand width.
+pub(crate) fn pext(x: u64, m: u64) -> u64 {
+    set_bits(m)
+        .zip(0u32..)
+        .filter(|&(bit, _)| x & bit != 0)
+        .fold(0, |r, (_, k)| r | 1 << k)
 }
 
 impl Emulator<'_> {
@@ -210,7 +277,8 @@ impl Emulator<'_> {
     /// `sarx` shift by a register taken modulo the width and leave the
     /// flags alone, `rorx` rotates by an immediate, `andn` ands the
     /// complement of its first source and sets the flags of the result, and
-    /// the rest go to [`Emulator::bit_field`] and [`Emulator::mulx`].
+    /// the rest go to [`Emulator::bit_field`], [`Emulator::mulx`] and
+    /// [`Emulator::bit_gather`].
     ///
     /// # Errors
     ///
@@ -225,6 +293,7 @@ impl Emulator<'_> {
                 return self.bit_field(i, m);
             }
             Mnemonic::Mulx => return self.mulx(i),
+            Mnemonic::Pdep | Mnemonic::Pext | Mnemonic::Crc32 => return self.bit_gather(i, m),
             _ => {}
         }
         let bits = op_bits(i);
@@ -315,6 +384,30 @@ impl Emulator<'_> {
             * u128::from(mask(self.operand(i, 2)?, bits));
         self.set_reg_sized(i.op1_register(), mask(lo64(p), bits));
         self.set_reg_sized(i.op0_register(), mask(lo64(p >> bits), bits));
+        Ok(None)
+    }
+
+    /// `pdep`, `pext` and `crc32`, which leave the flags alone.
+    ///
+    /// `pdep` and `pext` take their source from operand 1 and their mask
+    /// from operand 2 ([`pdep`], [`pext`]). `crc32` carries the low 32 bits
+    /// of operand 0 over operand 1 at its own width ([`crc32c`]); a 64-bit
+    /// destination gets the remainder zero-extended.
+    ///
+    /// # Errors
+    ///
+    /// When an operand cannot be read or written.
+    pub(super) fn bit_gather(&mut self, i: &Instruction, m: Mnemonic) -> Result<Option<u64>, Stop> {
+        let bits = op_bits(i);
+        let r = match m {
+            Mnemonic::Crc32 => {
+                let width = u32::try_from(operand_bytes(i, 1) * 8).unwrap_or(64);
+                crc32c(self.operand(i, 0)?, self.operand(i, 1)?, width)
+            }
+            Mnemonic::Pdep => pdep(self.operand(i, 1)?, mask(self.operand(i, 2)?, bits)),
+            _ => pext(self.operand(i, 1)?, mask(self.operand(i, 2)?, bits)),
+        };
+        self.store(i, mask(r, bits))?;
         Ok(None)
     }
 
@@ -556,6 +649,59 @@ mod tests {
         assert_eq!(emu.register("r10"), Some(3));
         assert_eq!(emu.register("r11"), Some(6));
         assert_eq!(emu.register("rsi"), Some(2), "one register named twice");
+    }
+
+    /// `crc32` at every source width gives CRC-32C's published check value.
+    ///
+    /// From all ones over `"123456789"`, by dwords, by a qword, by words
+    /// and a byte register, then inverted, each reads `0xe306_9283`.
+    /// `pdep` puts `0b1011` at the low four bits of mask `0xf0f0` (`0xb0`),
+    /// `pext` packs `0xabcd` through `0xff00` (`0xab`) and the two end bits
+    /// of a qword (3), and a dword `pdep` of all ones fills its mask.
+    #[test]
+    fn crc32_pdep_and_pext_match_the_manual() {
+        let emu = returned(image(
+            &[
+                0xb8, 0xff, 0xff, 0xff, 0xff, 0xf2, 0x0f, 0x38, 0xf1, 0x05, 0xf2, 0x0f, 0x00, 0x00,
+                0xf2, 0x0f, 0x38, 0xf1, 0x05, 0xed, 0x0f, 0x00, 0x00, 0xf2, 0x0f, 0x38, 0xf0, 0x05,
+                0xe8, 0x0f, 0x00, 0x00, 0xf7, 0xd0, 0x49, 0x89, 0xc0, 0x48, 0xc7, 0xc0, 0xff, 0xff,
+                0xff, 0xff, 0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x05, 0xca, 0x0f, 0x00, 0x00, 0xf2, 0x0f,
+                0x38, 0xf0, 0x05, 0xc9, 0x0f, 0x00, 0x00, 0xf7, 0xd0, 0x49, 0x89, 0xc1, 0xb9, 0xff,
+                0xff, 0xff, 0xff, 0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x0d, 0xad, 0x0f, 0x00, 0x00, 0x66,
+                0xf2, 0x0f, 0x38, 0xf1, 0x0d, 0xa5, 0x0f, 0x00, 0x00, 0x66, 0xf2, 0x0f, 0x38, 0xf1,
+                0x0d, 0x9d, 0x0f, 0x00, 0x00, 0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x0d, 0x95, 0x0f, 0x00,
+                0x00, 0x8a, 0x15, 0x91, 0x0f, 0x00, 0x00, 0xf2, 0x0f, 0x38, 0xf0, 0xca, 0xf7, 0xd1,
+                0x49, 0x89, 0xca, 0xbe, 0x0b, 0x00, 0x00, 0x00, 0xbf, 0xf0, 0xf0, 0x00, 0x00, 0xc4,
+                0x62, 0xcb, 0xf5, 0xdf, 0xbe, 0xcd, 0xab, 0x00, 0x00, 0xbf, 0x00, 0xff, 0x00, 0x00,
+                0xc4, 0x62, 0xca, 0xf5, 0xe7, 0x48, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x80, 0xc4, 0x62, 0xca, 0xf5, 0xee, 0xbe, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x01, 0x00,
+                0x00, 0x80, 0xc4, 0x62, 0x4b, 0xf5, 0xf7, 0xc3,
+            ],
+            b"123456789",
+        ));
+        assert_eq!(
+            emu.register("r8"),
+            Some(0xe306_9283),
+            "by dwords and a byte"
+        );
+        assert_eq!(
+            emu.register("r9"),
+            Some(0xe306_9283),
+            "by a qword and a byte"
+        );
+        assert_eq!(
+            emu.register("r10"),
+            Some(0xe306_9283),
+            "by words and a byte register"
+        );
+        assert_eq!(emu.register("r11"), Some(0xb0), "pdep");
+        assert_eq!(emu.register("r12"), Some(0xab), "pext");
+        assert_eq!(emu.register("r13"), Some(3), "pext of a qword's end bits");
+        assert_eq!(
+            emu.register("r14"),
+            Some(0x8000_0001),
+            "a dword pdep fills its mask"
+        );
     }
 
     /// Byte swaps, double-width shifts, and the flags `lahf`, `setp` and

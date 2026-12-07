@@ -18,6 +18,7 @@ use super::expr::{
     sub_sat_bits,
 };
 use super::round_to_int::RoundToInt;
+use crate::emulate::bits::{crc32c, pdep, pext};
 use crate::program::Program;
 
 /// One helper call the decompiler prints.
@@ -52,6 +53,15 @@ pub(super) enum Helper {
     /// `mul_sat(a, b)` at 64 bits, `mul_satN` narrower: the unsigned
     /// product, all ones when it does not fit.
     MulSat(u8),
+    /// `crc32cN(crc, v)`: x86 `crc32`, the CRC-32C remainder `crc` carried
+    /// over the low N bits of `v`, bit-reflected and not inverted.
+    Crc32c(u8),
+    /// `pdepN(x, m)`: the low bits of `x` deposited, in order, at the set
+    /// bits of the low N bits of `m`.
+    Pdep(u8),
+    /// `pextN(x, m)`: the bits of `x` at the set bits of the low N bits of
+    /// `m`, packed into the low bits in order.
+    Pext(u8),
     /// `lsl32(x, n)`: the A32/T32 `lsl` by a register: the low 32 bits of
     /// `x` shifted left by the low byte of `n`, 0 from 32 on.
     Lsl32,
@@ -210,7 +220,7 @@ impl Helper {
     /// Returns every helper, in [`Ord`] order.
     #[cfg(test)]
     pub(super) fn all() -> Vec<Helper> {
-        let sized: [fn(u8) -> Helper; 11] = [
+        let sized: [fn(u8) -> Helper; 14] = [
             Helper::Rotl,
             Helper::Rotr,
             Helper::MulHi,
@@ -222,6 +232,9 @@ impl Helper {
             Helper::SSubO,
             Helper::AddSat,
             Helper::MulSat,
+            Helper::Crc32c,
+            Helper::Pdep,
+            Helper::Pext,
         ];
         let mut all: Vec<Helper> = sized
             .iter()
@@ -366,6 +379,9 @@ impl Helper {
             "ssubo" => Helper::SSubO,
             "add_sat" if w < 64 => Helper::AddSat,
             "mul_sat" if w < 64 => Helper::MulSat,
+            "crc32c" => Helper::Crc32c,
+            "pdep" => Helper::Pdep,
+            "pext" => Helper::Pext,
             _ => return None,
         };
         Some(make(w))
@@ -425,6 +441,9 @@ impl Helper {
             | Helper::FpuStatus
             | Helper::Lahf
             | Helper::Cpuid(_)
+            | Helper::Crc32c(_)
+            | Helper::Pdep(_)
+            | Helper::Pext(_)
             | Helper::Rdtsc(..) => None,
         }
     }
@@ -456,6 +475,9 @@ impl Helper {
             | Helper::SSubO(_)
             | Helper::AddSat(_)
             | Helper::MulSat(_)
+            | Helper::Crc32c(_)
+            | Helper::Pdep(_)
+            | Helper::Pext(_)
             | Helper::Parity8
             | Helper::Rbit
             | Helper::Rev16
@@ -504,6 +526,9 @@ impl Helper {
             | Helper::SSubO(_)
             | Helper::AddSat(_)
             | Helper::MulSat(_)
+            | Helper::Crc32c(_)
+            | Helper::Pdep(_)
+            | Helper::Pext(_)
             | Helper::Parity8 => Operands::Wide,
             Helper::Bswap
             | Helper::Tzcnt
@@ -550,8 +575,12 @@ impl Helper {
             | Helper::SAddO(w)
             | Helper::SSubO(w)
             | Helper::AddSat(w)
-            | Helper::MulSat(w) => Yields::Unsigned(w),
-            Helper::Lsl32 | Helper::Lsr32 | Helper::Asr32 => Yields::Unsigned(32),
+            | Helper::MulSat(w)
+            | Helper::Pdep(w)
+            | Helper::Pext(w) => Yields::Unsigned(w),
+            Helper::Lsl32 | Helper::Lsr32 | Helper::Asr32 | Helper::Crc32c(_) => {
+                Yields::Unsigned(32)
+            }
             Helper::Parity8 => Yields::Unsigned(8),
             Helper::Bswap
             | Helper::Tzcnt
@@ -644,6 +673,9 @@ impl Helper {
                 u64::try_from(wide.min(u128::from(m))).ok()
             }
             Helper::Lsl32 | Helper::Lsr32 | Helper::Asr32 => Some(reg_shift_bits(self, a?, b?)),
+            Helper::Crc32c(w) => Some(crc32c(a?, b?, u32::from(w))),
+            Helper::Pdep(w) => Some(pdep(a?, b? & mask_bits(w))),
+            Helper::Pext(w) => Some(pext(a?, b? & mask_bits(w))),
             Helper::Parity8 => Some(u64::from((a? & 0xff).count_ones().is_multiple_of(2))),
             Helper::Rbit => rbit_bits(a?, bits),
             Helper::Rev16 => rev16_bits(a?, bits),
@@ -715,7 +747,10 @@ impl Helper {
             | Helper::SAddO(w)
             | Helper::SSubO(w)
             | Helper::AddSat(w)
-            | Helper::MulSat(w) => Some(w),
+            | Helper::MulSat(w)
+            | Helper::Crc32c(w)
+            | Helper::Pdep(w)
+            | Helper::Pext(w) => Some(w),
             Helper::Lsl32 | Helper::Lsr32 | Helper::Asr32 => Some(32),
             Helper::Parity8
             | Helper::Bswap
@@ -795,18 +830,8 @@ impl Helper {
             )]
         };
         match self {
-            Helper::Rotl(w) | Helper::Rotr(w) => {
-                let (first, second) = if matches!(self, Helper::Rotl(_)) {
-                    ("<<", ">>")
-                } else {
-                    (">>", "<<")
-                };
-                vec![format!(
-                    "static inline uint{w}_t {self}(uint64_t x, uint64_t n) {{ uint{w}_t v = \
-                     (uint{w}_t)x; n &= {w} - 1; return n ? (uint{w}_t)((v {first} n) | (v \
-                     {second} ({w} - n))) : v; }}"
-                )]
-            }
+            Helper::Rotl(w) | Helper::Rotr(w) => rotate_c(self, w),
+            Helper::Crc32c(_) | Helper::Pdep(_) | Helper::Pext(_) => bits_c(self),
             Helper::MulHi(64) => two(
                 "uint64_t",
                 "return (uint64_t)(((unsigned __int128)a * b) >> 64);",
@@ -921,6 +946,62 @@ impl Helper {
             | Helper::Tan => Vec::new(),
         }
     }
+}
+
+/// Returns the C that defines a rotate helper, [`Helper::Rotl`] or
+/// [`Helper::Rotr`].
+///
+/// # Arguments
+///
+/// * `h` - The helper.
+/// * `w` - Its width.
+fn rotate_c(h: Helper, w: u8) -> Vec<String> {
+    let (first, second) = if matches!(h, Helper::Rotl(_)) {
+        ("<<", ">>")
+    } else {
+        (">>", "<<")
+    };
+    vec![format!(
+        "static inline uint{w}_t {h}(uint64_t x, uint64_t n) {{ uint{w}_t v = (uint{w}_t)x; n &= \
+         {w} - 1; return n ? (uint{w}_t)((v {first} n) | (v {second} ({w} - n))) : v; }}"
+    )]
+}
+
+/// Returns the C that defines [`Helper::Crc32c`], [`Helper::Pdep`] or
+/// [`Helper::Pext`] of one width, a loop over the bits.
+///
+/// # Arguments
+///
+/// * `h` - The helper.
+fn bits_c(h: Helper) -> Vec<String> {
+    let w = h.width().unwrap_or(64);
+    let m = mask_bits(w);
+    let (ret, body) = match h {
+        Helper::Crc32c(_) => (
+            "uint32_t".to_owned(),
+            format!(
+                "uint32_t r = (uint32_t)a; for (int k = 0; k < {w}; k++, b >>= 1) r = (r >> 1) ^ \
+                 (0x82f63b78 & -((r ^ (uint32_t)b) & 1)); return r;"
+            ),
+        ),
+        _ => {
+            let (test, set) = if matches!(h, Helper::Pdep(_)) {
+                ("a & k", "m & -m")
+            } else {
+                ("a & m & -m", "k")
+            };
+            (
+                format!("uint{w}_t"),
+                format!(
+                    "uint64_t r = 0, m = b & {m:#x}; for (uint64_t k = 1; m; k <<= 1, m &= m - 1) \
+                     if ({test}) r |= {set}; return (uint{w}_t)r;"
+                ),
+            )
+        }
+    };
+    vec![format!(
+        "static inline {ret} {h}(uint64_t a, uint64_t b) {{ {body} }}"
+    )]
 }
 
 /// The operand a compare-select keeps, at `bits`.
@@ -1054,6 +1135,9 @@ impl fmt::Display for Helper {
             Helper::MulSat(64) => return f.write_str("mul_sat"),
             Helper::AddSat(w) => ("add_sat", w),
             Helper::MulSat(w) => ("mul_sat", w),
+            Helper::Crc32c(w) => ("crc32c", w),
+            Helper::Pdep(w) => ("pdep", w),
+            Helper::Pext(w) => ("pext", w),
             Helper::RoundToInt(round) => return f.write_str(round.name().unwrap_or("fcvtz")),
             Helper::Lsl32 => return f.write_str("lsl32"),
             Helper::Lsr32 => return f.write_str("lsr32"),
@@ -1452,5 +1536,34 @@ mod tests {
         assert_eq!(Helper::Min.eval(&[u64::MAX, 2], 64, 64), Some(u64::MAX));
         assert_eq!(Helper::UMin.operands(), Operands::Word { signed: false });
         assert_eq!(Helper::Bsr.yields(), Yields::Arg);
+    }
+
+    /// `crc32c`, `pdep` and `pext` give the values worked by hand.
+    ///
+    /// CRC-32C of the byte 1 from zero is `0xf26b_8303` (the second entry
+    /// of its table); `crc32c8` reads only the low byte of `0x100` and
+    /// `crc32c16` reaches its 1. `pdep` puts `0b1011` at the low bits of
+    /// `0xf0f0`; a 32-bit `pdep` and `pext` ignore a mask bit at 32.
+    ///
+    /// # Panics
+    ///
+    /// When a value is wrong.
+    #[test]
+    fn the_bit_helpers_have_values() {
+        assert_eq!(Helper::Crc32c(8).eval(&[0, 1], 64, 64), Some(0xf26b_8303));
+        assert_eq!(Helper::Crc32c(8).eval(&[0, 0x100], 64, 64), Some(0));
+        assert_eq!(
+            Helper::Crc32c(16).eval(&[0, 0x100], 64, 64),
+            Some(0xf26b_8303)
+        );
+        assert_eq!(Helper::Pdep(64).eval(&[0b1011, 0xf0f0], 64, 64), Some(0xb0));
+        assert_eq!(
+            Helper::Pdep(32).eval(&[0x1f, 0x1_0000_000f], 64, 64),
+            Some(0xf)
+        );
+        assert_eq!(
+            Helper::Pext(32).eval(&[0x1_0000_abcd, 0x1_0000_ff00], 64, 64),
+            Some(0xab)
+        );
     }
 }

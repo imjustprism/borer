@@ -1,11 +1,13 @@
 //! The integer instructions past [`Exec::step`]'s own arms: the BMI1 and
-//! BMI2 bit manipulations, and a low lane extract to memory.
+//! BMI2 bit manipulations, `crc32`, and a low lane extract to memory.
 //!
 //! Each model is the instruction's exact value at its width; a form whose
 //! value no expression here states (`bextr` with a control no constant
 //! gives, an upper lane extract, an EVEX opmask or broadcast) stays
-//! unmodeled. The flags the manual leaves undefined after an
-//! instruction are never claimed for a reader that needs them.
+//! unmodeled. What C has no operator for (`pdep`, `pext`,
+//! `crc32`) is a [`Helper`] call, whose value the helper defines. The
+//! flags the manual leaves undefined after an instruction are never
+//! claimed for a reader that needs them.
 
 use super::step::widen64;
 use super::*;
@@ -37,6 +39,26 @@ impl Exec<'_, '_> {
             }
             Mnemonic::Mulx if gpr && instr.op_count() == 3 => {
                 self.mulx(instr, bits);
+                true
+            }
+            Mnemonic::Pdep | Mnemonic::Pext if gpr && instr.op_count() == 3 => {
+                let h = if instr.mnemonic() == Mnemonic::Pdep {
+                    Helper::Pdep(bits)
+                } else {
+                    Helper::Pext(bits)
+                };
+                let args = vec![self.val(instr, 1), self.val(instr, 2)];
+                self.write_op0(instr, Expr::Helper(h, args));
+                true
+            }
+            Mnemonic::Crc32 if gpr && instr.op_count() == 2 => {
+                let bytes = match instr.op1_kind() {
+                    OpKind::Register => instr.op1_register().size(),
+                    _ => instr.memory_size().size(),
+                };
+                let width = u8::try_from(bytes * 8).unwrap_or(64);
+                let args = vec![self.val(instr, 0), self.val(instr, 1)];
+                self.write_op0(instr, Expr::Helper(Helper::Crc32c(width), args));
                 true
             }
             Mnemonic::Vextracti128 | Mnemonic::Vextractf128

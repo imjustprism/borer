@@ -20,7 +20,7 @@ pub mod a32;
 pub mod a64;
 mod alu;
 mod api;
-mod bits;
+pub(crate) mod bits;
 pub mod calls;
 mod fpu;
 mod loader;
