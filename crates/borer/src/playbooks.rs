@@ -143,9 +143,9 @@ const WORKFLOW: &str = "borer: binary analysis (x86/x64 and arm64 PE/ELF/Mach-O;
      point at next (`# next: borer://solve/<addr>`); {find_function_by_string}, {strings}, \
      {symbols}, {search}, {find_crypto_constants} and {xrefs} locate code; {disassemble_function}, {cfg} and \
      {callgraph} go deeper; {read} and {hexdump} read data. Every `address` accepts \
-     0x-hex (always the address), a name (function, import, overlay), or bare \
-     decimal digits; a name wins over bare text that also reads as a number, and one \
-     nothing matches gets the nearest names. {set_name}, {set_comment} \
+     0x-hex (always the address), a name (function, import, overlay), \
+     decimal digits, rva:<n>, off:<n> or <module>+<n>; a name wins over bare text \
+     that also reads as a number; a miss gets the nearest names. {set_name}, {set_comment} \
      (one opening with ? is an open question) and {set_type} (struct and class \
      fields decompile then names) annotate, dry-run by default; {save_project} \
      persists them. For anything no single tool answers, {script} runs a sandboxed \
@@ -156,7 +156,7 @@ const WORKFLOW: &str = "borer: binary analysis (x86/x64 and arm64 PE/ELF/Mach-O;
      the same request with \"since\": \"<tag>\" added (on a URI: !since=<tag>) answers \
      a one-line note if nothing changed, else only the changed lines. Every \
      answer's last line is `# evidence: <id>` naming it; \
-     borer://session/evidence/<id> returns the text behind it, the last 256 kept.";
+     borer://session/evidence/<id> returns its text, the last 256 kept.";
 
 /// The instructions' resource sentence before the groups, tools written as
 /// in [`WORKFLOW`].

@@ -810,7 +810,7 @@ pub(crate) fn playbook_text(spec: &str) -> Result<String, ErrorData> {
 ///   `<entry>` and `<path>` for the reader.
 pub(crate) fn help_index(program: Option<&Program>) -> String {
     let mut out = format!(
-        "# {} resources ({} fixed, {} templates); a template read without its argument, or borer://help/<name>, gives its grammar and an example\n",
+        "# {} resources ({} fixed, {} templates); a template read without its argument, or borer://help/<name>, gives its grammar and an example; an address is 0x-hex, a name, bare decimal digits, rva:<n>, off:<n> or <module>+<n> (the module matching the loaded file's name)\n",
         RESOURCES.len() + RESOURCE_TEMPLATES.len(),
         RESOURCES.len(),
         RESOURCE_TEMPLATES.len()

@@ -381,6 +381,188 @@ fn resolve_names_and_addresses() {
     assert!(resolve(&p, &a, &o, "no_such_thing").is_err());
 }
 
+/// Returns a PE named `Game.DLL` based at 0x400000 whose `.text` maps
+/// file offset 0x400 at 0x401000 for 0x1000 bytes, an image 0x2000 bytes
+/// long, with an empty `.tbss` declared at 0x408000.
+fn relative_fixture() -> Program {
+    let text = Section::mapped(".text", 0x40_1000, 0x400, 0x1000, false, true);
+    let tbss = Section::mapped(".tbss", 0x40_8000, 0, 0, true, false);
+    let mut p = Program::raw(
+        vec![0xc3; 0x1400],
+        Arch::X86_64,
+        0x40_0000,
+        Some(0x40_1000),
+        vec![text, tbss],
+    );
+    p.path = std::path::PathBuf::from("dir").join("Game.DLL");
+    p.format = BinaryFormat::Pe;
+    p
+}
+
+/// An address written relative to the image or the file resolves through
+/// the image base.
+///
+/// The forms are `rva:<n>` and `off:<n>` (each prefix in any case, with
+/// `:` or `=`) and the loaded file's name plus an offset as a crash report
+/// gives it, the name in any case, with or without its extension. Every
+/// number reads as `parse_addr` reads it: hex with `0x` or a hex letter,
+/// decimal otherwise.
+///
+/// # Panics
+///
+/// When a form reads otherwise.
+#[test]
+fn an_image_relative_address_resolves_through_the_image_base() {
+    use borer_engine::analysis::resolve;
+    let p = relative_fixture();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    for text in [
+        "rva:0x1040",
+        "rva:4160",
+        "RVA=0x1040",
+        "off:0x440",
+        "OFF=0x440",
+        "Game.DLL+4160",
+        "Game.DLL+0x1040",
+        "game+0x1040",
+        "GAME.dll + 4160",
+    ] {
+        assert_eq!(resolve(&p, &a, &o, text), Ok(0x40_1040), "{text}");
+    }
+    assert_eq!(resolve(&p, &a, &o, "game.dll+1a40"), Ok(0x40_1a40));
+}
+
+/// A module name matches the loaded file's name with any number of its
+/// trailing extensions stripped, in any case.
+///
+/// # Panics
+///
+/// When a spelling of the file's name does not read, or another does.
+#[test]
+fn a_module_name_matches_the_file_with_its_extensions_stripped() {
+    use borer_engine::analysis::resolve;
+    let mut p = relative_fixture();
+    p.path = std::path::PathBuf::from("libfoo.so.1");
+    p.format = BinaryFormat::Elf;
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    for text in ["libfoo.so.1+0x1040", "libfoo.so+0x1040", "LIBFOO+0x1040"] {
+        assert_eq!(resolve(&p, &a, &o, text), Ok(0x40_1040), "{text}");
+    }
+    assert!(resolve(&p, &a, &o, "libfo+0x1040").is_err());
+}
+
+/// A relative address past the image is refused with the image's range,
+/// which an empty section past the last mapped byte does not extend.
+///
+/// # Panics
+///
+/// When a refusal reads otherwise.
+#[test]
+fn a_relative_address_past_the_image_is_refused_with_its_range() {
+    use borer_engine::analysis::resolve;
+    let p = relative_fixture();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let past = |rva: &str| {
+        Err(format!(
+            "rva {rva} is past the image, which spans rva 0x0..0x2000 (0x400000..0x402000)"
+        ))
+    };
+    assert_eq!(resolve(&p, &a, &o, "rva:0x2000"), past("0x2000"));
+    assert_eq!(resolve(&p, &a, &o, "game.dll+0x2000"), past("0x2000"));
+    assert_eq!(resolve(&p, &a, &o, "rva:0x7000"), past("0x7000"));
+    assert_eq!(
+        resolve(&p, &a, &o, "rva:0xffffffffffffffff"),
+        past("0xffffffffffffffff")
+    );
+}
+
+/// A file offset no section maps is refused as such.
+///
+/// # Panics
+///
+/// When the refusal reads otherwise.
+#[test]
+fn an_unmapped_file_offset_is_refused() {
+    use borer_engine::analysis::resolve;
+    let p = relative_fixture();
+    let a = Analysis::compute(&p);
+    assert_eq!(
+        resolve(&p, &a, &Overlay::default(), "off:0x10"),
+        Err("file offset 0x10 is in no mapped section".to_owned())
+    );
+}
+
+/// A miss written `<head>+<number>` whose head is not the loaded file
+/// says the head is not the loaded file, if it names a module at all.
+///
+/// # Panics
+///
+/// When a miss says otherwise.
+#[test]
+fn another_modules_offset_is_a_miss_naming_the_loaded_file() {
+    use borer_engine::analysis::resolve;
+    let p = relative_fixture();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    for head in ["kernel32.dll", "kernel32"] {
+        let text = format!("{head}+0x10");
+        let miss = resolve(&p, &a, &o, &text).unwrap_err();
+        assert!(
+            miss.starts_with(&format!(
+                "'{text}' is neither an address nor a known name; if {head} names a module, it is not the loaded file (Game.DLL): load it to read its addresses;"
+            )),
+            "{miss}"
+        );
+    }
+}
+
+/// An offset after the file's name that does not fit 64 bits is a miss
+/// that says so.
+///
+/// # Panics
+///
+/// When the miss says otherwise.
+#[test]
+fn an_offset_past_64_bits_is_a_miss_that_says_so() {
+    use borer_engine::analysis::resolve;
+    let p = relative_fixture();
+    let a = Analysis::compute(&p);
+    let miss = resolve(&p, &a, &Overlay::default(), "Game.DLL+0x10000000000000000").unwrap_err();
+    assert!(
+        miss.starts_with(
+            "'Game.DLL+0x10000000000000000' is neither an address nor a known name; the offset 0x10000000000000000 does not fit 64 bits;"
+        ),
+        "{miss}"
+    );
+}
+
+/// A real name spelled like a relative form is the name.
+///
+/// # Panics
+///
+/// When a name reads as a relative place.
+#[test]
+fn a_name_spelled_like_a_relative_form_is_the_name() {
+    use borer_engine::analysis::resolve;
+    let mut p = relative_fixture();
+    let symbol = |name: &str, addr: u64| Symbol {
+        name: name.to_owned(),
+        addr,
+        kind: SymbolKind::Data,
+    };
+    p.symbols = vec![
+        symbol("Game.DLL+10", 0x40_1100),
+        symbol("rva:10", 0x40_1200),
+    ];
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    assert_eq!(resolve(&p, &a, &o, "Game.DLL+10"), Ok(0x40_1100));
+    assert_eq!(resolve(&p, &a, &o, "rva:10"), Ok(0x40_1200));
+}
+
 /// A name nothing matches is answered with the names nearest it when an
 /// agent asked (`resolve_suggesting`).
 ///

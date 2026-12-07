@@ -7,9 +7,11 @@
 
 mod a32;
 pub use a32::{entry_or_gap, in_blocks};
+pub(crate) use address::after_prefix;
 pub use address::{
-    LIST_HINT, NEAREST_NAMES, function_entry, hex_prefixed, nearest_names, no_function_at,
-    parse_addr, parse_off, resolve, resolve_suggesting,
+    LIST_HINT, NEAREST_NAMES, function_entry, hex_prefixed, image_miss, nearest_names,
+    no_function_at, parse_addr, parse_off, relative_va, resolve, resolve_name, resolve_suggesting,
+    rva_va,
 };
 pub use naming::templates::{Referenced, referenced_signatures};
 mod a64;

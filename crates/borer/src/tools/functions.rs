@@ -57,35 +57,8 @@ mod tests {
     /// the field form.
     #[test]
     fn xrefs_reads_a_class_and_an_offset_as_a_field() {
-        use crate::params::XrefsParams;
-        use borer_engine::program::{Arch, Program, Section};
-        let mut code = vec![0xc3; 0x100];
-        // ASM: mov dword [rcx+0x24], 5; ret
-        code[..8].copy_from_slice(&[0xc7, 0x41, 0x24, 0x05, 0x00, 0x00, 0x00, 0xc3]);
-        let text = Section::mapped(".text", 0x1000, 0, 0x100, false, true);
-        let program = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
-        let mut overlay = borer_engine::analysis::Overlay::default();
-        overlay.names.insert(0x1000, "Foo::Set".to_owned());
-        let server = crate::BorerServer {
-            program: std::sync::Arc::new(std::sync::RwLock::new(Some(std::sync::Arc::new(
-                program,
-            )))),
-            pdb_applied: std::sync::Arc::new(std::sync::RwLock::new(true)),
-            overlay: std::sync::Arc::new(std::sync::RwLock::new(overlay)),
-            ..crate::BorerServer::default()
-        };
-        let xrefs = |address: &str| {
-            borer_front::tools::xrefs(
-                &server,
-                &XrefsParams {
-                    address: address.to_owned(),
-                    offset: None,
-                    limit: None,
-                    count_only: None,
-                },
-            )
-            .map_err(crate::errors::failed)
-        };
+        let server = field_server("", &[]);
+        let xrefs = |address: &str| xrefs(&server, address);
         let field = xrefs("Foo+0x24").expect("a field");
         assert!(
             field
@@ -108,5 +81,93 @@ mod tests {
             "{}",
             refused.message
         );
+    }
+
+    /// A class's field wins over the loaded file's offset of the same
+    /// spelling: with the file named `Foo.exe` and a class `Foo`,
+    /// `Foo+0x24` is the field, not image base plus 0x24.
+    ///
+    /// # Panics
+    ///
+    /// When the target reads as an address.
+    #[test]
+    fn a_class_field_wins_over_the_file_name_and_an_offset() {
+        let server = field_server("Foo.exe", &[]);
+        let field = xrefs(&server, "Foo+0x24").expect("a field");
+        assert!(
+            field
+                .starts_with("# Foo+0x24: 1 functions use it through a pointer typed as the class"),
+            "{field}"
+        );
+    }
+
+    /// A name wins over a class's field of the same spelling: with a name
+    /// `Foo+8` set beside class `Foo`, `Foo+8` is the named address.
+    ///
+    /// # Panics
+    ///
+    /// When the target reads as the field.
+    #[test]
+    fn a_name_wins_over_a_class_field() {
+        let server = field_server("Foo.exe", &[(0x1080, "Foo+8")]);
+        let named = xrefs(&server, "Foo+8").expect("the named address");
+        assert!(named.contains("0x1080"), "{named}");
+        assert!(
+            !named.contains("through a pointer typed as the class"),
+            "{named}"
+        );
+    }
+
+    /// Returns a server holding one method of class `Foo` writing its
+    /// field at 0x24, loaded from a file of this name.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file's path, empty for none.
+    /// * `names` - More user names, by address.
+    fn field_server(path: &str, names: &[(u64, &str)]) -> crate::BorerServer {
+        use borer_engine::program::{Arch, Program, Section};
+        let mut code = vec![0xc3; 0x100];
+        // ASM: mov dword [rcx+0x24], 5; ret
+        code[..8].copy_from_slice(&[0xc7, 0x41, 0x24, 0x05, 0x00, 0x00, 0x00, 0xc3]);
+        let text = Section::mapped(".text", 0x1000, 0, 0x100, false, true);
+        let mut program = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+        program.path = std::path::PathBuf::from(path);
+        let mut overlay = borer_engine::analysis::Overlay::default();
+        overlay.names.insert(0x1000, "Foo::Set".to_owned());
+        for &(va, name) in names {
+            overlay.names.insert(va, name.to_owned());
+        }
+        crate::BorerServer {
+            program: std::sync::Arc::new(std::sync::RwLock::new(Some(std::sync::Arc::new(
+                program,
+            )))),
+            pdb_applied: std::sync::Arc::new(std::sync::RwLock::new(true)),
+            overlay: std::sync::Arc::new(std::sync::RwLock::new(overlay)),
+            ..crate::BorerServer::default()
+        }
+    }
+
+    /// Runs `xrefs` on a target with the default page.
+    ///
+    /// # Arguments
+    ///
+    /// * `server` - The server.
+    /// * `address` - The target.
+    ///
+    /// # Errors
+    ///
+    /// The tool's refusal, as the server answers it.
+    fn xrefs(server: &crate::BorerServer, address: &str) -> Result<String, rmcp::ErrorData> {
+        borer_front::tools::xrefs(
+            server,
+            &crate::params::XrefsParams {
+                address: address.to_owned(),
+                offset: None,
+                limit: None,
+                count_only: None,
+            },
+        )
+        .map_err(crate::errors::failed)
     }
 }

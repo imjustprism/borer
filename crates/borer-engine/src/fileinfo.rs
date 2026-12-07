@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 
-use crate::analysis::{hex_prefixed, parse_addr};
+use crate::analysis::{after_prefix, hex_prefixed, image_miss, parse_addr, relative_va};
 use crate::hashing::{imphash, md5, paired, sha256, tlsh};
 use crate::program::Program;
 use crate::text::hex;
@@ -351,18 +351,19 @@ impl Place {
     ///
     /// # Arguments
     ///
-    /// * `text` - `0x`-hex, a bare number, `rva:<n>` or `off:<n>`, the
-    ///   number after a prefix in any form [`parse_addr`] reads.
+    /// * `text` - `0x`-hex, a bare number, `rva:<n>` or `off:<n>` (each
+    ///   prefix in any case, with `:` or `=`), the number after a prefix in
+    ///   any form [`parse_addr`] reads.
     ///
     /// # Returns
     ///
     /// The place, or `None` when `text` is no number in any of those forms.
     #[must_use]
     pub fn parse(text: &str) -> Option<Place> {
-        if let Some(rva) = text.strip_prefix("rva:") {
+        if let Some(rva) = after_prefix(text, "rva") {
             return parse_addr(rva).map(Place::Rva);
         }
-        if let Some(off) = text.strip_prefix("off:") {
+        if let Some(off) = after_prefix(text, "off") {
             return parse_addr(off).map(Place::Off);
         }
         let n = parse_addr(text)?;
@@ -382,39 +383,38 @@ impl Place {
 /// * `program` - The loaded file.
 /// * `analysis` - Its functions, when analyzed.
 /// * `overlay` - User names.
-/// * `what` - A virtual address, `rva:<n>` for one relative to the image
-///   base, `off:<n>` for a file offset, each number in any form
-///   [`parse_addr`] reads ([`Place::parse`]).
+/// * `what` - A virtual address, `rva:<n>` or `<module>+<n>` for one
+///   relative to the image base, `off:<n>` for a file offset
+///   ([`relative_va`]), each number in any form [`parse_addr`] reads.
 ///
 /// # Errors
 ///
-/// When the text is not a number in one of those forms, or nothing maps it.
+/// When the text is not a number in one of those forms, a relative address
+/// lies past the image, or nothing maps it; a module that is not the
+/// loaded file is named ([`image_miss`]).
 pub fn locate(
     program: &Program,
     analysis: Option<&crate::analysis::Analysis>,
     overlay: &crate::analysis::Overlay,
     what: &str,
 ) -> Result<String, String> {
-    let cannot = || format!("cannot read {what}: give a virtual address, rva:<n> or off:<n>");
-    let va = match Place::parse(what) {
-        Some(Place::Va(va) | Place::Number(va)) => Some(va),
-        Some(Place::Rva(rva)) => program.image_base.checked_add(rva),
-        Some(Place::Off(off)) => Some(
-            program
-                .offset_to_va(off)
-                .ok_or_else(|| format!("file offset {off:#x} is in no mapped section"))?,
-        ),
-        None => {
+    let what = what.trim();
+    let va = match (relative_va(program, what), Place::parse(what)) {
+        (Some(va), _) => va?,
+        (None, Some(Place::Va(va) | Place::Number(va))) => va,
+        (None, Some(Place::Rva(_) | Place::Off(_)) | None) => {
             return Err(
-                match (what.strip_prefix("rva:"), what.strip_prefix("off:")) {
+                match (after_prefix(what, "rva"), after_prefix(what, "off")) {
                     (Some(rva), _) => format!("bad rva {rva}"),
                     (None, Some(off)) => format!("bad file offset {off}"),
-                    (None, None) => cannot(),
+                    (None, None) => format!(
+                        "cannot read {what}: give a virtual address, rva:<n>, <module>+<n> or off:<n>{}",
+                        image_miss(program, what)
+                    ),
                 },
             );
         }
-    }
-    .ok_or_else(cannot)?;
+    };
     let mut out = format!("va:       {va:#x}\n");
     let _ = writeln!(
         out,
@@ -538,6 +538,78 @@ mod tests {
         assert_eq!(
             locate(&p, None, &o, "off:zz"),
             Err("bad file offset zz".to_owned())
+        );
+    }
+
+    /// Returns a program from `Game.DLL` based at 0x400000 whose `.text`
+    /// maps file offset 0x400 at 0x401000 for 0x1000 bytes.
+    fn game() -> Program {
+        let text = Section::mapped(".text", 0x40_1000, 0x400, 0x1000, false, true);
+        let mut p = Program::raw(
+            vec![0xc3; 0x1400],
+            Arch::X86_64,
+            0x40_0000,
+            Some(0x40_1000),
+            vec![text],
+        );
+        p.path = std::path::PathBuf::from("Game.DLL");
+        p
+    }
+
+    /// The loaded file's name plus an offset names the place its virtual
+    /// address does.
+    ///
+    /// # Panics
+    ///
+    /// When the module form reads elsewhere.
+    #[test]
+    fn a_module_offset_names_its_virtual_address() {
+        let (p, o) = (game(), Overlay::default());
+        let by_va = locate(&p, None, &o, "0x401040").expect("a va");
+        assert!(by_va.starts_with("va:       0x401040\n"), "{by_va}");
+        assert_eq!(locate(&p, None, &o, "game.dll+0x1040"), Ok(by_va.clone()));
+        assert_eq!(locate(&p, None, &o, "GAME+4160"), Ok(by_va));
+    }
+
+    /// A place padded with spaces reads as it does without them.
+    ///
+    /// # Panics
+    ///
+    /// When a padded place reads otherwise.
+    #[test]
+    fn a_padded_place_reads_as_its_trimmed_text() {
+        let (p, o) = (game(), Overlay::default());
+        let by_va = locate(&p, None, &o, "0x401040").expect("a va");
+        assert_eq!(locate(&p, None, &o, " rva=0x1040 "), Ok(by_va.clone()));
+        assert_eq!(locate(&p, None, &o, " OFF:0x440 "), Ok(by_va));
+    }
+
+    /// An RVA past the image is refused with the image's range.
+    ///
+    /// # Panics
+    ///
+    /// When the refusal reads otherwise.
+    #[test]
+    fn an_rva_past_the_image_is_refused_with_its_range() {
+        assert_eq!(
+            locate(&game(), None, &Overlay::default(), "rva:0x2000"),
+            Err(
+                "rva 0x2000 is past the image, which spans rva 0x0..0x2000 (0x400000..0x402000)"
+                    .to_owned()
+            )
+        );
+    }
+
+    /// Another module's offset is refused naming the loaded file.
+    ///
+    /// # Panics
+    ///
+    /// When the refusal reads otherwise.
+    #[test]
+    fn another_modules_offset_names_the_loaded_file() {
+        assert_eq!(
+            locate(&game(), None, &Overlay::default(), "kernel32.dll+0x10"),
+            Err("cannot read kernel32.dll+0x10: give a virtual address, rva:<n>, <module>+<n> or off:<n>; if kernel32.dll names a module, it is not the loaded file (Game.DLL): load it to read its addresses".to_owned())
         );
     }
 }

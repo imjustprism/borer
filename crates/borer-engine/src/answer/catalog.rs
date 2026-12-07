@@ -226,7 +226,7 @@ pub const RESOURCE_TEMPLATES: &[(&str, &str, &str)] = &[
     ),
     (
         "borer://addr/{place}",
-        "One place as virtual address, relative address, file offset, section and function: place is a virtual address, rva:<n> or off:<n>",
+        "One place as virtual address, relative address, file offset, section and function: place is a virtual address, rva:<n>, off:<n> or <module>+<n> (the module matching the loaded file's name)",
         "borer://addr/{entry}",
     ),
     (

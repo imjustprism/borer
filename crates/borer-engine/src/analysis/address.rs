@@ -40,8 +40,8 @@ pub fn hex_prefixed(s: &str) -> bool {
     t.starts_with("0x") || t.starts_with("0X")
 }
 
-/// Parses a file offset as typed by an agent: `off:` or `off=` before a
-/// number.
+/// Parses a file offset as typed by an agent: `off:` or `off=`, in any
+/// case, before a number.
 ///
 /// Bytes no section maps (an overlay, the headers, a file with no
 /// sections) have no virtual address, so a read names them by where they
@@ -57,8 +57,181 @@ pub fn hex_prefixed(s: &str) -> bool {
 ///
 /// The offset, or `None` when `s` is not an offset in that form.
 pub fn parse_off(s: &str) -> Option<u64> {
-    let t = s.trim();
-    parse_addr(t.strip_prefix("off:").or_else(|| t.strip_prefix("off="))?)
+    parse_addr(after_prefix(s.trim(), "off")?)
+}
+
+/// Returns the text after a prefix word and `:` or `=`, the word in any
+/// case (`rva:`, `RVA=`, `off:`).
+///
+/// # Arguments
+///
+/// * `text` - The text as typed.
+/// * `word` - The prefix word, lowercase ASCII.
+///
+/// # Returns
+///
+/// `None` when the text does not start with the prefix.
+pub(crate) fn after_prefix<'t>(text: &'t str, word: &str) -> Option<&'t str> {
+    text.get(..word.len())
+        .filter(|head| head.eq_ignore_ascii_case(word))?;
+    text.get(word.len()..)?.strip_prefix([':', '='])
+}
+
+/// Returns the virtual address of a relative address inside the loaded
+/// image.
+///
+/// The image ends where its last section that maps any byte ends: an
+/// empty section (a `.tbss` past the rest) does not extend it.
+///
+/// # Arguments
+///
+/// * `program` - Supplies the image base and the sections.
+/// * `rva` - The address relative to the image base.
+///
+/// # Errors
+///
+/// When the address is at or past the image's end, naming the image's
+/// range.
+pub fn rva_va(program: &Program, rva: u64) -> Result<u64, String> {
+    let base = program.image_base;
+    let size = program
+        .sections
+        .iter()
+        .map(crate::program::Section::span)
+        .filter(|span| !span.is_empty())
+        .map(|span| span.end)
+        .fold(base, u64::max)
+        .saturating_sub(base);
+    (rva < size)
+        .then(|| base.checked_add(rva))
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "rva {rva:#x} is past the image, which spans rva 0x0..{size:#x} ({base:#x}..{:#x})",
+                base.saturating_add(size)
+            )
+        })
+}
+
+/// Returns the virtual address of a place written relative to the image
+/// or the file: `rva:<n>`, `off:<n>`, or `<module>+<n>` where the module
+/// is the loaded file's name.
+///
+/// Every number reads as [`parse_addr`] reads it: hex with `0x` or a hex
+/// letter, decimal otherwise, so `game.dll+0x1040` and `MyApp + 4160`
+/// are one offset. A prefix takes `:` or `=` and any case. The module
+/// matches the file's name with any number of its extensions stripped, in
+/// any case; a module that is not the loaded file is not this form
+/// ([`image_miss`] says so).
+///
+/// # Arguments
+///
+/// * `program` - Supplies the image base, the sections and the file's name.
+/// * `text` - The place as typed.
+///
+/// # Returns
+///
+/// `None` when the text is in none of the forms; else the address, or
+/// why it is none: an offset past the image ([`rva_va`]) or a file offset
+/// no section maps.
+#[must_use]
+pub fn relative_va(program: &Program, text: &str) -> Option<Result<u64, String>> {
+    let t = text.trim();
+    if let Some(off) = parse_off(t) {
+        return Some(
+            program
+                .offset_to_va(off)
+                .ok_or_else(|| format!("file offset {off:#x} is in no mapped section")),
+        );
+    }
+    if let Some(rva) = after_prefix(t, "rva").and_then(parse_addr) {
+        return Some(rva_va(program, rva));
+    }
+    let (module, off) = module_offset(t)?;
+    let rva = parse_addr(off)?;
+    names_file(program, module).then(|| rva_va(program, rva))
+}
+
+/// Returns what a miss adds when its text is written in a relative form
+/// that names no place: a prefix with no number, an offset past 64 bits,
+/// or a head that is not the loaded file's name.
+///
+/// # Arguments
+///
+/// * `program` - Supplies the file's name.
+/// * `text` - The text that matched nothing.
+///
+/// # Returns
+///
+/// The clause, starting `; `, or nothing.
+#[must_use]
+pub fn image_miss(program: &Program, text: &str) -> String {
+    let t = text.trim();
+    if let Some(word) = ["rva", "off"]
+        .into_iter()
+        .find(|word| after_prefix(t, word).is_some())
+    {
+        return format!("; {word}: takes a number, 0x-hex or decimal");
+    }
+    let Some((head, off)) = module_offset(t) else {
+        return String::new();
+    };
+    let digits = off
+        .strip_prefix("0x")
+        .or_else(|| off.strip_prefix("0X"))
+        .unwrap_or(off);
+    let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    match (number, parse_addr(off)) {
+        (true, None) => format!("; the offset {off} does not fit 64 bits"),
+        (true, Some(_)) if !head.is_empty() && !names_file(program, head) => format!(
+            "; if {head} names a module, it is not the loaded file ({}): load it to read its addresses",
+            file_name(program)
+        ),
+        (true, Some(_)) | (false, _) => String::new(),
+    }
+}
+
+/// Splits `<module>+<n>` at its last `+` into the module and the
+/// offset's text, each trimmed.
+///
+/// # Arguments
+///
+/// * `t` - The trimmed text.
+///
+/// # Returns
+///
+/// `None` when the text holds no `+`.
+fn module_offset(t: &str) -> Option<(&str, &str)> {
+    let (module, off) = t.rsplit_once('+')?;
+    Some((module.trim(), off.trim()))
+}
+
+/// Returns the loaded file's name, empty when it has none.
+///
+/// # Arguments
+///
+/// * `program` - Supplies the path.
+fn file_name(program: &Program) -> String {
+    program
+        .path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
+/// Tells whether a module name is the loaded file's with any number of
+/// its trailing extensions stripped (`libfoo.so.1`, `libfoo.so` or
+/// `libfoo`), in any case.
+///
+/// # Arguments
+///
+/// * `program` - Supplies the path.
+/// * `module` - The name as typed.
+fn names_file(program: &Program, module: &str) -> bool {
+    let file = file_name(program);
+    std::iter::successors(Some(file.as_str()), |name| {
+        name.rsplit_once('.').map(|(stem, _)| stem)
+    })
+    .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(module))
 }
 
 /// Returns the entry of the discovered function containing an address.
@@ -189,14 +362,17 @@ pub fn no_function_at(program: &Program, analysis: &Analysis, va: u64) -> String
 /// `0x`-prefixed text is always an address. Any other text is looked up as
 /// a name first and read as a number ([`parse_addr`]) only when no name
 /// matches: a function named `add`, `cafe` or `1234` was unreachable by
-/// name while the number reading came first.
+/// name while the number reading came first. Text no name matches that is
+/// written relative to the image or the file, `rva:<n>`, `off:<n>` or
+/// `<module>+<n>`, is read through the image base ([`relative_va`]).
 ///
 /// # Arguments
 ///
 /// * `program` - Supplies the symbol table.
 /// * `analysis` - Supplies function names and entries.
 /// * `overlay` - Supplies user names.
-/// * `text` - An address in any form [`parse_addr`] accepts, or a name.
+/// * `text` - An address in any form [`parse_addr`] or [`relative_va`]
+///   accepts, or a name.
 ///
 /// # Returns
 ///
@@ -204,8 +380,10 @@ pub fn no_function_at(program: &Program, analysis: &Analysis, va: u64) -> String
 ///
 /// # Errors
 ///
-/// Returns a message when nothing matches (with the tools to try next) or
-/// when several addresses match (listing up to six candidates).
+/// Returns a message when nothing matches (with the tools to try next),
+/// when several addresses match (listing up to six candidates), or when
+/// a relative place lies past the image or in no section. A miss written as an
+/// `rva:` or as another module's offset says so ([`image_miss`]).
 pub fn resolve(
     program: &Program,
     analysis: &Analysis,
@@ -402,11 +580,50 @@ fn resolve_noting(
     {
         return Ok(va);
     }
+    if let Some(va) = resolve_name(program, analysis, overlay, text)? {
+        return Ok(va);
+    }
+    relative_va(program, text).unwrap_or_else(|| {
+        parse_addr(text).ok_or_else(|| {
+            format!(
+                "{} is neither an address nor a known name{}{}{LIST_HINT}",
+                crate::text::quoted(text),
+                image_miss(program, text),
+                miss()
+            )
+        })
+    })
+}
+
+/// Returns the address a name denotes, the text read as nothing but a
+/// name: `sub_<hex>`, an overlay name, a function, a symbol, or a class's
+/// `::instance` or `::vftable`.
+///
+/// # Arguments
+///
+/// * `program` - Supplies the symbol table.
+/// * `analysis` - Supplies function names and entries.
+/// * `overlay` - Supplies user names.
+/// * `text` - The name, matched case-insensitively.
+///
+/// # Returns
+///
+/// The address, or `None` when no name matches.
+///
+/// # Errors
+///
+/// When several addresses match, listing up to six.
+pub fn resolve_name(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    text: &str,
+) -> Result<Option<u64>, String> {
     let want = text.trim().to_lowercase();
     if let Some(hex) = want.strip_prefix("sub_")
         && let Ok(va) = u64::from_str_radix(hex, 16)
     {
-        return Ok(va);
+        return Ok(Some(va));
     }
     let mut hits: Vec<(u64, String)> = Vec::new();
     for (va, n) in &overlay.names {
@@ -455,14 +672,8 @@ fn resolve_noting(
         hits.retain(|(va, _)| own.contains(va));
     }
     match hits.len() {
-        0 => parse_addr(text).ok_or_else(|| {
-            format!(
-                "{} is neither an address nor a known name{}{LIST_HINT}",
-                crate::text::quoted(text),
-                miss()
-            )
-        }),
-        1 => Ok(hits[0].0),
+        0 => Ok(None),
+        1 => Ok(Some(hits[0].0)),
         _ => Err(format!(
             "{} is ambiguous: {}",
             crate::text::quoted(text),

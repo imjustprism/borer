@@ -1,7 +1,9 @@
 //! The tools that read code: function summaries and listings,
 //! cross-references, the call graph, the CFG, disassembly and decompilation.
 
-use borer_engine::analysis::{Analysis, Overlay, decompile, parse_addr, render, resolve};
+use borer_engine::analysis::{
+    Analysis, Overlay, decompile, parse_addr, render, resolve, resolve_name,
+};
 use borer_engine::answer::Need;
 use borer_engine::program::{Feature, Program};
 
@@ -107,9 +109,11 @@ pub fn function(h: &dyn Held, p: &FunctionDetailParams) -> Result<String, Failur
 /// Lists cross-references to an address or name, or the functions using a
 /// class's field.
 ///
-/// A target that is neither an address nor a name is read as
-/// `Class+offset` ([`class_field`]): the readers and writers of that field
-/// through pointers typed as the class
+/// A name ([`resolve_name`]) is read first; then `Class+offset` naming a
+/// class is that class's field ([`class_field`]), before any other
+/// address form (`Game+0x10` is not an offset into a file named
+/// `Game.exe` when a class is `Game`): the readers and writers of that
+/// field through pointers typed as the class
 /// ([`borer_engine::analysis::classes::typed_field_uses`]), one row per
 /// function: a byte search by offset finds every object's field at that
 /// offset, and a filter on function names misses the unnamed writers.
@@ -145,10 +149,18 @@ pub fn xrefs(h: &dyn Held, p: &XrefsParams) -> Result<String, Failure> {
             );
         }
         let a = s.code(Feature::Discover)?;
-        let va = match s.addr(address) {
-            Ok(va) => va,
-            Err(unknown) => return field_xrefs(prog, (a, o), address, &unknown, page),
+        let field = match resolve_name(prog, a, o, address)? {
+            Some(_) => None,
+            None => class_field(prog, a, o, address),
         };
+        if let Some(field) = field {
+            return field_xrefs(prog, (a, o), field, page);
+        }
+        let va = s.addr(address).map_err(|unknown| {
+            format!(
+                "{unknown}; nor is it Class+offset, a field of a class with methods or a vtable"
+            )
+        })?;
         Ok(render::xrefs_tsv(
             prog,
             a,
@@ -162,31 +174,25 @@ pub fn xrefs(h: &dyn Held, p: &XrefsParams) -> Result<String, Failure> {
     .map(|text| page.limit.noted(text))
 }
 
-/// Lists the functions using a class's field, for an `xrefs` target that
-/// names no address.
+/// Lists the functions using a class's field, for an `xrefs` target
+/// written `Class+offset`.
 ///
 /// # Arguments
 ///
 /// * `p` - The program held.
 /// * `(a, o)` - Its analysis and the names in force.
-/// * `target` - The target as written, `Class+offset`.
-/// * `unknown` - Why it named no address, for the refusal.
+/// * `(class, offset)` - The field, as [`class_field`] read it.
 /// * `page` - The page asked.
 ///
 /// # Errors
 ///
-/// When the target is not a class's field, or the program does not
-/// decompile.
+/// When the program does not decompile or knows no such class.
 fn field_xrefs(
     p: &Program,
     (a, o): (&Analysis, &Overlay),
-    target: &str,
-    unknown: &str,
+    (class, offset): (String, u64),
     page: Page,
 ) -> Result<String, String> {
-    let (class, offset) = class_field(p, a, o, target).ok_or_else(|| {
-        format!("{unknown}; nor is it Class+offset, a field of a class with methods or a vtable")
-    })?;
     if let Some(why) = p.refuses(Feature::Decompile) {
         return Err(format!(
             "{class}+{offset:#x} is a field, read from decompiled methods: {why}"

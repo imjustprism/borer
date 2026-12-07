@@ -11,7 +11,9 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 
 use super::render::{FunctionRow, RowSource, symbol_addr, symbol_module};
-use super::{Analysis, Function, Overlay, bare_name, edit::open_question, name_of, resolve};
+use super::{
+    Analysis, Function, Overlay, bare_name, edit::open_question, name_of, resolve, rva_va,
+};
 use crate::fileinfo::Place;
 use crate::program::{Program, Symbol, SymbolKind};
 use crate::search::demangled_or_raw;
@@ -488,7 +490,7 @@ fn address(p: &Program, a: &Analysis, o: &Overlay, n: &Needle, place: Place, fou
             Ok(va) if va == number => Some(va),
             Ok(_) | Err(_) => return,
         },
-        Place::Rva(rva) => p.image_base.checked_add(rva),
+        Place::Rva(rva) => rva_va(p, rva).ok(),
         Place::Off(off) => p.offset_to_va(off),
     };
     let text = va.and_then(|va| match a.function_at(va) {

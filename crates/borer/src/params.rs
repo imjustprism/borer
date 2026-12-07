@@ -79,7 +79,7 @@ pub(crate) struct FindCheckArgs {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExplainFunctionArgs {
-    /// Function entry (0x-hex, or bare decimal digits) or a name.
+    /// Function entry (0x-hex, bare decimal digits, rva:<n>, off:<n> or <module>+<n> matching the loaded file's name) or a name.
     pub(crate) address: String,
 }
 

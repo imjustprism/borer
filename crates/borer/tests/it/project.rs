@@ -313,7 +313,7 @@ fn a_project_is_identified_by_its_binarys_bytes() {
 /// # Errors
 ///
 /// The error's message, when the tool refuses.
-fn answer(
+pub(crate) fn answer(
     client: &mut Client,
     name: &str,
     arguments: &serde_json::Value,

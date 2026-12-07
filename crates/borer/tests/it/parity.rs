@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::contract::tiny_pe;
+use crate::project::answer;
 use crate::reload::Client;
 use crate::resources::{dotnet_pe, read};
 use crate::without_evidence;
@@ -187,6 +188,88 @@ fn a_decompilation_reads_the_same_at_the_cli_and_over_mcp() {
     assert!(
         at_cli.contains(&format!("\n// next: borer://solve/{ENTRY},a1 ")),
         "{at_cli}"
+    );
+}
+
+/// An address relative to the image or the file reads as its virtual
+/// address in every tool that takes one.
+///
+/// `decompile`, `function_summary`, `disassemble_function` and `xrefs`
+/// answer `rva:<n>`, `off:<n>` and the loaded file's name plus an offset
+/// (hex with `0x`, decimal otherwise), as a crash report gives it, as
+/// they answer the virtual address, at the CLI and over MCP; an RVA past the image is refused with the
+/// image's range, and another module's name is refused by name.
+#[test]
+fn an_image_relative_address_reads_as_its_virtual_address() {
+    let mut code = vec![0xcc; 0x16];
+    code[..6].copy_from_slice(&[
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // ASM: call 0x140001010
+        0xc3, // ASM: ret
+    ]);
+    code[0x10..].copy_from_slice(&[
+        0xb8, 0x07, 0x00, 0x00, 0x00, // ASM: mov eax, 7
+        0xc3, // ASM: ret
+    ]);
+    let file = fixture("Crash.exe", &code);
+    let module = file
+        .file_name()
+        .expect("a file name")
+        .to_string_lossy()
+        .to_uppercase();
+    let forms = [
+        "0x140001010".to_owned(),
+        "rva:0x1010".to_owned(),
+        "off:0x210".to_owned(),
+        format!("{module}+0x1010"),
+        format!("{module}+4112"),
+    ];
+    let at_cli: Vec<String> = forms
+        .iter()
+        .map(|at| cli(&["decompile", &shown(&file), at]))
+        .collect();
+    let mut client = Client::start(&shown(&file));
+    let mut ask = |tool: &str, at: &str| {
+        answer(&mut client, tool, &serde_json::json!({ "address": at }))
+            .map(|text| without_evidence(&text).to_owned())
+    };
+    let tools = [
+        "decompile",
+        "function_summary",
+        "disassemble_function",
+        "xrefs",
+    ];
+    let answers: Vec<Vec<Result<String, String>>> = tools
+        .iter()
+        .map(|tool| forms.iter().map(|at| ask(tool, at)).collect())
+        .collect();
+    let past = ask("decompile", "rva:0x1200");
+    let other = ask("function_summary", "kernel32.dll+0x1000");
+    client.finish();
+    std::fs::remove_file(&file).ok();
+    assert!(at_cli.iter().all(|a| *a == at_cli[0]), "{at_cli:?}");
+    assert_eq!(answers[0][0].as_deref(), Ok(at_cli[0].as_str()));
+    for (tool, row) in tools.iter().zip(&answers) {
+        assert!(row[0].is_ok(), "{tool}: {:?}", row[0]);
+        assert!(row.iter().all(|a| *a == row[0]), "{tool}: {row:?}");
+    }
+    assert!(
+        answers[3][0]
+            .as_deref()
+            .is_ok_and(|x| x.contains("0x140001000")),
+        "{:?}",
+        answers[3][0]
+    );
+    let past = past.expect_err("past the image");
+    assert!(
+        past.contains(
+            "rva 0x1200 is past the image, which spans rva 0x0..0x1200 (0x140000000..0x140001200)"
+        ),
+        "{past}"
+    );
+    let other = other.expect_err("another module is refused");
+    assert!(
+        other.contains("if kernel32.dll names a module, it is not the loaded file"),
+        "{other}"
     );
 }
 
