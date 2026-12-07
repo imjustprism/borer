@@ -422,6 +422,101 @@ fn timings() {
         "laying out {at:#x} took {worst:?}"
     );
     typed_graphs(&program);
+    script_merge();
+}
+
+/// Functions in the analysis [`script_merge`] runs its scripts over.
+const SCRIPT_FUNCTIONS: u64 = 200_000;
+
+/// The scripts [`script_merge`] times, each with what it prints and the
+/// most milliseconds it may take, about three times what it takes.
+const SCRIPTS: &[(&str, &str, &str, u128)] = &[
+    (
+        "merge",
+        "
+        let entries = list();
+        for f in functions() { entries.push(f.entry); }
+        let begins = list();
+        for e in entries() { if e % 0x20 == 0 { begins.push(e); } }
+        entries.sort();
+        begins.sort();
+        let i = 0; let j = 0; let matched = 0;
+        while i < begins.len && j < entries.len {
+            let b = begins[i]; let e = entries[j];
+            if b == e { matched += 1; i += 1; j += 1; } else if b < e { i += 1; } else { j += 1; }
+        }
+        print(matched);
+        ",
+        "100000",
+        1_500,
+    ),
+    (
+        "write",
+        "let fs = functions(); for i in 0..fs.len { fs[i].tag = 1; } print(fs[fs.len - 1].tag);",
+        "1",
+        1_500,
+    ),
+    (
+        "pop",
+        "let l = entries(); while l.len > 0 { l.pop(); } print(l.len);",
+        "0",
+        600,
+    ),
+    (
+        "churn",
+        "let l = entries(); while l.len > 0 { let x = l.pop(); if x % 2 == 0 { l.push(x + 1); } } print(l.len);",
+        "0",
+        800,
+    ),
+];
+
+/// Times the [`SCRIPTS`] over [`SCRIPT_FUNCTIONS`] functions.
+///
+/// A merge of two lists, a write to every value, a pop of every value and
+/// pops and pushes that alternate, each held to its bar; with arrays each
+/// `push`, `len` and `pop` walked the whole array, and the same scripts ran
+/// in minutes, and a list that gave its storage back on every pop under
+/// half full ran the last in twenty seconds. The functions are copies of
+/// the one function of an image that is a lone `ret`, without callers,
+/// callees or name.
+#[expect(
+    clippy::expect_used,
+    reason = "a bench whose script fails cannot hold its bar"
+)]
+fn script_merge() {
+    let text = Section::mapped(".text", 0x1000, 0, 1, false, true);
+    let p = Program::raw(vec![0xc3], Arch::X86_64, 0, Some(0x1000), vec![text]);
+    let a = Analysis::compute(&p);
+    let one = a.functions.first().expect("a lone ret is a function");
+    let mut many = Analysis::default();
+    many.functions = (0..SCRIPT_FUNCTIONS)
+        .map(|i| {
+            let mut f = one.clone();
+            f.entry = 0x1000 + i * 0x10;
+            f.callers.clear();
+            f.callees.clear();
+            f.name = None;
+            f
+        })
+        .collect();
+    let (program, analysis) = (std::sync::Arc::new(p), std::sync::Arc::new(many));
+    for &(name, code, printed, max_ms) in SCRIPTS {
+        let (program, analysis) = (
+            std::sync::Arc::clone(&program),
+            std::sync::Arc::clone(&analysis),
+        );
+        let t = Instant::now();
+        let run =
+            borer_engine::script::run(program, analysis, std::sync::Arc::default(), code, &[])
+                .expect("the script runs");
+        let took = t.elapsed();
+        println!("script:     {took:?} for a {name} over {SCRIPT_FUNCTIONS} functions");
+        assert_eq!(run.output, [printed], "{name}");
+        assert!(
+            took.as_millis() <= max_ms,
+            "the {name} script took {took:?}"
+        );
+    }
 }
 
 /// Returns the slowest graph layout and the entry of its function.
