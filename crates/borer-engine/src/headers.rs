@@ -221,10 +221,11 @@ pub struct Headers {
     /// Linked libraries: PE import DLLs or ELF `DT_NEEDED` entries, in file order.
     pub libraries: Vec<String>,
     /// The PE import directory was not read because its descriptors and
-    /// entries reach this count, one past their limit: one per word of the
-    /// file and at most 65,536, more than any module imports. A rewritten or
-    /// shifted directory, whose every word read as an import, or a list of
-    /// empty descriptors.
+    /// entries reach this count, one past their limit: one symbol per 20
+    /// file bytes, shared with the export and delay-load tables, and at most
+    /// 65,536, more than any module imports. A rewritten or shifted
+    /// directory, whose every word read as an import, or a list of empty
+    /// descriptors.
     pub implausible_imports: Option<u64>,
     /// The PE export directory was not read because it claims this many
     /// entries, more than a sixteen-bit ordinal reaches: a damaged header.

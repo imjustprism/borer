@@ -906,12 +906,12 @@ fn an_entangled_export_table_of_short_runs_behind_many_rows_is_hidden() {
 }
 
 /// An import table refused for naming more descriptors and entries than the
-/// file has words says that limit.
+/// symbols its file allows says that limit.
 ///
 /// Eight descriptors share one lookup table of 94 words in a file of 2,560
-/// bytes, 320 words.
+/// bytes, which allows 128 symbols.
 #[test]
-fn an_import_table_past_the_words_of_its_file_names_that_limit() {
+fn an_import_table_past_the_symbols_its_file_allows_names_that_limit() {
     let _serial = serial();
     let mut rdata = vec![0u8; 0x400];
     for k in 0..8 {
@@ -932,7 +932,7 @@ fn an_import_table_past_the_words_of_its_file_names_that_limit() {
     let summary = load(b).summary();
     assert!(
         summary.contains(
-            "import table implausible (321+ descriptors and entries, past the limit of 320, one per word the file holds): not read"
+            "import table implausible (129+ descriptors and entries, past the limit of 128, one symbol per 20 file bytes, shared by the import, delay-load and export tables): not read"
         ),
         "{summary}"
     );
@@ -1683,4 +1683,100 @@ fn a_resource_chain_through_the_section_loads_within_the_bound() {
         "{:?}",
         p.headers.lenient
     );
+}
+
+/// Thunks in the tables of one ordinal import per word.
+const PER_WORD: usize = 65_535;
+
+/// Thunks before the zero word that ends the import table whose words the
+/// export and delay-load tables share.
+const IMPORTED: usize = 10_000;
+
+/// Returns a PE32 of [`PER_WORD`] ordinal thunks under one import descriptor.
+///
+/// The thunks run from `.rdata` 0x100, and the descriptor names them as both
+/// its tables. With `shared`, a zero word ends the imports after
+/// [`IMPORTED`], and a delay-load descriptor and an export directory read the
+/// same words.
+fn one_ordinal_per_word(shared: bool) -> Vec<u8> {
+    let table = 0x100;
+    let mut rdata = vec![0u8; table + 4 * (PER_WORD + 1)];
+    let words = RDATA + 0x100;
+    descriptor(&mut rdata, 0, words, RDATA + 0xa0, words);
+    rdata[0xa0..0xa6].copy_from_slice(b"X.dll\0");
+    for k in 0..PER_WORD {
+        put32(&mut rdata, table + 4 * k, 0x8000_0001);
+    }
+    let mut dirs = vec![(IMPORT_DIR, RDATA, 40)];
+    if shared {
+        put32(&mut rdata, table + 4 * IMPORTED, 0);
+        put32(&mut rdata, 0x40, 1);
+        put32(&mut rdata, 0x44, RDATA + 0xa0);
+        put32(&mut rdata, 0x4c, words);
+        put32(&mut rdata, 0x50, words);
+        put32(
+            &mut rdata,
+            0x60 + 20,
+            u32::try_from(PER_WORD).expect("fits"),
+        );
+        put32(&mut rdata, 0x60 + 28, words);
+        dirs.extend([
+            (DELAY_DIR, RDATA + 0x40, 64),
+            (EXPORT_DIR, RDATA + 0x60, 40),
+        ]);
+    }
+    pe32(&with_rdata(rdata), &dirs)
+}
+
+/// The note on a table the shared allowance of symbols refused gives as why.
+const SHARED: &str =
+    "one symbol per 20 file bytes, shared by the import, delay-load and export tables";
+
+/// An import table of one ordinal per word of a 264 KB PE32 is refused
+/// within the heap bar.
+///
+/// The limit was one entry per word, and each kept a 40-byte `Symbol`, a
+/// 24-byte `ImportName` and its name: 24 heap bytes per file byte.
+#[test]
+fn an_import_table_of_one_ordinal_per_word_is_refused_within_the_heap_bar() {
+    let _serial = serial();
+    let b = one_ordinal_per_word(false);
+    assert_eq!(b.len(), 264_192);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.headers.implausible_imports, Some(13_210));
+    assert_eq!(of_kind(&p, SymbolKind::Import), []);
+    let summary = p.summary();
+    let note = format!(
+        "import table implausible (13210+ descriptors and entries, past the limit of 13209, {SHARED}): not read"
+    );
+    assert!(summary.contains(&note), "{summary}");
+}
+
+/// Import, export and delay-load tables over the same words of a 264 KB
+/// PE32 share one allowance of 13,209 symbols, within the heap bar.
+///
+/// The imports end at a zero word after [`IMPORTED`] entries and are read;
+/// the 65,534 addresses the export table counts that are not zero and the
+/// delay-load entries pass the 3,209 symbols left, and each of those tables
+/// is refused. Each table had a limit of its own, and the three held 35 heap
+/// bytes per file byte.
+#[test]
+fn tables_sharing_their_words_share_one_allowance_within_the_heap_bar() {
+    let _serial = serial();
+    let p = within_the_heap_bar(one_ordinal_per_word(true));
+    assert_eq!(p.headers.implausible_imports, None);
+    assert_eq!(of_kind(&p, SymbolKind::Import).len(), 10_000);
+    assert_eq!(of_kind(&p, SymbolKind::Export), []);
+    assert!(p.headers.delay_imports.is_empty());
+    let notes = &p.headers.lenient;
+    for note in [
+        format!(
+            "export table implausible (65534 symbols, past the 3209 left of {SHARED}): not read"
+        ),
+        format!(
+            "delay-load table implausible (3210+ descriptors and entries, past the limit of 3209, {SHARED}): not read"
+        ),
+    ] {
+        assert!(notes.contains(&note), "{notes:?}");
+    }
 }

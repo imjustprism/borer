@@ -260,12 +260,12 @@ fn an_import_table_past_what_fits_is_refused() {
         ],
         &[(IMPORT_DIR, RDATA, 180)],
     );
-    let fits = from_usize(bytes.len() / 8);
+    let fits = from_usize(bytes.len() / 20);
     let p = load(bytes);
     let refused = p.headers.implausible_imports.expect("the table is refused");
     assert!(
         refused > fits,
-        "refused at {refused}, past the {fits} words that fit"
+        "refused at {refused}, past the {fits} symbols the file allows"
     );
     assert!(
         !p.symbols.iter().any(|s| s.kind == SymbolKind::Import),

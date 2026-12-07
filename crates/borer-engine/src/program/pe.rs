@@ -254,6 +254,17 @@ fn checksum_with(checksum: u32, len: usize, saved: &[u8]) -> u32 {
 /// reads as an import, or a list of empty descriptors made to be walked.
 const IMPORTS_MAX: u64 = 1 << 16;
 
+/// File bytes per symbol the import, delay-load and export tables may add
+/// to a load between them.
+///
+/// An entry costs the load up to about 130 bytes of heap at its peak: its
+/// [`Symbol`], reserved for the whole table, its name, and an [`ImportName`]
+/// in a vector that holds its old and new blocks at once while it grows. A
+/// load may hold 8 bytes per file byte, and one symbol per 20 file bytes
+/// leaves 160 bytes for each. A real table spends more of the file than
+/// that on an entry.
+const SYMBOL_BYTES: usize = 20;
+
 /// Most entries an export table may name before it is refused.
 ///
 /// An export is reached by a sixteen-bit ordinal, from the name table or
@@ -557,8 +568,8 @@ struct ImportWalk<'a> {
     layout: &'a Layout<'a>,
     /// Bytes of one entry: 8 in a PE32+, else 4.
     word: usize,
-    /// Most descriptors and entries the walk visits: what the file can hold,
-    /// one word each, or [`IMPORTS_MAX`], whichever is less.
+    /// Most descriptors and entries the walk visits: the symbols the load
+    /// has left ([`SYMBOL_BYTES`]) or [`IMPORTS_MAX`], whichever is less.
     limit: u64,
 }
 
@@ -571,14 +582,14 @@ impl<'a> ImportWalk<'a> {
     /// * `bytes` - The file.
     /// * `layout` - The sections the addresses map through.
     /// * `is_64` - Whether the image is PE32+ (eight-byte entries).
-    fn new(kind: Imports, bytes: &'a [u8], layout: &'a Layout<'a>, is_64: bool) -> Self {
-        let word = if is_64 { 8 } else { 4 };
+    /// * `left` - Symbols the load may still add ([`SYMBOL_BYTES`]).
+    fn new(kind: Imports, bytes: &'a [u8], layout: &'a Layout<'a>, is_64: bool, left: u64) -> Self {
         Self {
             kind,
             bytes,
             layout,
-            word,
-            limit: from_usize(bytes.len() / word).min(IMPORTS_MAX),
+            word: if is_64 { 8 } else { 4 },
+            limit: left.min(IMPORTS_MAX),
         }
     }
 
@@ -868,9 +879,13 @@ fn read_imports(
     tables: &mut PeTables,
     damage: &mut Damages,
 ) -> Option<u64> {
-    if let Walked::Refused(n) = walk.walk(&mut |_| {}) {
+    let mut entries = 0;
+    if let Walked::Refused(n) = walk.walk(&mut |step| {
+        entries += usize::from(matches!(step, Step::Entry(..)));
+    }) {
         return Some(n);
     }
+    symbols.reserve_exact(entries);
     let bytes = walk.bytes;
     let mut module = (String::new(), false);
     walk.walk(&mut |step| match step {
@@ -1004,18 +1019,19 @@ pub(super) struct ImportMarks {
 /// * `layout` - The sections the addresses map through.
 /// * `names` - The load's name budget.
 /// * `symbols` - The symbol table, appended to.
+/// * `left` - Symbols the load may still add ([`SYMBOL_BYTES`]).
 ///
 /// # Returns
 ///
-/// The larger of the directory's two counts when it passes [`EXPORTS_MAX`]
-/// and the table is refused, else `None`.
+/// Why the table was refused, `None` when it was read.
 fn read_exports(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
     layout: &Layout<'_>,
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
-) -> Option<u32> {
+    left: u64,
+) -> Option<ExportRefusal> {
     let dir = pe
         .header
         .optional_header
@@ -1026,7 +1042,7 @@ fn read_exports(
     let (functions, count) = (field(20), field(24));
     let most = functions.max(count);
     if most > EXPORTS_MAX {
-        return Some(most);
+        return Some(ExportRefusal::Ordinals(most));
     }
     let table = |rva: u32, len: u32, width: usize| {
         let start = layout.map(rva).map(|m| m.off);
@@ -1059,6 +1075,15 @@ fn read_exports(
             *seen = true;
         }
     }
+    let unnamed = named
+        .iter()
+        .enumerate()
+        .filter(|&(index, seen)| !*seen && address(index).is_some_and(|rva| rva != 0));
+    let wanted = u64::from(count) + from_usize(unnamed.count());
+    if wanted > left {
+        return Some(ExportRefusal::Symbols { wanted, left });
+    }
+    symbols.reserve_exact(usize::try_from(wanted).unwrap_or_default());
     for (k, ptr) in (0usize..).map_while(|k| Some((k, name(k)?))) {
         let index = ordinal(k).and_then(|o| usize::try_from(o).ok());
         let Some(rva) = index.and_then(&address) else {
@@ -1077,6 +1102,20 @@ fn read_exports(
         }
     }
     None
+}
+
+/// Why [`read_exports`] refused an export table.
+enum ExportRefusal {
+    /// The larger of the directory's two counts passes [`EXPORTS_MAX`].
+    Ordinals(u32),
+    /// The table would add more symbols than the load has left.
+    Symbols {
+        /// The symbols it would add at most: every name, and every address
+        /// no name reaches that is not zero.
+        wanted: u64,
+        /// The symbols the load had left ([`SYMBOL_BYTES`]).
+        left: u64,
+    },
 }
 
 /// What [`pe_symbols`] read beside the symbols.
@@ -1140,7 +1179,9 @@ impl Tls {
 /// it is refused whole, and a refused import table skips the delay-load one.
 /// The export table is read through the same index ([`read_exports`]), and
 /// the modules' names, each place once ([`libraries()`]), and the TLS
-/// directory last ([`read_tls`]).
+/// directory last ([`read_tls`]). The import, export and delay-load tables,
+/// read in that order, share one allowance of symbols ([`SYMBOL_BYTES`]),
+/// and each is refused whole past what it leaves.
 ///
 /// Each data directory entry hidden although it overlaps the headers it
 /// describes ([`disarm`]) is named in a warning, since the header parse read
@@ -1172,20 +1213,31 @@ pub(super) fn pe_symbols(
     let original = hidden.original(bytes);
     let bytes = &*original;
     let layout = Layout::new(pe, bytes, pe.image_base, sections);
-    let walk = |kind| ImportWalk::new(kind, bytes, &layout, pe.is_64);
+    let (first, allowance) = (symbols.len(), from_usize(bytes.len() / SYMBOL_BYTES));
+    let left = |symbols: &[Symbol]| {
+        allowance.saturating_sub(from_usize(symbols.len().saturating_sub(first)))
+    };
+    let walk = |kind, left| ImportWalk::new(kind, bytes, &layout, pe.is_64, left);
     let mut tables = PeTables::default();
     let mut damage = Damages::default();
     tables.refused_imports = read_imports(
-        &walk(Imports::Load),
+        &walk(Imports::Load, left(symbols)),
         names,
         symbols,
         &mut tables,
         &mut damage,
     );
-    tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols);
+    match read_exports(pe, bytes, &layout, names, symbols, left(symbols)) {
+        Some(ExportRefusal::Ordinals(most)) => tables.refused_exports = Some(most),
+        Some(ExportRefusal::Symbols { wanted, left }) => tables.notes.push(format!(
+            "export table implausible ({wanted} symbols, past the {left} left of {}): not read",
+            shared_allowance()
+        )),
+        None => {}
+    }
     if tables.refused_imports.is_none() {
         let first = symbols.len();
-        let delay = walk(Imports::Delay);
+        let delay = walk(Imports::Delay, left(symbols));
         if let Some(n) = read_imports(&delay, names, symbols, &mut tables, &mut damage) {
             tables.notes.push(refused("delay-load table", n));
         }
@@ -1259,17 +1311,25 @@ fn libraries(
 ///
 /// # Returns
 ///
-/// The note, saying which limit applied: [`IMPORTS_MAX`] or one per word of
-/// the file, whichever is less.
+/// The note, saying which limit applied: [`IMPORTS_MAX`] or the symbols
+/// the load had left ([`SYMBOL_BYTES`]), whichever is less.
 pub(crate) fn refused(table: &str, reached: u64) -> String {
     let limit = reached.saturating_sub(1);
     let why = if limit == IMPORTS_MAX {
-        "the most a table may name"
+        "the most a table may name".to_owned()
     } else {
-        "one per word the file holds"
+        shared_allowance()
     };
     format!(
         "{table} implausible ({reached}+ descriptors and entries, past the limit of {limit}, {why}): not read"
+    )
+}
+
+/// Returns how a refusal note names the symbols a load may add from its
+/// tables ([`SYMBOL_BYTES`]).
+fn shared_allowance() -> String {
+    format!(
+        "one symbol per {SYMBOL_BYTES} file bytes, shared by the import, delay-load and export tables"
     )
 }
 
