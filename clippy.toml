@@ -44,7 +44,7 @@ disallowed-methods = [
   { path = "goblin::pe::resource::ResourceData::parse_with_opts", reason = "it follows a chain of resource subdirectories with no depth limit: read the resources through rsrc" },
   { path = "goblin::pe::resource::ResourceEntry::next_depth", reason = "it reads a whole subdirectory, up to 65,535 entries, to keep the first: read the resources through rsrc" },
   { path = "goblin::pe::resource::ResourceEntry::recursive_next_depth", reason = "it follows a chain of resource subdirectories with no depth limit: read the resources through rsrc" },
-  { path = "goblin::pe::resource::VersionInfo::parse", reason = "it follows a chain of resource subdirectories with no depth limit: use rsrc::version_string" },
+  { path = "goblin::pe::resource::VersionInfo::parse", reason = "it follows a chain of resource subdirectories with no depth limit: use rsrc::version_strings" },
   { path = "goblin::pe::resource::ManifestData::parse", reason = "it follows a chain of resource subdirectories with no depth limit: read the resources through rsrc" },
   { path = "goblin::pe::resource::ImageResourceDirectory::parse", reason = "maps the directory by scanning every section row: read the resources through rsrc" },
   { path = "goblin::pe::resource::ImageResourceDirectory::parse_with_opts", reason = "maps the directory by scanning every section row: read the resources through rsrc" },
