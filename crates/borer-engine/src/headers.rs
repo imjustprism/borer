@@ -1015,8 +1015,8 @@ pub(crate) fn from_pe(
 ///
 /// # Returns
 ///
-/// `(false, None)` for a file with no table or one whose first record is
-/// no PKCS#7 signed data inside it.
+/// `(false, None)` for a file with no table, a directory entry of no size
+/// among them, or one whose first record is no PKCS#7 signed data inside it.
 fn certificates(
     pe: &PE<'_>,
     bytes: &[u8],
@@ -1026,12 +1026,14 @@ fn certificates(
         .header
         .optional_header
         .and_then(|o| o.data_directories.get_certificate_table().copied());
+    let table = table.filter(|t| t.size != 0);
     let why = match table.map(|t| crate::authenticode::table(bytes, t.virtual_address, t.size)) {
         None => return (false, None),
         Some(crate::authenticode::Table::Signed(signature)) => return (true, signature),
         Some(crate::authenticode::Table::OutOfBounds) => {
             "runs past the table or the file".to_owned()
         }
+        Some(crate::authenticode::Table::Short) => "is shorter than its own header".to_owned(),
         Some(crate::authenticode::Table::OtherType(kind)) => {
             format!("is of type {kind}, not PKCS#7 signed data")
         }

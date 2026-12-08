@@ -103,9 +103,10 @@ pub(crate) enum Table {
     /// signature, `None` when its bytes are no Authenticode `SignedData`
     /// [`read`] reads.
     Signed(Option<Signature>),
-    /// The table runs past the file, or its first record is shorter than
-    /// its own header or longer than the table.
+    /// The table runs past the file, or its first record past the table.
     OutOfBounds,
+    /// The first record states a length shorter than its own header.
+    Short,
     /// The first record holds a certificate of this other type.
     OtherType(u16),
 }
@@ -128,12 +129,16 @@ pub(crate) fn table(bytes: &[u8], at: u32, size: u32) -> Table {
     let record = usize::try_from(at).ok().and_then(|start| {
         let table = bytes.get(start..start.checked_add(usize::try_from(size).ok()?)?)?;
         let len = usize::try_from(crate::num::u32_le(table, 0)?).ok()?;
-        Some((crate::num::u16_le(table, 6)?, table.get(8..len)?))
+        Some((crate::num::u16_le(table, 6)?, len, table))
     });
     match record {
-        Some((PKCS_SIGNED_DATA, cert)) => Table::Signed(read(cert)),
-        Some((kind, _)) => Table::OtherType(kind),
         None => Table::OutOfBounds,
+        Some((_, len, _)) if len < 8 => Table::Short,
+        Some((kind, len, table)) => match (kind, table.get(8..len)) {
+            (_, None) => Table::OutOfBounds,
+            (PKCS_SIGNED_DATA, Some(cert)) => Table::Signed(read(cert)),
+            (kind, Some(_)) => Table::OtherType(kind),
+        },
     }
 }
 

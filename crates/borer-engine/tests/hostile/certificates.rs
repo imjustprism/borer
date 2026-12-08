@@ -163,6 +163,21 @@ fn only_the_first_record_signs_a_file() {
     }
 }
 
+/// A first record shorter than its own header says so, and a directory
+/// entry of no size states no table: the file is plainly unsigned.
+///
+/// The short record was said to run past the table, and the entry of no
+/// size warned that its first record did.
+#[test]
+fn a_short_record_and_an_empty_entry_say_what_they_are() {
+    let _serial = serial();
+    let short = "the attribute certificate table's first record is shorter than its own header: the file is read as unsigned";
+    let p = load(certificates(&[4, 0, 0, 0, 0, 2, 2, 0], 8));
+    assert_eq!(verdict(&p), (Some(false), short.to_owned()));
+    let p = load(certificates(&[], 0));
+    assert_eq!(verdict(&p), (Some(false), "unsigned".to_owned()));
+}
+
 /// A table of 131,073 empty signature records loads within the heap bar,
 /// the file read as signed with no signature.
 ///
