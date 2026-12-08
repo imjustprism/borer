@@ -1858,17 +1858,25 @@ fn one_descriptor(module: &[u8], name: Option<&[u8]>, thunks: usize, rdata_len: 
 ///
 /// Each was renamed `{module}!{stem}_ord1`, about 491 bytes outside the name
 /// budget, and its marks and origin grew by doubling: 13.4 heap bytes per
-/// file byte.
+/// file byte. The 2,080 and 2,584 renames past the budget keep the name the
+/// table spelled, `{module}!ORDINAL 1`, already paid for; they were each
+/// `<name N>`, which the import hash left out.
 #[test]
 fn a_long_module_imported_by_ordinal_to_the_allowance_loads_within_the_heap_bar() {
     let _serial = serial();
     let module = [vec![b'A'; 240], b".dll".to_vec()].concat();
-    for (thunks, rdata_len, len) in [(13_208, 0x4_0200, 264_192), (16_385, 0x4_FC00, 328_192)] {
+    for (thunks, rdata_len, len, kept) in [
+        (13_208, 0x4_0200, 264_192, 2_080),
+        (16_385, 0x4_FC00, 328_192, 2_584),
+    ] {
         let b = one_descriptor(&module, None, thunks, rdata_len);
         assert_eq!(b.len(), len);
         let p = within_the_heap_bar(b);
         assert_eq!(p.headers.implausible_imports, None);
-        assert_eq!(of_kind(&p, SymbolKind::Import).len(), thunks);
+        let imports = of_kind(&p, SymbolKind::Import);
+        assert_eq!(imports.len(), thunks);
+        let spelled = imports.iter().filter(|(n, _)| n.ends_with("!ORDINAL 1"));
+        assert_eq!(spelled.count(), kept);
     }
 }
 

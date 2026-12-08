@@ -955,7 +955,8 @@ fn read_imports(
 /// ([`crate::hashing::import_ordinal_name`]), so a call to one reads as a
 /// C call to a function (`ldap_initW(..)`, `certcli_ord60000(..)`). The new
 /// name is cut to its [`head`](crate::text::head), and the bytes it adds are
-/// taken from the name budget; past it the import is `<name N>`, made up.
+/// taken from the name budget; past it the import keeps the name the table
+/// spelled, already paid for, its ordinal still recorded.
 ///
 /// # Arguments
 ///
@@ -969,7 +970,8 @@ fn read_imports(
 /// for the import hash, which names an import by its ordinal, and for a
 /// view, which says who named it. An import made up and by ordinal is made
 /// up; every renamed one, a name that spells an ordinal among them, takes
-/// the name's origin from the table.
+/// the name's origin from the table, and one the budget left as the table
+/// spelled it none.
 pub(super) fn name_imports(
     symbols: &mut [Symbol],
     marks: &ImportMarks,
@@ -984,8 +986,8 @@ pub(super) fn name_imports(
         if s.kind != SymbolKind::Import {
             continue;
         }
-        let mut made = marks.made_name.binary_search(&k).is_ok();
-        let mut module = marks.made_module.binary_search(&k).is_ok();
+        let made = marks.made_name.binary_search(&k).is_ok();
+        let module = marks.made_module.binary_search(&k).is_ok();
         let renamed = s.name.rsplit_once('!').and_then(|(dll, func)| {
             let n = func.strip_prefix("ORDINAL ")?.parse::<u16>().ok()?;
             let (name, origin) = crate::hashing::import_ordinal_name(dll, n);
@@ -998,14 +1000,12 @@ pub(super) fn name_imports(
         let (ordinal, origin) = match renamed {
             Some((name, n, origin)) => {
                 let grow = name.len().saturating_sub(s.name.len());
-                s.name = if grow <= names.left() {
+                let fits = grow <= names.left();
+                if fits {
                     names.spend(grow);
-                    name
-                } else {
-                    (made, module) = (true, true);
-                    names.placeholder()
-                };
-                (Some(n), Some(origin))
+                    s.name = name;
+                }
+                (Some(n), fits.then_some(origin))
             }
             None if made || module => (None, None),
             None => continue,
