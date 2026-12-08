@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use super::{Symbol, SymbolKind, caught};
-use crate::headers::{ExportsUnread, ImportName, ImportOrigins, OrdinalName};
+use crate::headers::{ExportsUnread, ImportName, ImportOrigins, OrdinalName, TableAllowance};
 use crate::num::{from_usize, u16_le, u32_le, word_le};
 
 /// Loosens PE header fields the Windows loader ignores or goblin copies
@@ -265,7 +265,7 @@ const IMPORTS_MAX: u64 = 1 << 16;
 /// descriptor read (a symbol each) and the TLS callbacks past
 /// [`TLS_FLOOR`] ([`read_tls`]) are taken from the same allowance at that
 /// rate. A real table spends more of the file than that on an entry.
-const SYMBOL_BYTES: usize = 20;
+pub(crate) const SYMBOL_BYTES: usize = 20;
 
 /// Most heap bytes one table entry costs a load at once beside its name.
 ///
@@ -1147,7 +1147,7 @@ fn read_exports(
         .filter(|&(index, seen)| !*seen && address(index).is_some_and(|rva| rva != 0));
     let wanted = u64::from(count) + from_usize(unnamed.count());
     if wanted > allowance {
-        return Some(ExportsUnread::Symbols { wanted, left });
+        return Some(ExportsUnread::Symbols { wanted, allowance });
     }
     if wanted > left {
         return Some(ExportsUnread::Starved { wanted, left });
@@ -1197,6 +1197,8 @@ pub(super) struct PeTables {
     pub(super) notes: Vec<String>,
     /// What [`read_tls`] read of the TLS directory.
     pub(super) tls: Tls,
+    /// The symbols the tables were allowed between them.
+    pub(super) allowance: TableAllowance,
 }
 
 /// What [`read_tls`] read of a PE's TLS directory: the callbacks travel with
@@ -1209,6 +1211,20 @@ pub(super) struct Tls {
     list: crate::headers::TlsList,
     /// `AddressOfIndex`, `None` when zero or below the image base.
     index: Option<u64>,
+}
+
+impl PeTables {
+    /// Moves why each table was not read, and what the tables were
+    /// allowed, into the header facts `h`.
+    ///
+    /// # Arguments
+    ///
+    /// * `h` - The header facts.
+    pub(super) fn refusals(&self, h: &mut crate::headers::Headers) {
+        h.implausible_imports = self.refused_imports;
+        h.implausible_exports = self.refused_exports;
+        h.table_allowance = self.allowance;
+    }
 }
 
 impl Tls {
@@ -1277,15 +1293,23 @@ pub(super) fn pe_symbols(
     } else {
         0
     };
-    let held = copied.saturating_add(pe.sections.len().saturating_mul(ROW_HEAP));
+    let rows = pe.sections.len().saturating_mul(ROW_HEAP);
     let first = symbols.len();
-    let allowance = from_usize((bytes.len() / SYMBOL_BYTES).saturating_sub(held / ENTRY_HEAP));
+    let whole = TableAllowance {
+        file: from_usize(bytes.len() / SYMBOL_BYTES),
+        rows: from_usize(rows / ENTRY_HEAP),
+        copy: from_usize(copied / ENTRY_HEAP),
+    };
+    let allowance = whole.symbols();
     let left = |symbols: &[Symbol], tables: &PeTables| {
         let spent = symbols.len().saturating_sub(first) + tables.modules.len();
         allowance.saturating_sub(from_usize(spent))
     };
     let walk = |kind, left| ImportWalk::new(kind, bytes, &layout, pe.is_64, left);
-    let mut tables = PeTables::default();
+    let mut tables = PeTables {
+        allowance: whole,
+        ..PeTables::default()
+    };
     let mut damage = Damages::default();
     tables.refused_imports = read_imports(
         &walk(Imports::Load, left(symbols, &tables)),
@@ -1302,15 +1326,8 @@ pub(super) fn pe_symbols(
     }
     if tables.refused_imports.is_none() {
         let room = left(symbols, &tables);
-        let delay = walk(Imports::Delay, room);
-        read_delay(
-            &delay,
-            room < allowance,
-            names,
-            symbols,
-            &mut tables,
-            &mut damage,
-        );
+        let delay = (walk(Imports::Delay, room), walk(Imports::Delay, allowance));
+        read_delay(&delay, names, symbols, &mut tables, &mut damage);
     }
     if !dll {
         let room = left(symbols, &tables);
@@ -1345,15 +1362,15 @@ const IMAGE_FILE_DLL: u16 = 0x2000;
 ///
 /// # Arguments
 ///
-/// * `walk` - The table's walk, its limit what the tables before it left.
-/// * `starved` - Whether the tables before it took part of the allowance.
+/// * `(walk, whole)` - The table's walk, its limit what the tables before
+///   it left, and the same walk against the whole allowance, which says
+///   whether a refusal starved the table or would have refused it alone.
 /// * `names` - The load's name budget.
 /// * `symbols` - The symbol table, appended to.
 /// * `tables` - Where the slots and the note go.
 /// * `damage` - The damage the walks met.
 fn read_delay(
-    walk: &ImportWalk<'_>,
-    starved: bool,
+    (walk, whole): &(ImportWalk<'_>, ImportWalk<'_>),
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
     tables: &mut PeTables,
@@ -1361,10 +1378,9 @@ fn read_delay(
 ) {
     let first = symbols.len();
     if let Some(n) = read_imports(walk, names, symbols, tables, damage) {
-        tables.notes.push(if starved {
-            self::starved("delay-load table", n)
-        } else {
-            refused("delay-load table", n)
+        tables.notes.push(match whole.walk(&mut |_| {}) {
+            Walked::Refused(alone) => refused("delay-load table", alone, &tables.allowance),
+            Walked::Read => starved("delay-load table", n, &tables.allowance),
         });
     }
     tables.delay_slots = symbols
@@ -1424,16 +1440,18 @@ fn libraries(
 /// * `reached` - The descriptors and entries counted when the walk stopped,
 ///   one past its limit.
 ///
+/// * `allowance` - What the load's tables were allowed.
+///
 /// # Returns
 ///
-/// The note, saying which limit applied: [`IMPORTS_MAX`] or the symbols
-/// the load had left ([`SYMBOL_BYTES`]), whichever is less.
-pub(crate) fn refused(table: &str, reached: u64) -> String {
+/// The note, saying which limit applied: [`IMPORTS_MAX`] or the
+/// allowance, whichever is less.
+pub(crate) fn refused(table: &str, reached: u64, allowance: &TableAllowance) -> String {
     let limit = reached.saturating_sub(1);
     let why = if limit == IMPORTS_MAX {
         "the most a table may name".to_owned()
     } else {
-        shared_allowance()
+        allowance.why()
     };
     format!(
         "{table} implausible ({reached}+ descriptors and entries, past the limit of {limit}, {why}): not read"
@@ -1441,26 +1459,19 @@ pub(crate) fn refused(table: &str, reached: u64) -> String {
 }
 
 /// Returns the summary's note on a delay-load table refused because the
-/// import table read before it took the symbols it needed.
+/// tables read before it took symbols it would have fit in otherwise.
 ///
 /// # Arguments
 ///
 /// * `table` - The table, as the note names it.
 /// * `reached` - The descriptors and entries counted when the walk stopped,
-///   one past what the import table left.
-pub(crate) fn starved(table: &str, reached: u64) -> String {
+///   one past what the tables before it left.
+/// * `allowance` - What the load's tables were allowed.
+fn starved(table: &str, reached: u64, allowance: &TableAllowance) -> String {
     format!(
-        "{table} not read: its {reached}+ descriptors and entries pass the {} the import table left of the {}",
+        "{table} not read: its {reached}+ descriptors and entries pass the {} the tables read before it left of the {}",
         reached.saturating_sub(1),
-        shared_allowance()
-    )
-}
-
-/// Returns how a refusal note names the symbols a load may add from its
-/// tables ([`SYMBOL_BYTES`]).
-pub(crate) fn shared_allowance() -> String {
-    format!(
-        "one symbol per {SYMBOL_BYTES} file bytes, shared by the import, delay-load and export tables"
+        allowance.why()
     )
 }
 

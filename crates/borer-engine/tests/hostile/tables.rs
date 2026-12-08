@@ -946,7 +946,7 @@ fn an_import_table_past_the_symbols_its_file_allows_names_that_limit() {
     let summary = load(b).summary();
     assert!(
         summary.contains(
-            "import table implausible (124+ descriptors and entries, past the limit of 123, one symbol per 20 file bytes, shared by the import, delay-load and export tables): not read"
+            &format!("import table implausible (124+ descriptors and entries, past the limit of 123, {}): not read", shared(128, 5))
         ),
         "{summary}"
     );
@@ -1779,8 +1779,11 @@ fn one_ordinal_per_word(shared: bool) -> Vec<u8> {
 }
 
 /// The note on a table the shared allowance of symbols refused gives as why.
-pub(super) const SHARED: &str =
-    "one symbol per 20 file bytes, shared by the import, delay-load and export tables";
+pub(super) fn shared(file: u64, rows: u64) -> String {
+    format!(
+        "one symbol per 20 file bytes ({file}), less {rows} for the section rows, shared by the import, delay-load and export tables"
+    )
+}
 
 /// An import table of one ordinal per word of a 264 KB PE32 is refused
 /// within the heap bar.
@@ -1797,7 +1800,8 @@ fn an_import_table_of_one_ordinal_per_word_is_refused_within_the_heap_bar() {
     assert_eq!(of_kind(&p, SymbolKind::Import), []);
     let summary = p.summary();
     let note = format!(
-        "import table implausible (13205+ descriptors and entries, past the limit of 13204, {SHARED}): not read"
+        "import table implausible (13205+ descriptors and entries, past the limit of 13204, {}): not read",
+        shared(13_209, 5)
     );
     assert!(summary.contains(&note), "{summary}");
 }
@@ -1822,16 +1826,18 @@ fn tables_sharing_their_words_share_one_allowance_within_the_heap_bar() {
         p.headers.implausible_exports,
         Some(ExportsUnread::Symbols {
             wanted: 65_534,
-            left: 3_203
+            allowance: 13_204
         })
     );
     let summary = p.summary();
     let exports = format!(
-        "export table implausible (65534 symbols, past the 3203 left of {SHARED}): not read"
+        "export table implausible (65534 symbols, past the 13204 of {}): not read",
+        shared(13_209, 5)
     );
     assert!(summary.contains(&exports), "{summary}");
     let delay = format!(
-        "delay-load table not read: its 3204+ descriptors and entries pass the 3203 the import table left of the {SHARED}"
+        "delay-load table not read: its 3204+ descriptors and entries pass the 3203 the tables read before it left of the {}",
+        shared(13_209, 5)
     );
     assert!(
         p.headers.lenient.contains(&delay),
@@ -1950,98 +1956,6 @@ fn an_export_count_past_the_file_marks_only_the_words_it_holds() {
     assert_eq!(of_kind(&p, SymbolKind::Export).len(), 4);
 }
 
-/// The 200 delay-load imports read leave the export table 76 of the 276
-/// symbols its file allows, and its 200 exports are refused as starved.
-///
-/// The exports were read first and the delay-load table, refused, was
-/// called implausible.
-#[test]
-fn delay_imports_read_leave_the_export_table_what_is_left() {
-    let _serial = serial();
-    let p = load(exports_then_delay(200, 200));
-    assert_eq!(p.headers.delay_imports.len(), 200);
-    assert_eq!(of_kind(&p, SymbolKind::Export), []);
-    assert_eq!(
-        p.headers.implausible_exports,
-        Some(ExportsUnread::Starved {
-            wanted: 200,
-            left: 76
-        })
-    );
-    let note = format!(
-        "export table not read: its 200 symbols pass the 76 the import and delay-load tables left of the {SHARED}"
-    );
-    assert!(p.summary().contains(&note), "{}", p.summary());
-}
-
-/// A DLL's exports are read before its delay-load imports: its 200 exports
-/// leave the delay-load table 76 of the 276 symbols its file allows, and
-/// its 200 entries are refused as starved.
-///
-/// The exports were read last for a DLL too, though every module importing
-/// from it reads them, and the delay-load imports took the allowance.
-#[test]
-fn a_dlls_exports_are_read_before_its_delay_load_imports() {
-    let _serial = serial();
-    let mut b = exports_then_delay(200, 200);
-    put16(&mut b, PE_AT + 22, 0x2102);
-    let p = load(b);
-    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 200);
-    assert!(p.headers.delay_imports.is_empty());
-    let note = format!(
-        "delay-load table not read: its 77+ descriptors and entries pass the 76 the import table left of the {SHARED}"
-    );
-    assert!(p.headers.lenient.contains(&note), "{:?}", p.headers.lenient);
-}
-
-/// An export table of as many symbols as its file allows, 276, is read, and
-/// one of 277 is refused and says why.
-#[test]
-fn an_export_table_one_past_what_is_left_is_refused() {
-    let _serial = serial();
-    let p = load(exports_then_delay(276, 0));
-    assert_eq!(p.headers.implausible_exports, None);
-    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 276);
-    let p = load(exports_then_delay(277, 0));
-    assert_eq!(
-        p.headers.implausible_exports,
-        Some(ExportsUnread::Symbols {
-            wanted: 277,
-            left: 276
-        })
-    );
-    assert_eq!(of_kind(&p, SymbolKind::Export), []);
-    let summary = p.summary();
-    let note =
-        format!("export table implausible (277 symbols, past the 276 left of {SHARED}): not read");
-    assert!(summary.contains(&note), "{summary}");
-}
-
-/// Returns a PE32 of 262,144 bytes, then `dirs`, whose entangled export
-/// entry's directory states 262,144 functions and names.
-///
-/// One section maps the whole file from offset 0, so the entry lies in its
-/// bytes; the directory is at 0x1800 and its three tables at 0x2000.
-pub(super) fn entangled_exports(dirs: &[(usize, u32, u32)]) -> Vec<u8> {
-    let len = 0x4_0000;
-    let mut data = vec![0u8; len - 0x400];
-    let count = u32::try_from(len).expect("fits");
-    put32(&mut data, 0x400 + 20, count);
-    put32(&mut data, 0x400 + 24, count);
-    for field in [28, 32, 36] {
-        put32(&mut data, 0x400 + field, 0x2000);
-    }
-    let mut b = pe32(
-        &[Sec::sound(".text", 0x1000, data, CODE)],
-        &[&[(EXPORT_DIR, 0x1800, 40)], dirs].concat(),
-    );
-    let row = PE_AT + 24 + 224;
-    put32(&mut b, row + 8, count);
-    put32(&mut b, row + 16, count);
-    put32(&mut b, row + 20, 0);
-    b
-}
-
 /// An entangled export entry whose directory states 262,144 functions and
 /// names, in a PE32 of 262,144 bytes, is hidden from the parser and the load
 /// stays within the heap bar.
@@ -2081,4 +1995,29 @@ fn imports_by_name_keep_no_origin_each() {
     let (p, held) = super::kept(|| load(b));
     assert_eq!(of_kind(&p, SymbolKind::Import).len(), 13_000);
     assert!(held < 3 * 264_192, "the program kept {held} bytes");
+}
+
+/// Returns a PE32 of 262,144 bytes, then `dirs`, whose entangled export
+/// entry's directory states 262,144 functions and names.
+///
+/// One section maps the whole file from offset 0, so the entry lies in its
+/// bytes; the directory is at 0x1800 and its three tables at 0x2000.
+pub(super) fn entangled_exports(dirs: &[(usize, u32, u32)]) -> Vec<u8> {
+    let len = 0x4_0000;
+    let mut data = vec![0u8; len - 0x400];
+    let count = u32::try_from(len).expect("fits");
+    put32(&mut data, 0x400 + 20, count);
+    put32(&mut data, 0x400 + 24, count);
+    for field in [28, 32, 36] {
+        put32(&mut data, 0x400 + field, 0x2000);
+    }
+    let mut b = pe32(
+        &[Sec::sound(".text", 0x1000, data, CODE)],
+        &[&[(EXPORT_DIR, 0x1800, 40)], dirs].concat(),
+    );
+    let row = PE_AT + 24 + 224;
+    put32(&mut b, row + 8, count);
+    put32(&mut b, row + 16, count);
+    put32(&mut b, row + 20, 0);
+    b
 }

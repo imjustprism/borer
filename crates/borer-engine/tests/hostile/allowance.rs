@@ -3,8 +3,8 @@
 use borer_engine::headers::ExportsUnread;
 use borer_engine::program::SymbolKind;
 
-use super::tables::{RDATA, SHARED, exports_then_delay, of_kind, within_the_heap_bar};
-use super::{DATA, IMPORT_DIR, PE_AT, Sec, descriptor, load, pe32, put32, serial};
+use super::tables::{RDATA, exports_then_delay, of_kind, shared, within_the_heap_bar};
+use super::{DATA, IMPORT_DIR, PE_AT, Sec, descriptor, load, pe32, put16, put32, serial};
 
 /// The delay-load directory's slot.
 const DELAY_DIR: usize = 13;
@@ -63,7 +63,8 @@ fn import_descriptors_spend_the_allowance() {
     let p = within_the_heap_bar(b);
     assert!(p.headers.delay_imports.is_empty());
     let note = format!(
-        "delay-load table not read: its 382+ descriptors and entries pass the 381 the import table left of the {SHARED}"
+        "delay-load table not read: its 382+ descriptors and entries pass the 381 the tables read before it left of the {}",
+        shared(33_152, 2)
     );
     assert!(p.headers.lenient.contains(&note), "{:?}", p.headers.lenient);
 }
@@ -120,6 +121,11 @@ fn section_rows_spend_the_allowance() {
         let p = within_the_heap_bar(b);
         assert_eq!(p.sections.len(), 32_256);
         assert_eq!(p.headers.implausible_imports, Some(1));
+        let note = format!(
+            "import table implausible (1+ descriptors and entries, past the limit of 0, {}): not read",
+            shared(64_844, 92_632)
+        );
+        assert!(p.summary().contains(&note), "{}", p.summary());
     }
 }
 
@@ -187,4 +193,108 @@ fn rows_past_a_power_of_two_stay_within_the_heap_bar() {
     assert_eq!(b.len(), 655_872);
     let p = within_the_heap_bar(b);
     assert_eq!(p.sections.len(), 16_385);
+}
+
+/// A delay-load table of 65,537 entries beside one import, in a 2 MiB
+/// PE32, is refused for passing the most a table may name, not as starved.
+///
+/// Any table refused at less than the whole allowance was called starved,
+/// and its note named the 65,536 the import table left.
+#[test]
+fn a_delay_table_past_the_most_a_table_names_is_not_starved() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x20_0000];
+    descriptor(&mut rdata, 0, RDATA + 0x100, RDATA + 0x80, RDATA + 0x100);
+    rdata[0x80..0x86].copy_from_slice(b"X.dll\0");
+    put32(&mut rdata, 0x100, 0x8000_0001);
+    put32(&mut rdata, 0x40, 1);
+    put32(&mut rdata, 0x44, RDATA + 0x80);
+    put32(&mut rdata, 0x4c, RDATA + 0x1000);
+    put32(&mut rdata, 0x50, RDATA + 0x1000);
+    for k in 0..65_537 {
+        put32(&mut rdata, 0x1000 + 4 * k, 0x8000_0001);
+    }
+    let secs = [Sec::sound(".rdata", RDATA, rdata, DATA)];
+    let p = load(pe32(
+        &secs,
+        &[(IMPORT_DIR, RDATA, 40), (DELAY_DIR, RDATA + 0x40, 64)],
+    ));
+    assert_eq!(of_kind(&p, SymbolKind::Import).len(), 1);
+    let note = "delay-load table implausible (65537+ descriptors and entries, past the limit of 65536, the most a table may name): not read";
+    assert!(
+        p.headers.lenient.iter().any(|w| w == note),
+        "{:?}",
+        p.headers.lenient
+    );
+}
+
+/// The 200 delay-load imports read leave the export table 76 of the 276
+/// symbols its file allows, and its 200 exports are refused as starved.
+///
+/// The exports were read first and the delay-load table, refused, was
+/// called implausible.
+#[test]
+fn delay_imports_read_leave_the_export_table_what_is_left() {
+    let _serial = serial();
+    let p = load(exports_then_delay(200, 200));
+    assert_eq!(p.headers.delay_imports.len(), 200);
+    assert_eq!(of_kind(&p, SymbolKind::Export), []);
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Starved {
+            wanted: 200,
+            left: 76
+        })
+    );
+    let note = format!(
+        "export table not read: its 200 symbols pass the 76 the tables read before it left of the {}",
+        shared(281, 5)
+    );
+    assert!(p.summary().contains(&note), "{}", p.summary());
+}
+
+/// A DLL's exports are read before its delay-load imports: its 200 exports
+/// leave the delay-load table 76 of the 276 symbols its file allows, and
+/// its 200 entries are refused as starved.
+///
+/// The exports were read last for a DLL too, though every module importing
+/// from it reads them, and the delay-load imports took the allowance.
+#[test]
+fn a_dlls_exports_are_read_before_its_delay_load_imports() {
+    let _serial = serial();
+    let mut b = exports_then_delay(200, 200);
+    put16(&mut b, PE_AT + 22, 0x2102);
+    let p = load(b);
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 200);
+    assert!(p.headers.delay_imports.is_empty());
+    let note = format!(
+        "delay-load table not read: its 77+ descriptors and entries pass the 76 the tables read before it left of the {}",
+        shared(281, 5)
+    );
+    assert!(p.headers.lenient.contains(&note), "{:?}", p.headers.lenient);
+}
+
+/// An export table of as many symbols as its file allows, 276, is read, and
+/// one of 277 is refused and says why.
+#[test]
+fn an_export_table_one_past_what_is_left_is_refused() {
+    let _serial = serial();
+    let p = load(exports_then_delay(276, 0));
+    assert_eq!(p.headers.implausible_exports, None);
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 276);
+    let p = load(exports_then_delay(277, 0));
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Symbols {
+            wanted: 277,
+            allowance: 276
+        })
+    );
+    assert_eq!(of_kind(&p, SymbolKind::Export), []);
+    let summary = p.summary();
+    let note = format!(
+        "export table implausible (277 symbols, past the 276 of {}): not read",
+        shared(281, 5)
+    );
+    assert!(summary.contains(&note), "{summary}");
 }

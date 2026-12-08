@@ -1258,14 +1258,13 @@ impl Program {
                 let ranges = function_ranges.len();
                 headers =
                     caught(|| from_pe(pe, &bytes, file_len, &sections, ranges)).unwrap_or_default();
+                tables.refusals(&mut headers);
                 headers.libraries = tables.libraries;
                 tables.tls.fill(&mut headers);
                 headers.exception_handlers = exception_handlers;
                 headers.chained_chunks = chained_chunks;
                 headers.delay_imports = tables.delay_slots;
                 headers.import_names = name_imports(&mut symbols, &tables.marks, &mut names);
-                headers.implausible_imports = tables.refused_imports;
-                headers.implausible_exports = tables.refused_exports;
                 lenient.extend(headers.lenient.drain(..).chain(tables.notes));
                 pdb_record = pe
                     .debug_data

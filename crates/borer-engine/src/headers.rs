@@ -50,18 +50,17 @@ pub enum ExportsUnread {
     /// The larger of its two counts, more than a sixteen-bit ordinal
     /// reaches: a damaged header.
     Ordinals(u32),
-    /// It would add more symbols than the load allows of the one per 20
-    /// file bytes it shares with the import and delay-load tables, read
-    /// before it.
+    /// It would add more symbols than the load's whole allowance, the one
+    /// it shares with the import and delay-load tables ([`TableAllowance`]).
     Symbols {
         /// The symbols it would add at most: every name, and every address
         /// no name reaches that is not zero.
         wanted: u64,
-        /// The symbols the load had left.
-        left: u64,
+        /// The allowance it was judged against.
+        allowance: u64,
     },
-    /// It would fit the allowance whole, but the import and delay-load
-    /// tables, read before it, left fewer symbols than it would add.
+    /// It would fit the allowance whole, but the tables read before it left
+    /// fewer symbols than it would add.
     Starved {
         /// The symbols it would add at most, as in [`Self::Symbols`].
         wanted: u64,
@@ -72,20 +71,70 @@ pub enum ExportsUnread {
 
 impl ExportsUnread {
     /// Returns the summary's note on the export table not read and why.
-    fn note(self) -> String {
+    ///
+    /// # Arguments
+    ///
+    /// * `allowance` - What the load's tables were allowed.
+    fn note(self, allowance: &TableAllowance) -> String {
         match self {
             Self::Ordinals(n) => format!(
                 "export table implausible ({n} entries, more than an ordinal reaches): not read"
             ),
-            Self::Symbols { wanted, left } => format!(
-                "export table implausible ({wanted} symbols, past the {left} left of {}): not read",
-                crate::program::pe::shared_allowance()
+            Self::Symbols {
+                wanted,
+                allowance: whole,
+            } => format!(
+                "export table implausible ({wanted} symbols, past the {whole} of {}): not read",
+                allowance.why()
             ),
             Self::Starved { wanted, left } => format!(
-                "export table not read: its {wanted} symbols pass the {left} the import and delay-load tables left of the {}",
-                crate::program::pe::shared_allowance()
+                "export table not read: its {wanted} symbols pass the {left} the tables read before it left of the {}",
+                allowance.why()
             ),
         }
+    }
+}
+
+/// The symbols a PE's import, delay-load and export tables may add between
+/// them: one per 20 file bytes, less what the section rows and a copy of
+/// the file take of the same heap.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TableAllowance {
+    /// One symbol per 20 file bytes.
+    pub file: u64,
+    /// The symbols the section rows' heap takes.
+    pub rows: u64,
+    /// The symbols the copy of the file the tables are read from takes.
+    pub copy: u64,
+}
+
+impl TableAllowance {
+    /// Returns the symbols the tables may add.
+    #[must_use]
+    pub fn symbols(self) -> u64 {
+        self.file
+            .saturating_sub(self.rows.saturating_add(self.copy))
+    }
+
+    /// Returns how a refusal note names the allowance and what shrank it.
+    pub(crate) fn why(&self) -> String {
+        let less: Vec<String> = [
+            (self.rows, "the section rows"),
+            (self.copy, "the copy of the file the tables are read from"),
+        ]
+        .into_iter()
+        .filter(|&(n, _)| n > 0)
+        .map(|(n, what)| format!("{n} for {what}"))
+        .collect();
+        let shrunk = if less.is_empty() {
+            String::new()
+        } else {
+            format!(" ({}), less {}", self.file, less.join(" and "))
+        };
+        format!(
+            "one symbol per {} file bytes{shrunk}, shared by the import, delay-load and export tables",
+            crate::program::pe::SYMBOL_BYTES
+        )
     }
 }
 
@@ -277,6 +326,8 @@ pub struct Headers {
     /// The PE export directory was not read, and why; `None` when it was
     /// read or the file has none.
     pub implausible_exports: Option<ExportsUnread>,
+    /// The symbols a PE's tables were allowed between them.
+    pub table_allowance: TableAllowance,
     /// ELF program interpreter (the dynamic loader path).
     pub interpreter: Option<String>,
     /// ELF: the `[start, end)` address ranges of the loader metadata the
@@ -547,6 +598,18 @@ impl Headers {
         }
     }
 
+    /// Returns the summary's notes on the PE tables refused whole: the
+    /// import table, then the export table.
+    fn table_notes(&self) -> impl Iterator<Item = String> + '_ {
+        let imports = self.implausible_imports;
+        let imports =
+            imports.map(|n| crate::program::pe::refused("import table", n, &self.table_allowance));
+        imports.into_iter().chain(
+            self.implausible_exports
+                .map(|e| e.note(&self.table_allowance)),
+        )
+    }
+
     /// Renders the facts as summary lines; empty for a raw file.
     ///
     /// Lines: `image:` (kind, link time, linker, subsystem, interpreter,
@@ -647,10 +710,7 @@ impl Headers {
                 "the header declares {count} COFF symbols at {at:#x}, past the end of the file: the image is not what its header says"
             ));
         }
-        if let Some(n) = self.implausible_imports {
-            notes.push(crate::program::pe::refused("import table", n));
-        }
-        notes.extend(self.implausible_exports.map(ExportsUnread::note));
+        notes.extend(self.table_notes());
         if !notes.is_empty() {
             let _ = writeln!(out, "notes:   {}", notes.join("   "));
         }
