@@ -34,6 +34,8 @@ mod machogen;
 
 #[path = "hostile/a32.rs"]
 mod a32;
+#[path = "hostile/allowance.rs"]
+mod allowance;
 #[path = "hostile/asserts.rs"]
 mod asserts;
 #[path = "hostile/certificates.rs"]
@@ -161,6 +163,20 @@ fn lay_sections(b: &mut Vec<u8>, mut row: usize, secs: &[Sec]) {
     }
 }
 
+/// Returns zeroed, file-aligned headers and their length.
+///
+/// They hold an optional header of `optional` bytes and `rows` section
+/// rows, the DOS magic, the PE signature's offset and the signature.
+fn signed_headers(optional: usize, rows: usize) -> (Vec<u8>, usize) {
+    let table_end = PE_AT + 4 + 20 + optional + rows * 40;
+    let headers = HEADERS.max(table_end.div_ceil(FILE_ALIGN) * FILE_ALIGN);
+    let mut b = vec![0u8; headers];
+    b[..2].copy_from_slice(b"MZ");
+    put32(&mut b, 0x3c, u32::try_from(PE_AT).expect("fits"));
+    b[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
+    (b, headers)
+}
+
 /// Builds a PE32+ image: DOS stub, headers, the section table and the
 /// sections' bytes at file-aligned offsets, entered at the first byte of
 /// the first section.
@@ -170,12 +186,7 @@ fn lay_sections(b: &mut Vec<u8>, mut row: usize, secs: &[Sec]) {
 /// * `secs` - The sections, in table order.
 /// * `dirs` - Data directory entries as `(slot, rva, size)`.
 fn pe(secs: &[Sec], dirs: &[(usize, u32, u32)]) -> Vec<u8> {
-    let table_end = PE_AT + 4 + 20 + OPTIONAL + secs.len() * 40;
-    let headers = HEADERS.max(table_end.div_ceil(FILE_ALIGN) * FILE_ALIGN);
-    let mut b = vec![0u8; headers];
-    b[..2].copy_from_slice(b"MZ");
-    put32(&mut b, 0x3c, u32::try_from(PE_AT).expect("fits"));
-    b[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
+    let (mut b, headers) = signed_headers(OPTIONAL, secs.len());
     let coff = PE_AT + 4;
     put16(&mut b, coff, 0x8664);
     put16(
@@ -236,7 +247,8 @@ fn descriptor(b: &mut [u8], at: usize, lookup: u32, name: u32, iat: u32) {
 /// An import table that names more entries than the file holds is refused.
 ///
 /// Eight descriptors sharing one lookup table claim four times the words
-/// of the file, and none of them becomes an import.
+/// of the file, past the 277 symbols its 5,632 bytes allow beside its two
+/// section rows, and none of them becomes an import.
 #[test]
 fn an_import_table_past_what_fits_is_refused() {
     let _serial = serial();
@@ -262,13 +274,9 @@ fn an_import_table_past_what_fits_is_refused() {
         ],
         &[(IMPORT_DIR, RDATA, 180)],
     );
-    let fits = from_usize(bytes.len() / 20);
+    assert_eq!(bytes.len(), 5_632);
     let p = load(bytes);
-    let refused = p.headers.implausible_imports.expect("the table is refused");
-    assert!(
-        refused > fits,
-        "refused at {refused}, past the {fits} symbols the file allows"
-    );
+    assert_eq!(p.headers.implausible_imports, Some(278));
     assert!(
         !p.symbols.iter().any(|s| s.kind == SymbolKind::Import),
         "an import came out of a refused table"
@@ -959,10 +967,7 @@ fn planted_marks_in_a_loaded_section_read_below_high() {
 fn pe32(secs: &[Sec], dirs: &[(usize, u32, u32)]) -> Vec<u8> {
     const OPTIONAL32: usize = 224;
     const BASE: u32 = 0x0040_0000;
-    let mut b = vec![0u8; HEADERS];
-    b[..2].copy_from_slice(b"MZ");
-    put32(&mut b, 0x3c, u32::try_from(PE_AT).expect("fits"));
-    b[PE_AT..PE_AT + 4].copy_from_slice(b"PE\0\0");
+    let (mut b, headers) = signed_headers(OPTIONAL32, secs.len());
     let coff = PE_AT + 4;
     put16(&mut b, coff, 0x014c);
     put16(
@@ -985,7 +990,7 @@ fn pe32(secs: &[Sec], dirs: &[(usize, u32, u32)]) -> Vec<u8> {
         .max()
         .unwrap_or(0x1000);
     put32(&mut b, opt + 56, image_end.div_ceil(0x1000) * 0x1000);
-    put32(&mut b, opt + 60, u32::try_from(HEADERS).expect("fits"));
+    put32(&mut b, opt + 60, u32::try_from(headers).expect("fits"));
     put16(&mut b, opt + 68, 3);
     put32(&mut b, opt + 72, 0x10_0000);
     put32(&mut b, opt + 76, 0x1000);

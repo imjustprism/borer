@@ -50,7 +50,7 @@ pub enum ExportsUnread {
     /// The larger of its two counts, more than a sixteen-bit ordinal
     /// reaches: a damaged header.
     Ordinals(u32),
-    /// It would add more symbols than the load had left of the one per 20
+    /// It would add more symbols than the load allows of the one per 20
     /// file bytes it shares with the import and delay-load tables, read
     /// before it.
     Symbols {
@@ -58,6 +58,14 @@ pub enum ExportsUnread {
         /// no name reaches that is not zero.
         wanted: u64,
         /// The symbols the load had left.
+        left: u64,
+    },
+    /// It would fit the allowance whole, but the import and delay-load
+    /// tables, read before it, left fewer symbols than it would add.
+    Starved {
+        /// The symbols it would add at most, as in [`Self::Symbols`].
+        wanted: u64,
+        /// The symbols the other tables left.
         left: u64,
     },
 }
@@ -71,6 +79,10 @@ impl ExportsUnread {
             ),
             Self::Symbols { wanted, left } => format!(
                 "export table implausible ({wanted} symbols, past the {left} left of {}): not read",
+                crate::program::pe::shared_allowance()
+            ),
+            Self::Starved { wanted, left } => format!(
+                "export table not read: its {wanted} symbols pass the {left} the import and delay-load tables left of the {}",
                 crate::program::pe::shared_allowance()
             ),
         }

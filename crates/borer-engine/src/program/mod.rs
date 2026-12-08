@@ -1000,16 +1000,18 @@ impl Program {
     /// as its zero-filled tail; when that leaves nothing and the header names
     /// an entry point, the whole file becomes one readable, writable,
     /// executable `<flat>` section and [`Program::flat_fallback`] is set. The
-    /// import, export and delay-load tables, read in that order, share one
-    /// allowance of one symbol per 20 file bytes. An import table whose
-    /// descriptors and entries pass it, or 65,536, is not read
-    /// ([`Headers::implausible_imports`]); nor is an export table that
-    /// claims more than an ordinal reaches or would pass what the imports
-    /// left ([`Headers::implausible_exports`]), nor a delay-load table past
-    /// what both left or 65,536, named in a warning ([`Headers::lenient`]). The TLS directory is read through the same
-    /// sorted index of the sections, its callback list slot by slot to its
-    /// end, at most 65,536 slots and no more than the file has words
-    /// ([`Headers::tls_callbacks`]).
+    /// import, delay-load and export tables, read in that order, share one
+    /// allowance of one symbol per 20 file bytes, less what the section rows
+    /// take. An import table whose descriptors and entries pass it, or
+    /// 65,536, is not read ([`Headers::implausible_imports`]); nor is a
+    /// delay-load table past what the imports left or 65,536, named in a
+    /// warning ([`Headers::lenient`]), nor an export table that claims more
+    /// than an ordinal reaches or would pass what the other two left
+    /// ([`Headers::implausible_exports`]). The TLS directory is read through
+    /// the same sorted index of the sections, its callback list slot by slot
+    /// to its end, at most 65,536 slots, no more than the file has words and
+    /// no more than what the tables left of the allowance and 32 callbacks
+    /// more ([`Headers::tls_callbacks`]).
     /// Imports record their IAT
     /// slot address, exports their entry; x64 exception-table entries whose
     /// unwind info is not chained, and ARM64 `.pdata` entries that are not
@@ -1164,43 +1166,39 @@ impl Program {
                 let sound = pe.header.optional_header.is_some_and(|o| {
                     sound_section_table(&bytes, &pe.sections, o.windows_fields.size_of_headers)
                 });
-                sections = pe
-                    .sections
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, s)| {
-                        let rawsz = u64::from(s.size_of_raw_data);
-                        let rawoff = u64::from(s.pointer_to_raw_data);
-                        let fits = rawoff + rawsz <= file_len;
-                        let cut = !fits && sound && rawoff < file_len;
-                        let vsize = u64::from(s.virtual_size);
-                        let va = pe.image_base.checked_add(u64::from(s.virtual_address));
-                        let sane = rawsz <= SANE_MAX
-                            && vsize <= SANE_MAX
-                            && rawoff <= file_len
-                            && (fits || cut)
-                            && va.and_then(|v| v.checked_add(vsize.max(rawsz))).is_some();
-                        let Some(va) = va.filter(|_| sane) else {
-                            fit.dropped += 1;
-                            return None;
-                        };
-                        if cut {
-                            fit.note_cut(rawoff + rawsz);
-                        }
-                        Some(Section {
-                            name: pe::section_name(pe, &bytes, &loosened, idx, s, &mut names),
-                            va: Va(va),
-                            vsize,
-                            file_off: FileOff(rawoff),
-                            file_size: if cut { file_len - rawoff } else { rawsz },
-                            lost: if cut { rawoff + rawsz - file_len } else { 0 },
-                            thread_local: false,
-                            readable: s.characteristics & READ != 0,
-                            writable: s.characteristics & WRITE != 0,
-                            executable: s.characteristics & EXEC != 0,
-                        })
+                sections = Vec::with_capacity(pe.sections.len());
+                sections.extend(pe.sections.iter().enumerate().filter_map(|(idx, s)| {
+                    let rawsz = u64::from(s.size_of_raw_data);
+                    let rawoff = u64::from(s.pointer_to_raw_data);
+                    let fits = rawoff + rawsz <= file_len;
+                    let cut = !fits && sound && rawoff < file_len;
+                    let vsize = u64::from(s.virtual_size);
+                    let va = pe.image_base.checked_add(u64::from(s.virtual_address));
+                    let sane = rawsz <= SANE_MAX
+                        && vsize <= SANE_MAX
+                        && rawoff <= file_len
+                        && (fits || cut)
+                        && va.and_then(|v| v.checked_add(vsize.max(rawsz))).is_some();
+                    let Some(va) = va.filter(|_| sane) else {
+                        fit.dropped += 1;
+                        return None;
+                    };
+                    if cut {
+                        fit.note_cut(rawoff + rawsz);
+                    }
+                    Some(Section {
+                        name: pe::section_name(pe, &bytes, &loosened, idx, s, &mut names),
+                        va: Va(va),
+                        vsize,
+                        file_off: FileOff(rawoff),
+                        file_size: if cut { file_len - rawoff } else { rawsz },
+                        lost: if cut { rawoff + rawsz - file_len } else { 0 },
+                        thread_local: false,
+                        readable: s.characteristics & READ != 0,
+                        writable: s.characteristics & WRITE != 0,
+                        executable: s.characteristics & EXEC != 0,
                     })
-                    .collect();
+                }));
                 if fit.dropped > 0
                     && sections.is_empty()
                     && pe.entry != 0

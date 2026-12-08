@@ -264,9 +264,10 @@ const IMPORTS_MAX: u64 = 1 << 16;
 /// a load to 2 + 109 / 20, about 7.5 bytes of heap per file byte, under the
 /// bar of 8; the copy of the file the readers take when an entry hidden
 /// from the parse overlaps the headers ([`Loosened::original`]), one byte
-/// per file byte, and the TLS callbacks ([`read_tls`]) are taken from the
-/// same allowance at that rate. A real table spends more of the file than
-/// that on an entry.
+/// per file byte, the section rows ([`ROW_HEAP`] each), each import
+/// descriptor read (a symbol each) and the TLS callbacks past
+/// [`TLS_FLOOR`] ([`read_tls`]) are taken from the same allowance at that
+/// rate. A real table spends more of the file than that on an entry.
 const SYMBOL_BYTES: usize = 20;
 
 /// Most heap bytes one table entry costs a load at once beside its name.
@@ -280,6 +281,25 @@ const ENTRY_HEAP: usize = 109;
 /// Heap bytes one TLS callback costs: its address in the list
 /// [`read_tls`] keeps.
 const CALLBACK_HEAP: usize = 8;
+
+/// TLS callbacks a load reads past what the tables left of its allowance
+/// ([`read_tls`]), 256 heap bytes ([`CALLBACK_HEAP`]).
+///
+/// The loader calls them before the entry point, so tables that spent the
+/// allowance must not hide them; real images register a handful. Each takes
+/// a word of the file, four bytes at least, so they cost at most two heap
+/// bytes per file byte of the words they take, and 256 bytes fit the half a
+/// byte per file byte the allowance leaves under the bar in any file of 512
+/// bytes or more.
+const TLS_FLOOR: usize = 32;
+
+/// Most heap bytes one section row costs a load beside its name.
+///
+/// That is goblin's row (64), borer's [`Section`](super::Section), reserved
+/// at the row count (72), and the rows the section indexes keep and build
+/// ([`super::Program::index_sections`]): a load of 32,256 rows that each
+/// span an address held 245 bytes a row.
+const ROW_HEAP: usize = 256;
 
 /// Most entries an export table may name before it is refused.
 ///
@@ -895,11 +915,16 @@ fn read_imports(
     tables: &mut PeTables,
     damage: &mut Damages,
 ) -> Option<u64> {
-    let mut entries = 0;
+    let (mut entries, mut modules) = (0, 0);
     if let Walked::Refused(n) = walk.walk(&mut |step| {
         entries += usize::from(matches!(step, Step::Entry(..)));
+        modules += usize::from(matches!(step, Step::Module(..)));
     }) {
         return Some(n);
+    }
+    match walk.kind {
+        Imports::Load => tables.modules.reserve_exact(modules),
+        Imports::Delay => {}
     }
     symbols.reserve_exact(entries);
     tables.marks.made_name.reserve_exact(entries);
@@ -1060,7 +1085,8 @@ pub(super) struct ImportMarks {
 /// * `layout` - The sections the addresses map through.
 /// * `names` - The load's name budget.
 /// * `symbols` - The symbol table, appended to.
-/// * `left` - Symbols the load may still add ([`SYMBOL_BYTES`]).
+/// * `(left, allowance)` - Symbols the load may still add, and those it
+///   could add before the other tables took theirs ([`SYMBOL_BYTES`]).
 ///
 /// # Returns
 ///
@@ -1071,7 +1097,7 @@ fn read_exports(
     layout: &Layout<'_>,
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
-    left: u64,
+    (left, allowance): (u64, u64),
 ) -> Option<ExportsUnread> {
     let dir = pe
         .header
@@ -1124,8 +1150,11 @@ fn read_exports(
         .enumerate()
         .filter(|&(index, seen)| !*seen && address(index).is_some_and(|rva| rva != 0));
     let wanted = u64::from(count) + from_usize(unnamed.count());
-    if wanted > left {
+    if wanted > allowance {
         return Some(ExportsUnread::Symbols { wanted, left });
+    }
+    if wanted > left {
+        return Some(ExportsUnread::Starved { wanted, left });
     }
     symbols.reserve_exact(usize::try_from(wanted).unwrap_or_default());
     for (k, ptr) in (0usize..).map_while(|k| Some((k, name(k)?))) {
@@ -1208,9 +1237,12 @@ impl Tls {
 /// it is refused whole, and a refused import table skips the delay-load one.
 /// The export table is read through the same index ([`read_exports`]), and
 /// the modules' names, each place once ([`libraries()`]), and the TLS
-/// directory last ([`read_tls`]). The import, export and delay-load tables,
-/// read in that order, share one allowance of symbols ([`SYMBOL_BYTES`]),
-/// and each is refused whole past what it leaves.
+/// directory last ([`read_tls`]). The import, delay-load and export tables,
+/// read in that order, the export table last as the loader of an executable
+/// never reads it, share one allowance of symbols ([`SYMBOL_BYTES`]), and
+/// each is refused whole past what it leaves, a table the ones before it
+/// starved saying so; the TLS callbacks take what is left and
+/// [`TLS_FLOOR`] more.
 ///
 /// Each data directory entry hidden although it overlaps the headers it
 /// describes ([`disarm`]) is named in a warning, since the header parse read
@@ -1247,27 +1279,38 @@ pub(super) fn pe_symbols(
     } else {
         0
     };
+    let held = copied.saturating_add(pe.sections.len().saturating_mul(ROW_HEAP));
     let first = symbols.len();
-    let allowance = from_usize((bytes.len() / SYMBOL_BYTES).saturating_sub(copied / ENTRY_HEAP));
-    let left = |symbols: &[Symbol]| {
-        allowance.saturating_sub(from_usize(symbols.len().saturating_sub(first)))
+    let allowance = from_usize((bytes.len() / SYMBOL_BYTES).saturating_sub(held / ENTRY_HEAP));
+    let left = |symbols: &[Symbol], tables: &PeTables| {
+        let spent = symbols.len().saturating_sub(first) + tables.modules.len();
+        allowance.saturating_sub(from_usize(spent))
     };
     let walk = |kind, left| ImportWalk::new(kind, bytes, &layout, pe.is_64, left);
     let mut tables = PeTables::default();
     let mut damage = Damages::default();
     tables.refused_imports = read_imports(
-        &walk(Imports::Load, left(symbols)),
+        &walk(Imports::Load, left(symbols, &tables)),
         names,
         symbols,
         &mut tables,
         &mut damage,
     );
-    tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, left(symbols));
     if tables.refused_imports.is_none() {
         let first = symbols.len();
-        let delay = walk(Imports::Delay, left(symbols));
-        if let Some(n) = read_imports(&delay, names, symbols, &mut tables, &mut damage) {
-            tables.notes.push(refused("delay-load table", n));
+        let room = left(symbols, &tables);
+        if let Some(n) = read_imports(
+            &walk(Imports::Delay, room),
+            names,
+            symbols,
+            &mut tables,
+            &mut damage,
+        ) {
+            tables.notes.push(if room < allowance {
+                starved("delay-load table", n)
+            } else {
+                refused("delay-load table", n)
+            });
         }
         tables.delay_slots = symbols
             .get(first..)
@@ -1277,6 +1320,8 @@ pub(super) fn pe_symbols(
             .collect();
         tables.delay_slots.sort_unstable();
     }
+    let room = left(symbols, &tables);
+    tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, allowance));
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(damage.line());
     for h in hidden.hidden().filter(|h| h.entangled) {
@@ -1285,13 +1330,14 @@ pub(super) fn pe_symbols(
             h.noun
         ));
     }
-    let callbacks = usize::try_from(left(symbols)).unwrap_or(usize::MAX);
+    let callbacks = usize::try_from(left(symbols, &tables)).unwrap_or(usize::MAX);
+    let callbacks = callbacks.saturating_mul(ENTRY_HEAP) / CALLBACK_HEAP;
     read_tls(
         pe,
         bytes,
         &layout,
         &mut tables,
-        callbacks.saturating_mul(ENTRY_HEAP) / CALLBACK_HEAP,
+        callbacks.saturating_add(TLS_FLOOR),
     );
     tables
 }
@@ -1360,6 +1406,22 @@ pub(crate) fn refused(table: &str, reached: u64) -> String {
     )
 }
 
+/// Returns the summary's note on a delay-load table refused because the
+/// import table read before it took the symbols it needed.
+///
+/// # Arguments
+///
+/// * `table` - The table, as the note names it.
+/// * `reached` - The descriptors and entries counted when the walk stopped,
+///   one past what the import table left.
+pub(crate) fn starved(table: &str, reached: u64) -> String {
+    format!(
+        "{table} not read: its {reached}+ descriptors and entries pass the {} the import table left of the {}",
+        reached.saturating_sub(1),
+        shared_allowance()
+    )
+}
+
 /// Returns how a refusal note names the symbols a load may add from its
 /// tables ([`SYMBOL_BYTES`]).
 pub(crate) fn shared_allowance() -> String {
@@ -1414,7 +1476,7 @@ enum Slot {
 /// reading zero. The list is read slot by slot to a zero word, a slot past
 /// its section's file bytes, damage, or one past the limit: one slot per
 /// word of the file, at most [`TLS_CALLBACKS_MAX`], and no more than the
-/// tables left of the load's allowance. A first pass finds
+/// limit the caller gives. A first pass finds
 /// where it ends, allocating nothing; a second reads that many callbacks
 /// into a list of that length. A list damage ends keeps at most
 /// [`TLS_DAMAGED_KEPT`] callbacks; damage and a cut are named in
@@ -1426,7 +1488,8 @@ enum Slot {
 /// * `bytes` - The file goblin parsed.
 /// * `layout` - Where the image's sections lie in `bytes`.
 /// * `tables` - Where the index, the callbacks and the notes go.
-/// * `left` - Most callbacks the load's allowance leaves ([`SYMBOL_BYTES`]).
+/// * `left` - Most callbacks the load's allowance leaves ([`SYMBOL_BYTES`]),
+///   [`TLS_FLOOR`] included.
 fn read_tls(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
