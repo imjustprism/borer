@@ -52,6 +52,8 @@ mod indirect;
 mod lift;
 #[path = "hostile/names.rs"]
 mod names;
+#[path = "hostile/objects.rs"]
+mod objects;
 #[path = "hostile/pdb.rs"]
 mod pdb;
 #[path = "hostile/projects.rs"]

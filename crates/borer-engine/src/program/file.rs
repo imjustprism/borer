@@ -89,7 +89,10 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
 ///
 /// The object, with what the strict parse said when only the lenient one
 /// read the file. A file whose magic names no format is
-/// [`goblin::Object::Unknown`], however short.
+/// [`goblin::Object::Unknown`], however short, and so is a COFF object or a
+/// TE image, never parsed: borer reads nothing from either, and goblin
+/// copies each long section name of theirs from its offset to the next NUL
+/// or the end of the file, a copy of the file's rest per row.
 ///
 /// # Errors
 ///
@@ -113,6 +116,11 @@ pub(super) fn parse_object<'b>(
         };
         super::pe::give_back(&mut pe, bytes, loosened);
         return Ok((goblin::Object::PE(pe), why));
+    }
+    if let Some(Ok(goblin::Hint::COFF | goblin::Hint::TE)) =
+        bytes.first_chunk::<16>().map(goblin::peek_bytes)
+    {
+        return Ok((goblin::Object::Unknown(0), None));
     }
     let strict_err = match caught(|| goblin::Object::parse(bytes))? {
         Ok(obj) => return Ok((obj, None)),
