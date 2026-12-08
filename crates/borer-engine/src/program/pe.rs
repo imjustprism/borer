@@ -916,16 +916,11 @@ fn read_imports(
     tables: &mut PeTables,
     damage: &mut Damages,
 ) -> Option<u64> {
-    let (mut entries, mut modules) = (0, 0);
+    let mut entries = 0;
     if let Walked::Refused(n) = walk.walk(&mut |step| {
         entries += usize::from(matches!(step, Step::Entry(..)));
-        modules += usize::from(matches!(step, Step::Module(..)));
     }) {
         return Some(n);
-    }
-    match walk.kind {
-        Imports::Load => tables.modules.reserve_exact(modules),
-        Imports::Delay => {}
     }
     symbols.reserve_exact(entries);
     tables.marks.made_name.reserve_exact(entries);
