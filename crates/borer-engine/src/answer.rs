@@ -501,8 +501,8 @@ const ANSWERS: &[Answer] = &[
         Ok(render::names_export(q.p, q.a, q.o, tool(q.arg)?))
     })
     .checked(|a| tool(a).err()),
-    rows("addr", Argument, Code(Discover), &[], |q| {
-        crate::fileinfo::locate(q.p, Some(q.a), q.o, q.arg)
+    rows("addr", Argument, File, &[], |q| {
+        crate::fileinfo::locate(q.p, q.memo, q.o, q.arg)
     }),
     rows("shape", Argument, Code(Discover), &[Column("entry")], |q| {
         render::shape_siblings_tsv(q.p, q.a, q.o, entry(q, q.arg)?, SLOT_PAGE)

@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use crate::analysis::{after_prefix, hex_prefixed, image_miss, parse_addr, relative_va};
 use crate::hashing::{imphash, md5, paired, sha256, tlsh};
-use crate::program::Program;
+use crate::program::{Feature, Program};
 use crate::text::hex;
 
 /// Largest file [`hashes_line`] hashes: a summary of a bigger one stays
@@ -381,7 +381,9 @@ impl Place {
 /// # Arguments
 ///
 /// * `program` - The loaded file.
-/// * `analysis` - Its functions, when analyzed.
+/// * `analysis` - Its functions, when analyzed; `None` answers from the
+///   file alone, and says the functions are not yet analysed where the
+///   engine discovers the architecture's.
 /// * `overlay` - User names.
 /// * `what` - A virtual address, `rva:<n>` or `<module>+<n>` for one
 ///   relative to the image base, `off:<n>` for a file offset
@@ -437,16 +439,22 @@ pub fn locate(
         "section:  {}",
         program.declared_at(va).map_or("-", |s| s.name.as_str())
     );
-    if let Some(a) = analysis
-        && let Some(f) = a.function_at(va)
-    {
-        let _ = writeln!(
-            out,
-            "function: {}{} (entry {:#x})",
-            crate::analysis::name_of(a, overlay, f.entry),
-            f.offset_of(va),
-            f.entry
-        );
+    match analysis {
+        Some(a) => {
+            if let Some(f) = a.function_at(va) {
+                let _ = writeln!(
+                    out,
+                    "function: {}{} (entry {:#x})",
+                    crate::analysis::name_of(a, overlay, f.entry),
+                    f.offset_of(va),
+                    f.entry
+                );
+            }
+        }
+        None if program.refuses(Feature::Discover).is_none() => {
+            out.push_str("function: - (functions not yet analysed)\n");
+        }
+        None => {}
     }
     Ok(out)
 }
@@ -493,6 +501,30 @@ mod tests {
         assert_eq!(locate(&p, None, &o, "rva:0x1010").expect("an rva"), by_va);
         assert!(locate(&p, None, &o, "off:0x10").is_err());
         assert!(locate(&p, None, &o, "nowhere").is_err());
+    }
+
+    /// An address read with no analysis says its function is not yet
+    /// analysed, where the architecture's functions are discovered, and
+    /// names none where they are not.
+    ///
+    /// # Panics
+    ///
+    /// When an answer differs.
+    #[test]
+    fn an_address_without_an_analysis_says_its_function_is_not_known() {
+        let text = Section::mapped(".text", 0x1000, 0x400, 0x200, false, true);
+        let bytes = vec![0xc3; 0x600];
+        let code = Program::raw(bytes.clone(), Arch::X86_64, 0, None, vec![text.clone()]);
+        let none = Program::raw(bytes, Arch::Unknown, 0, None, vec![text]);
+        let o = Overlay::default();
+        assert_eq!(
+            locate(&code, None, &o, "0x1010").expect("a va"),
+            "va:       0x1010\nrva:      0x1010\noffset:   0x410\nsection:  .text\nfunction: - (functions not yet analysed)\n"
+        );
+        assert_eq!(
+            locate(&none, None, &o, "0x1010").expect("a va"),
+            "va:       0x1010\nrva:      0x1010\noffset:   0x410\nsection:  .text\n"
+        );
     }
 
     /// An address in a section the file holds no bytes for names that

@@ -221,11 +221,10 @@ pub(super) fn run(cmd: Extra, args: &[String], s: &Session) -> anyhow::Result<()
         }
         Extra::Diff => diff(args, s)?,
         Extra::Addr => {
-            let a = s.analysis(Feature::Discover)?;
             let what = arg(args, 2, "addr needs a virtual address, rva:<n> or off:<n>")?;
             print!(
                 "{}",
-                borer_engine::fileinfo::locate(&s.program, Some(&a), &s.overlay, what)
+                borer_engine::fileinfo::locate(&s.program, s.built().as_ref(), &s.overlay, what)
                     .map_err(anyhow::Error::msg)?
             );
         }
