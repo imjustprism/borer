@@ -178,3 +178,36 @@ fn a_moving_realloc_is_charged_both_blocks_and_one_in_place_the_new() {
         );
     }
 }
+
+/// A real `realloc` through [`Counting`] peaks at both blocks where its
+/// pointer moved and at the new block where it grew in place.
+///
+/// The system heap moves a 1 `MiB` block that grows to 2 `MiB` beside a
+/// second live one, and grows a 200,000-byte block by 8 bytes in place; on
+/// an allocator that decides otherwise each case checks the peak its own
+/// decision calls for, give or take 64 KiB the test harness's own threads
+/// may take or give back meanwhile. The counter charged a move the difference alone: 3
+/// `MiB` for the first.
+#[test]
+fn the_counter_charges_a_real_realloc_by_whether_it_moved() {
+    let _serial = serial();
+    let mib = 1 << 20;
+    for (old, new, beside, moved_peak, in_place_peak) in [
+        (mib, 2 * mib, mib, 4 * mib, 3 * mib),
+        (200_000, 200_008, 0, 400_008, 200_008),
+    ] {
+        let (moved, extra) = measured(|| {
+            let mut a: Vec<u8> = Vec::with_capacity(old);
+            let b: Vec<u8> = Vec::with_capacity(beside);
+            let before = a.as_ptr();
+            a.reserve_exact(new);
+            drop(b);
+            a.as_ptr() != before
+        });
+        let peak = if moved { moved_peak } else { in_place_peak };
+        assert!(
+            (peak - 65_536..peak + 65_536).contains(&extra),
+            "{old} to {new} bytes, moved {moved}: peak {extra}, not {peak}"
+        );
+    }
+}
