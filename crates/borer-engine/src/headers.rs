@@ -195,10 +195,12 @@ pub struct Headers {
     /// Whether [`Headers::tls_callbacks`] holds the whole list or only its
     /// first callbacks.
     pub tls_list: TlsList,
-    /// Whether an Authenticode certificate table is present (its signature
-    /// is not verified); `None` for a format that has no such table.
+    /// Whether the attribute certificate table's first record is PKCS#7
+    /// signed data inside the table, the one record Windows checks (its
+    /// signature is not verified); `None` for a format that has no such
+    /// table.
     pub signed: Option<bool>,
-    /// The PE's first Authenticode signature borer reads; `None` when
+    /// The signature in the certificate table's first record; `None` when
     /// unsigned or unread.
     pub signature: Option<crate::authenticode::Signature>,
     /// Mach-O `FairPlay` encryption: `Some(true)` when an
@@ -988,18 +990,21 @@ pub(crate) fn from_pe(
     h
 }
 
-/// Returns whether a PE's attribute certificate table holds a certificate
-/// and the first signature it reads ([`crate::authenticode::table`]).
+/// Returns whether a PE is signed as Windows reads it and the signature of
+/// its attribute certificate table's first record
+/// ([`crate::authenticode::table`]).
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed image, whose header states the table.
 /// * `bytes` - The whole file.
-/// * `notes` - Receives a warning when the table does not parse.
+/// * `notes` - Receives a warning when a table's first record is no
+///   signature.
 ///
 /// # Returns
 ///
-/// `(false, None)` for a file with no table or one that does not parse.
+/// `(false, None)` for a file with no table or one whose first record is
+/// no PKCS#7 signed data inside it.
 fn certificates(
     pe: &PE<'_>,
     bytes: &[u8],
@@ -1009,15 +1014,20 @@ fn certificates(
         .header
         .optional_header
         .and_then(|o| o.data_directories.get_certificate_table().copied());
-    table.map_or((false, None), |t| {
-        crate::authenticode::table(bytes, t.virtual_address, t.size).unwrap_or_else(|| {
-            notes.push(
-                "the attribute certificate table does not parse: the file is read as unsigned"
-                    .to_owned(),
-            );
-            (false, None)
-        })
-    })
+    let why = match table.map(|t| crate::authenticode::table(bytes, t.virtual_address, t.size)) {
+        None => return (false, None),
+        Some(crate::authenticode::Table::Signed(signature)) => return (true, signature),
+        Some(crate::authenticode::Table::OutOfBounds) => {
+            "runs past the table or the file".to_owned()
+        }
+        Some(crate::authenticode::Table::OtherType(kind)) => {
+            format!("is of type {kind}, not PKCS#7 signed data")
+        }
+    };
+    notes.push(format!(
+        "the attribute certificate table's first record {why}: the file is read as unsigned"
+    ));
+    (false, None)
 }
 
 /// The `VS_VERSIONINFO` string fields a summary shows, in its order.
