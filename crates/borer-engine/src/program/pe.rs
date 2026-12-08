@@ -1110,7 +1110,10 @@ fn read_exports(
             SymbolKind::Export
         },
     };
-    let mut named = vec![false; usize::try_from(functions).unwrap_or(0)];
+    let words = layout
+        .map(field(28))
+        .map_or(0, |m| bytes.len().saturating_sub(m.off) / 4);
+    let mut named = vec![false; usize::try_from(functions).unwrap_or(0).min(words)];
     for o in (0usize..).map_while(&ordinal) {
         if let Some(seen) = usize::try_from(o).ok().and_then(|i| named.get_mut(i)) {
             *seen = true;

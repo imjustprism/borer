@@ -1914,6 +1914,27 @@ fn exports_then_delay(exports: usize, delay: usize) -> Vec<u8> {
     b
 }
 
+/// An export directory stating 65,536 functions whose address table maps
+/// four words before the end of the file loads within the heap bar, those
+/// four read as exports.
+///
+/// The loader marked which functions a name reaches in a list of the count
+/// the directory states, 65,536 bytes for a file of 5,632.
+#[test]
+fn an_export_count_past_the_file_marks_only_the_words_it_holds() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x1000];
+    put32(&mut rdata, 20, 0x1_0000);
+    put32(&mut rdata, 28, RDATA + 0xff0);
+    for k in 0..4 {
+        put32(&mut rdata, 0xff0 + 4 * k, 0x1000);
+    }
+    let b = pe32(&with_rdata(rdata), &[(EXPORT_DIR, RDATA, 40)]);
+    assert_eq!(b.len(), 5_632);
+    let p = within_the_heap_bar(b);
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 4);
+}
+
 /// The 200 exports read leave the delay-load table 81 of the 281 symbols
 /// its file allows, and its 200 entries are refused.
 #[test]
