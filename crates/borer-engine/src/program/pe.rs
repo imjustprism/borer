@@ -194,8 +194,8 @@ impl Loosened {
     /// still holds the changed bytes.
     ///
     /// Only an entry hidden although it overlaps the headers it describes
-    /// ([`Entry::entangled`]) lies in bytes a section maps, where those
-    /// readers can land; then the file is copied once and given its own
+    /// ([`Entry::tangle`]) lies in bytes a section maps or the section
+    /// table, where those readers can land; then the file is copied once and given its own
     /// bytes back. Otherwise every byte they read is the file's own, and
     /// `bytes` is borrowed.
     ///
@@ -203,7 +203,7 @@ impl Loosened {
     ///
     /// * `bytes` - The whole file, as the parse holds it.
     fn original<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-        if !self.hidden().any(|h| h.entangled) {
+        if !self.hidden().any(|h| h.tangle.is_tangled()) {
             return Cow::Borrowed(bytes);
         }
         let mut own = bytes.to_vec();
@@ -1336,7 +1336,7 @@ pub(super) fn pe_symbols(
     }
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(damage.line());
-    for h in hidden.hidden().filter(|h| h.entangled) {
+    for h in hidden.hidden().filter(|h| h.tangle == Tangle::Mapped) {
         tables.notes.push(format!(
             "the {} entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off",
             h.noun
@@ -1691,9 +1691,9 @@ struct Entry {
     at: usize,
     /// What the entry holds in the file.
     saved: [u8; DIRECTORY_ENTRY],
-    /// Whether the entry overlaps the headers it describes
-    /// ([`entangled`]), so that zeroing it changes what they state.
-    entangled: bool,
+    /// How the entry overlaps the headers it describes ([`entangled`]),
+    /// so that zeroing it changes what they state.
+    tangle: Tangle,
     /// Whether it is zeroed for the parse.
     fate: Fate,
 }
@@ -1744,16 +1744,16 @@ fn disarm(bytes: &[u8]) -> [Option<Entry>; HIDDEN.len()] {
                 noun,
                 at,
                 saved,
-                entangled: entangled(bytes, at),
+                tangle: entangled(bytes, at),
                 fate: Fate::Hidden,
             })
         });
     }
-    let cheap = entries.iter().flatten().any(|h| h.entangled)
+    let cheap = entries.iter().flatten().any(|h| h.tangle.is_tangled())
         && bytes.len() <= ENTANGLED_LEN_MAX
         && walk_cost(bytes) <= WALK_MAX;
     for h in entries.iter_mut().flatten() {
-        if cheap && h.entangled && h.slot != EXPORT_SLOT {
+        if cheap && h.tangle.is_tangled() && h.slot != EXPORT_SLOT {
             h.fate = Fate::Kept;
         }
     }
@@ -1835,16 +1835,16 @@ fn raw_rows(bytes: &[u8]) -> impl Iterator<Item = RawRow> + '_ {
     })
 }
 
-/// Tells whether the data directory entry at file offset `at` overlaps the
+/// Tells how the data directory entry at file offset `at` overlaps the
 /// headers it describes.
 ///
-/// It does when it reaches the section table, or when a section with file
-/// bytes covers it: when it meets `[PointerToRawData & !0x1FF,
+/// It does when a section with file bytes covers it, when it meets `[PointerToRawData & !0x1FF,
 /// PointerToRawData + SizeOfRawData + 0x1000)`. The parser maps a section's
 /// addresses from its `PointerToRawData` as stated, over a read size it
 /// rounds up to at most [`PAGE`] past `SizeOfRawData`, and borer's
 /// [`Layout::map`] reads no further, so that range holds every byte either
-/// reads through the row; it starts a [`SECTOR`] lower than need be.
+/// reads through the row; it starts a [`SECTOR`] lower than need be. It
+/// does too when it reaches the section table.
 ///
 /// # Arguments
 ///
@@ -1853,17 +1853,47 @@ fn raw_rows(bytes: &[u8]) -> impl Iterator<Item = RawRow> + '_ {
 ///
 /// # Returns
 ///
-/// `false` for every file a linker writes: its headers lie before its
-/// sections' bytes.
-fn entangled(bytes: &[u8], at: usize) -> bool {
+/// [`Tangle::Free`] for every file a linker writes: its headers lie before
+/// its sections' bytes.
+fn entangled(bytes: &[u8], at: usize) -> Tangle {
     let start = from_usize(at);
     let end = start.saturating_add(from_usize(DIRECTORY_ENTRY));
-    section_table(bytes).is_some_and(|t| end > from_usize(t))
-        || raw_rows(bytes).any(|r| {
-            let first = u64::from(r.off) & !(SECTOR - 1);
-            let past = u64::from(r.off) + u64::from(r.raw) + PAGE;
-            r.raw > 0 && first < end && start < past
-        })
+    if raw_rows(bytes).any(|r| {
+        let first = u64::from(r.off) & !(SECTOR - 1);
+        let past = u64::from(r.off) + u64::from(r.raw) + PAGE;
+        r.raw > 0 && first < end && start < past
+    }) {
+        Tangle::Mapped
+    } else if section_table(bytes).is_some_and(|t| end > from_usize(t)) {
+        Tangle::Rows
+    } else {
+        Tangle::Free
+    }
+}
+
+/// How a data directory entry overlaps the headers it describes
+/// ([`entangled`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tangle {
+    /// It overlaps none of them.
+    Free,
+    /// It reaches the section table, and no section's bytes cover it: the
+    /// rows parsed over it get its bytes back and the tables read through
+    /// them are read again ([`give_back`]).
+    Rows,
+    /// A section's bytes cover it, so a reader of that section reads the
+    /// zeroes it is hidden by.
+    Mapped,
+}
+
+impl Tangle {
+    /// Tells whether the entry overlaps the headers it describes at all.
+    fn is_tangled(self) -> bool {
+        match self {
+            Self::Free => false,
+            Self::Rows | Self::Mapped => true,
+        }
+    }
 }
 
 /// Bytes the parser rounds a section's file offset down to.
@@ -1907,22 +1937,31 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 /// `NumberOfRvaAndSizes` long whatever `SizeOfOptionalHeader` states, and
 /// the section table from where that size ends, so a short optional header
 /// puts an entry inside the section table: each row parsed over it gets its
-/// own bytes back.
+/// own bytes back, and the tables read through those rows are read again
+/// ([`reread`]).
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed image.
 /// * `bytes` - The file goblin parsed.
 /// * `l` - What [`loosen_pe`] changed.
-pub(super) fn give_back(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], l: &Loosened) {
+/// * `opts` - The options of the parse that succeeded.
+pub(super) fn give_back<'b>(
+    pe: &mut goblin::pe::PE<'b>,
+    bytes: &'b [u8],
+    l: &Loosened,
+    opts: &goblin::pe::options::ParseOptions,
+) {
     pe.tls_data = None;
     let table = section_table(bytes);
+    let mut rows = false;
     for h in l.entries.iter().flatten() {
         for (k, &b) in h.saved.iter().enumerate() {
             if let Some(rel) = table.and_then(|t| h.at.checked_add(k)?.checked_sub(t))
                 && let Some(row) = pe.sections.get_mut(rel / SECTION_ROW)
             {
                 put_row_byte(row, rel % SECTION_ROW, b);
+                rows = true;
             }
         }
         let (Some(virtual_address), Some(size)) = (u32_le(&h.saved, 0), u32_le(&h.saved, 4)) else {
@@ -1940,6 +1979,57 @@ pub(super) fn give_back(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], l: &Loosened)
             ));
         }
     }
+    if rows {
+        reread(pe, bytes, opts);
+    }
+}
+
+/// Reads again the tables borer uses that the parser read through rows
+/// [`give_back`] changed.
+///
+/// They are the debug directory, the load configuration and the exception
+/// table. Each is read as the parse read it, at the same bounded cost; one that
+/// fails to read now is dropped, as a permissive parse drops it.
+///
+/// # Arguments
+///
+/// * `pe` - The parsed image, its rows given back.
+/// * `bytes` - The file goblin parsed.
+/// * `opts` - The options of the parse that succeeded.
+fn reread<'b>(
+    pe: &mut goblin::pe::PE<'b>,
+    bytes: &'b [u8],
+    opts: &goblin::pe::options::ParseOptions,
+) {
+    use goblin::pe::{
+        debug::DebugData, exception::ExceptionData, header, load_config::LoadConfigData,
+    };
+    let Some(o) = pe.header.optional_header else {
+        return;
+    };
+    let (dirs, align, rows) = (
+        &o.data_directories,
+        o.windows_fields.file_alignment,
+        &pe.sections,
+    );
+    pe.debug_data = dirs.get_debug_table().and_then(|&d| {
+        caught(|| DebugData::parse_with_opts(bytes, d, rows, align, opts))
+            .ok()?
+            .ok()
+    });
+    pe.load_config_data = dirs.get_load_config_table().and_then(|&d| {
+        caught(|| LoadConfigData::parse_with_opts(bytes, d, rows, align, opts, pe.is_64))
+            .ok()?
+            .ok()
+    });
+    let parse = match pe.header.coff_header.machine {
+        header::COFF_MACHINE_X86_64 => ExceptionData::parse_with_opts,
+        header::COFF_MACHINE_ARM64 => ExceptionData::parse_arm64_with_opts,
+        _ => return,
+    };
+    pe.exception_data = dirs
+        .get_exception_table()
+        .and_then(|&d| caught(|| parse(bytes, d, rows, align, opts)).ok()?.ok());
 }
 
 /// Sets the byte `at` bytes into the section table row `row` was parsed from.

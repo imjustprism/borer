@@ -652,16 +652,15 @@ fn reads_as_the_file_states_it(slot: usize, overlay: usize) {
 const HIDDEN: &str = "the export entry was hidden from the header parse although it overlaps the headers it describes: answers read through it may be off";
 
 /// An export entry over a row's address, in a header whose data directories
-/// run on through the section table, is hidden from the parser all the same
-/// and the hiding named.
+/// run on through the section table, leaves the load configuration found.
 ///
 /// The row's name ends in the directory count, sixteen; the load
-/// configuration in `.text` names a handler table. Zeroed for the parse, the
-/// row maps `.text` at the image base and the configuration is not found,
-/// which the warning says may happen: the parser would otherwise reserve the
-/// export tables the entry names at the counts their directory states.
+/// configuration in `.text` names a handler table, so the image is
+/// `safeseh`. Zeroed for the parse, the row mapped `.text` at the image base
+/// and the configuration was not found, and a warning said answers may be
+/// off; the row given back, the configuration is read again through it.
 #[test]
-fn an_export_entry_over_a_rows_address_is_hidden_and_named() {
+fn an_export_entry_over_a_rows_address_leaves_the_load_configuration_found() {
     let _serial = serial();
     let mut b = short_optional_header(".rw\0\u{10}", 0x58);
     let opt = PE_AT + 24;
@@ -672,11 +671,11 @@ fn an_export_entry_over_a_rows_address_is_hidden_and_named() {
     put32(&mut b, text_at + 0x40, 0x40_1180);
     put32(&mut b, text_at + 0x44, 1);
     let p = load(b);
-    assert!(
-        p.headers.lenient.iter().any(|w| w == HIDDEN),
-        "{:?}",
-        p.headers.lenient
-    );
+    let summary = p.summary();
+    let words: Vec<&str> = summary.split_whitespace().collect();
+    assert!(words.contains(&"safeseh"), "{summary}");
+    assert!(!words.contains(&"no-safeseh"), "{summary}");
+    assert!(!p.headers.lenient.iter().any(|w| w == HIDDEN));
 }
 
 /// A TLS callback list read through a section over the headers, at the
@@ -874,14 +873,15 @@ fn int3_run() -> Vec<u8> {
 }
 
 /// Loads `b` and checks that its first section is `.rw` where its row maps
-/// it, 64 KiB at `0x401000`, and that `warning` is among its warnings.
+/// it, 64 KiB at `0x401000`, and that `warning` is not among its warnings:
+/// the row given back, nothing read through it is off.
 fn gives_the_row_back(b: Vec<u8>, warning: &str) {
     let p = load(b);
     assert_eq!(p.sections[0].name, ".rw");
     assert_eq!(p.sections[0].va.0, 0x40_1000);
     assert_eq!(p.sections[0].vsize, 0x1_0000);
     assert!(
-        p.headers.lenient.iter().any(|w| w == warning),
+        !p.headers.lenient.iter().any(|w| w == warning),
         "{:?}",
         p.headers.lenient
     );
@@ -1487,7 +1487,7 @@ fn a_row_patch_over_a_hidden_tls_entry_is_undone_first() {
     assert!(p.bytes == original, "the file was not put back");
     assert_eq!(p.headers.checksum, Some((0, 0x1_a787)));
     assert!(
-        p.headers.lenient.iter().any(|w| w == TLS_HIDDEN),
+        !p.headers.lenient.iter().any(|w| w == TLS_HIDDEN),
         "{:?}",
         p.headers.lenient
     );
