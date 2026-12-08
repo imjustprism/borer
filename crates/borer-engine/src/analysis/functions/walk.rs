@@ -2057,7 +2057,7 @@ pub(super) fn walk_function(
                     if ends_here || known {
                         terminated = true;
                         ended.push(addr);
-                        if !ends_here && unwind_nop(cursors, next) {
+                        if !ends_here && unwind_nop(cursors, entry, next) {
                             after_noreturn.push(next);
                         }
                     } else {
@@ -2076,7 +2076,7 @@ pub(super) fn walk_function(
                     {
                         terminated = true;
                         ended.push(addr);
-                        if unwind_nop(cursors, next) {
+                        if unwind_nop(cursors, entry, next) {
                             after_noreturn.push(next);
                         }
                     } else if reloc_sites.is_some_and(|s| s.contains(next)) {

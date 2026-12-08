@@ -36,7 +36,7 @@ use crate::isa::x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
 use crate::num::from_usize;
-use crate::program::Program;
+use crate::program::{BinaryFormat, Program};
 
 mod frame;
 mod guess;
@@ -1269,21 +1269,43 @@ fn handler_lands_near(cursors: &mut Cursors<'_>, root: u64, entry: u64) -> Optio
     None
 }
 
-/// Tells whether `va`, after a call that does not return, holds an x64 `nop`.
+/// Tells whether `va`, after a call that does not return, holds a `nop`
+/// the function owns.
 ///
-/// MSVC puts one there when the call would end the function: the return
-/// address the unwinder looks up then still lies inside the function, and
-/// the byte is the function's.
+/// Microsoft x64 code puts one there when the call would end the function:
+/// the return address the unwinder looks up then still lies inside it, and
+/// `.pdata` covers the byte. Go does the same on every system. On ELF the
+/// function's own extent (symbol size, FDE) decides, then the Go table; on
+/// Mach-O, whose extents run start to start, only the Go table. Elsewhere
+/// the `nop` is the linker's padding.
 ///
 /// # Arguments
 ///
 /// * `cursors` - Decode cursors over the image.
+/// * `entry` - The entry of the function the call is in.
 /// * `va` - The address after the call.
-fn unwind_nop(cursors: &mut Cursors<'_>, va: u64) -> bool {
-    cursors.bitness == 64
-        && cursors
-            .decode(va)
-            .is_some_and(|i| i.mnemonic() == Mnemonic::Nop && i.len() == 1)
+fn unwind_nop(cursors: &mut Cursors<'_>, entry: u64, va: u64) -> bool {
+    let program = cursors.program;
+    let go = || program.go.as_ref().is_some_and(|g| g.lists(entry));
+    let owns = match program.format {
+        BinaryFormat::Elf => {
+            let ranges = &program.function_ranges;
+            let from = ranges.get(ranges.partition_point(|r| r.0 < entry)..);
+            let from = from.unwrap_or_default();
+            let own = from.get(..from.partition_point(|r| r.0 == entry));
+            match own.unwrap_or_default() {
+                [] => go(),
+                own => own.iter().any(|r| va < r.1),
+            }
+        }
+        BinaryFormat::MachO => go(),
+        BinaryFormat::Pe | BinaryFormat::Raw | BinaryFormat::Archive => {
+            crate::analysis::runtime::microsoft(program.arch, program.format)
+        }
+    };
+    owns && cursors
+        .decode(va)
+        .is_some_and(|i| i.mnemonic() == Mnemonic::Nop && i.len() == 1)
 }
 
 /// Whether `instr` is `lea r, [r]`, the multi-byte nop an assembler pads
@@ -1461,7 +1483,7 @@ fn calls_noreturn(program: &Program, analysis: &Analysis, bitness: u32, b: &Basi
     };
     near_target(&call).is_some_and(|t| analysis.noreturn.contains(&t))
         || helpers::calls_named(program, analysis, bitness, &call, is_noreturn_name)
-        || (program.format == crate::program::BinaryFormat::Elf
+        || (program.format == BinaryFormat::Elf
             && helpers::calls_import(program, bitness, &call, exits_on_status_name)
             && helpers::sets_nonzero_status(program, bitness, &instrs, |_| false))
 }
@@ -1521,7 +1543,7 @@ fn near_target(instr: &Instruction) -> Option<u64> {
 fn catch_continuations(program: &Program, functions: &[Function]) -> FxHashMap<u64, Vec<u64>> {
     let mut out: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
     let ranges = &program.function_ranges;
-    if !(program.is_64 && program.format == crate::program::BinaryFormat::Pe) || ranges.is_empty() {
+    if !(program.is_64 && program.format == BinaryFormat::Pe) || ranges.is_empty() {
         return out;
     }
     let catches: FxHashSet<u64> = crate::unwind::funclets(program)

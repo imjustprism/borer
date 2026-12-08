@@ -659,26 +659,49 @@ fn call_to_noreturn_import_ends_the_function() {
 /// caller's walk past the call printed `goto *0x1e60;` after it.
 #[test]
 fn a_function_whose_body_never_returns_ends_its_callers() {
+    let p = exit_stub_program(
+        Arch::X86_64,
+        &[
+            (0x40, &[0x48, 0x85, 0xff]),             // ASM: test rdi,rdi
+            (0x43, &[0x74, 0x01]),                   // ASM: je 0x1046
+            (0x45, &[0xc3]),                         // ASM: ret
+            (0x46, &[0xe8, 0xc5, 0xff, 0xff, 0xff]), // ASM: call 0x1010
+            (0x4b, &[0x31, 0xc0]),                   // ASM: xor eax,eax
+            (0x4d, &[0xc3]),                         // ASM: ret
+        ],
+        BinaryFormat::Elf,
+    );
+    let a = Analysis::compute(&p);
+    let caller = a.function(0x1040).unwrap();
+    assert_eq!(
+        caller.end, 0x104b,
+        "the caller ran past the call: {caller:?}"
+    );
+}
+
+/// Returns an image whose `0x1010` calls `exit` through its PLT stub at
+/// `0x1000`, with `caller` laid out from `0x1040`, the entry point.
+///
+/// # Arguments
+///
+/// * `arch` - The machine the image claims.
+/// * `caller` - The caller's bytes, each at its offset from `0x1000`.
+/// * `format` - The container format the image claims.
+fn exit_stub_program(arch: Arch, caller: &[(usize, &[u8])], format: BinaryFormat) -> Program {
     let mut bytes = vec![0xccu8; 0x2000];
-    let code: &[(usize, &[u8])] = &[
+    let stub: &[(usize, &[u8])] = &[
         (0x0, &[0xf3, 0x0f, 0x1e, 0xfa]),                   // ASM: endbr64
         (0x4, &[0xf2, 0xff, 0x25, 0xf5, 0x0f, 0x00, 0x00]), // ASM: bnd jmp [rip+0xff5]
         (0x10, &[0xbf, 0x01, 0x00, 0x00, 0x00]),            // ASM: mov edi,1
         (0x15, &[0xe8, 0xe6, 0xff, 0xff, 0xff]),            // ASM: call 0x1000
-        (0x40, &[0x48, 0x85, 0xff]),                        // ASM: test rdi,rdi
-        (0x43, &[0x74, 0x01]),                              // ASM: je 0x1046
-        (0x45, &[0xc3]),                                    // ASM: ret
-        (0x46, &[0xe8, 0xc5, 0xff, 0xff, 0xff]),            // ASM: call 0x1010
-        (0x4b, &[0x31, 0xc0]),                              // ASM: xor eax,eax
-        (0x4d, &[0xc3]),                                    // ASM: ret
     ];
-    for (at, b) in code {
+    for (at, b) in stub.iter().chain(caller) {
         bytes[*at..*at + b.len()].copy_from_slice(b);
     }
     bytes[0x1000..0x1008].fill(0);
     let mut p = Program::raw(
         bytes,
-        Arch::X86_64,
+        arch,
         0,
         Some(0x1040),
         vec![
@@ -686,18 +709,107 @@ fn a_function_whose_body_never_returns_ends_its_callers() {
             Section::mapped(".got", 0x2000, 0x1000, 0x1000, false, false),
         ],
     );
-    p.format = BinaryFormat::Elf;
+    p.format = format;
     p.symbols.push(Symbol {
         name: "exit".to_owned(),
         addr: 0x2000,
         kind: SymbolKind::Import,
     });
-    let a = Analysis::compute(&p);
-    let caller = a.function(0x1040).unwrap();
-    assert_eq!(
-        caller.end, 0x104b,
-        "the caller ran past the call: {caller:?}"
+    p
+}
+
+/// A caller ending in `call 0x1010; nop`, the next function right after.
+const CALL_NOP: &[(usize, &[u8])] = &[
+    (0x40, &[0xe8, 0xcb, 0xff, 0xff, 0xff]), // ASM: call 0x1010
+    (0x45, &[0x90]),                         // ASM: nop
+    (0x46, &[0x31, 0xc0]),                   // ASM: xor eax,eax
+    (0x48, &[0xc3]),                         // ASM: ret
+];
+
+/// A caller ending in `call [rip+0xfba]` through `exit`'s slot, then `nop`.
+const SLOT_NOP: &[(usize, &[u8])] = &[
+    (0x40, &[0xff, 0x15, 0xba, 0x0f, 0x00, 0x00]), // ASM: call [rip+0xfba]
+    (0x46, &[0x90]),                               // ASM: nop
+    (0x47, &[0x31, 0xc0]),                         // ASM: xor eax,eax
+    (0x49, &[0xc3]),                               // ASM: ret
+];
+
+/// Returns where the function at `0x1040` of `p` ends.
+///
+/// # Arguments
+///
+/// * `p` - The image.
+fn caller_end(p: &Program) -> Option<u64> {
+    Analysis::compute(p).function(0x1040).map(|f| f.end)
+}
+
+/// An ELF function ending in a no-return call ends at the call: the `nop`
+/// after it is the linker's padding before the next function.
+///
+/// GCC's `write_crypt_string` in lpass ended one byte past DWARF's
+/// `high_pc`, on the `90` before the next function.
+#[test]
+fn an_elf_nop_after_a_noreturn_call_is_padding() {
+    let p = exit_stub_program(Arch::X86_64, CALL_NOP, BinaryFormat::Elf);
+    assert_eq!(caller_end(&p), Some(0x1045));
+}
+
+/// The `nop` after an ELF `-fno-plt` call through `exit`'s slot is
+/// padding too.
+#[test]
+fn an_elf_nop_after_a_noreturn_slot_call_is_padding() {
+    let p = exit_stub_program(Arch::X86_64, SLOT_NOP, BinaryFormat::Elf);
+    assert_eq!(caller_end(&p), Some(0x1046));
+}
+
+/// An ELF function whose symbol size ends at the call leaves the `nop`
+/// out, as GCC and clang size it.
+#[test]
+fn an_elf_nop_past_the_symbol_size_is_padding() {
+    let mut p = exit_stub_program(Arch::X86_64, CALL_NOP, BinaryFormat::Elf);
+    p.function_ranges = vec![(0x1040, 0x1045)];
+    assert_eq!(caller_end(&p), Some(0x1045));
+}
+
+/// An ELF function whose symbol size covers the `nop` keeps it, as Go
+/// sizes the `nop` it puts after a final call that never returns.
+#[test]
+fn an_elf_nop_inside_the_symbol_size_is_the_functions() {
+    let mut p = exit_stub_program(Arch::X86_64, CALL_NOP, BinaryFormat::Elf);
+    p.function_ranges = vec![(0x1040, 0x1046)];
+    assert_eq!(caller_end(&p), Some(0x1046));
+}
+
+/// A PE x64 function ending in a no-return call keeps the `nop` after it,
+/// which MSVC puts there so the return address stays inside the function.
+#[test]
+fn a_pe_nop_after_a_noreturn_call_is_the_functions() {
+    let p = exit_stub_program(Arch::X86_64, CALL_NOP, BinaryFormat::Pe);
+    assert_eq!(caller_end(&p), Some(0x1046));
+}
+
+/// Raw x64 code, read as Microsoft x64 elsewhere, keeps the `nop` too.
+#[test]
+fn a_raw_x64_nop_after_a_noreturn_call_is_the_functions() {
+    let p = exit_stub_program(Arch::X86_64, CALL_NOP, BinaryFormat::Raw);
+    assert_eq!(caller_end(&p), Some(0x1046));
+}
+
+/// A 32-bit PE has no unwind convention, so its `nop` after a call
+/// through `exit`'s slot is padding.
+#[test]
+fn a_32_bit_pe_nop_after_a_noreturn_call_is_padding() {
+    let p = exit_stub_program(
+        Arch::X86,
+        &[
+            (0x40, &[0xff, 0x15, 0x00, 0x20, 0x00, 0x00]), // ASM: call [0x2000]
+            (0x46, &[0x90]),                               // ASM: nop
+            (0x47, &[0x31, 0xc0]),                         // ASM: xor eax,eax
+            (0x49, &[0xc3]),                               // ASM: ret
+        ],
+        BinaryFormat::Pe,
     );
+    assert_eq!(caller_end(&p), Some(0x1046));
 }
 
 /// A row folding the functions that run the same code names them, so each
