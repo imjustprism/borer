@@ -249,7 +249,7 @@ fn descriptor(b: &mut [u8], at: usize, lookup: u32, name: u32, iat: u32) {
 /// An import table that names more entries than the file holds is refused.
 ///
 /// Eight descriptors sharing one lookup table claim four times the words
-/// of the file, past the 277 symbols its 5,632 bytes allow beside its two
+/// of the file, past the 276 symbols its 5,632 bytes allow beside its two
 /// section rows, and none of them becomes an import.
 #[test]
 fn an_import_table_past_what_fits_is_refused() {
@@ -278,7 +278,7 @@ fn an_import_table_past_what_fits_is_refused() {
     );
     assert_eq!(bytes.len(), 5_632);
     let p = load(bytes);
-    assert_eq!(p.headers.implausible_imports, Some(278));
+    assert_eq!(p.headers.implausible_imports, Some(277));
     assert!(
         !p.symbols.iter().any(|s| s.kind == SymbolKind::Import),
         "an import came out of a refused table"

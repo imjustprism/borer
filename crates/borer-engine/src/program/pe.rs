@@ -37,13 +37,11 @@ use crate::num::{from_usize, u16_le, u32_le, word_le};
 pub(super) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>) {
     let (writes, notes) = loosening(bytes);
     let entries = disarm(bytes);
-    let patches = writes
-        .iter()
-        .filter_map(|&(at, _)| {
-            let saved = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
-            Some(Patch { at, saved })
-        })
-        .collect();
+    let mut patches = Vec::with_capacity(writes.len());
+    patches.extend(writes.iter().filter_map(|&(at, _)| {
+        let saved = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(Patch { at, saved })
+    }));
     for (at, value) in writes {
         if let Some(slot) = bytes.get_mut(at..at.saturating_add(4)) {
             slot.copy_from_slice(&value);
@@ -107,12 +105,11 @@ fn loosening(bytes: &[u8]) -> (Vec<(usize, [u8; 4])>, Vec<String>) {
     }
     let count = usize::from(u16_le(bytes, pe + 6).unwrap_or(0));
     let rows = count.min(bytes.len().saturating_sub(table) / SECTION_ROW);
-    for i in 0..rows {
-        let row_at = table + i * SECTION_ROW;
-        if bytes.get(row_at) == Some(&b'/') && row_at + 4 <= bytes.len() {
-            writes.push((row_at, [0; 4]));
-        }
-    }
+    let named = (0..rows)
+        .map(|i| table + i * SECTION_ROW)
+        .filter(|&row_at| bytes.get(row_at) == Some(&b'/') && row_at + 4 <= bytes.len());
+    writes.reserve_exact(named.clone().count());
+    writes.extend(named.map(|row_at| (row_at, [0; 4])));
     (writes, notes)
 }
 
@@ -261,7 +258,7 @@ const IMPORTS_MAX: u64 = 1 << 16;
 /// file byte ([`Names`](crate::text::Names)), an ordinal's new name among
 /// them ([`name_imports`]). Beside its name an entry costs the load at most
 /// [`ENTRY_HEAP`] bytes of heap at once. One symbol per 20 file bytes keeps
-/// a load to 2 + 109 / 20, about 7.5 bytes of heap per file byte, under the
+/// a load to 2 + 117 / 20, about 7.85 bytes of heap per file byte, under the
 /// bar of 8; the copy of the file the readers take when an entry hidden
 /// from the parse overlaps the headers ([`Loosened::original`]), one byte
 /// per file byte, the section rows ([`ROW_HEAP`] each), each import
@@ -273,10 +270,11 @@ const SYMBOL_BYTES: usize = 20;
 /// Most heap bytes one table entry costs a load at once beside its name.
 ///
 /// That is its [`Symbol`], reserved for its table, held twice while the next table's
-/// reservation moves the vector, two marks ([`ImportMarks`]) and a
-/// `<name N>` placeholder; an [`ImportName`] comes only once the moves are
+/// reservation moves the vector, two marks ([`ImportMarks`]), a
+/// `<name N>` placeholder and, for a delay-load import, its slot in
+/// `PeTables::delay_slots`; an [`ImportName`] comes only once the moves are
 /// over.
-const ENTRY_HEAP: usize = 109;
+const ENTRY_HEAP: usize = 117;
 
 /// Heap bytes one TLS callback costs: its address in the list
 /// [`read_tls`] keeps.
@@ -288,18 +286,21 @@ const CALLBACK_HEAP: usize = 8;
 /// The loader calls them before the entry point, so tables that spent the
 /// allowance must not hide them; real images register a handful. Each takes
 /// a word of the file, four bytes at least, so they cost at most two heap
-/// bytes per file byte of the words they take, and 256 bytes fit the half a
-/// byte per file byte the allowance leaves under the bar in any file of 512
-/// bytes or more.
+/// bytes per file byte of the words they take, and 256 bytes fit the 0.15
+/// bytes per file byte the allowance leaves under the bar ([`SYMBOL_BYTES`])
+/// in any file of 1,707 bytes or more.
 const TLS_FLOOR: usize = 32;
 
-/// Most heap bytes one section row costs a load beside its name.
+/// Most heap bytes one section row costs a load at once beside its name.
 ///
-/// That is goblin's row (64), borer's [`Section`](super::Section), reserved
-/// at the row count (72), and the rows the section indexes keep and build
-/// ([`super::Program::index_sections`]): a load of 32,256 rows that each
-/// span an address held 245 bytes a row.
-const ROW_HEAP: usize = 256;
+/// That is goblin's row, borer's [`Section`](super::Section), reserved at
+/// the row count, the patch of a row whose name [`loosen_pe`] hides, and
+/// what the section index holds while it is built
+/// ([`super::INDEX_HEAP`]).
+const ROW_HEAP: usize = size_of::<goblin::pe::section_table::SectionTable>()
+    + size_of::<super::Section>()
+    + size_of::<Patch>()
+    + super::INDEX_HEAP;
 
 /// Most entries an export table may name before it is refused.
 ///

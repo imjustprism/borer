@@ -128,13 +128,13 @@ fn section_rows_spend_the_allowance() {
 /// starved and say why.
 ///
 /// The 281 exports the file allowed spent the allowance and the callback
-/// was not read; 277 now spend it, beside the two section rows. The
+/// was not read; 276 now spend it, beside the two section rows. The
 /// exports were read before the delay-load table, which was called
 /// implausible.
 #[test]
 fn tables_that_spend_the_allowance_leave_the_tls_callbacks_and_say_why() {
     let _serial = serial();
-    for (exports, read) in [(281, 0), (277, 277)] {
+    for (exports, read) in [(281, 0), (276, 276)] {
         let mut b = exports_then_delay(exports, 0);
         let (rdata, opt) = (0x600, PE_AT + 24);
         put32(&mut b, opt + 96 + 9 * 8, RDATA + 0xc00);
@@ -145,13 +145,46 @@ fn tables_that_spend_the_allowance_leave_the_tls_callbacks_and_say_why() {
         assert_eq!(of_kind(&p, SymbolKind::Export).len(), read);
         assert_eq!(p.headers.tls_callbacks, [0x40_1000]);
     }
-    let p = load(exports_then_delay(277, 2));
+    let p = load(exports_then_delay(276, 2));
     assert_eq!(p.headers.delay_imports.len(), 2);
     assert_eq!(
         p.headers.implausible_exports,
         Some(ExportsUnread::Starved {
-            wanted: 277,
-            left: 275
+            wanted: 276,
+            left: 274
         })
     );
+}
+
+/// A PE32 of 2^14 + 1 section rows, each spanning one address and the last
+/// spanning them all, loads within the heap bar.
+///
+/// The section index grew its spans and rows by doubling and the allowance
+/// charged a row 256 bytes, a probe's number: 6,324,607 bytes held for a
+/// file of 655,872, 4,883,399 once each is reserved and charged as it is.
+#[test]
+fn rows_past_a_power_of_two_stay_within_the_heap_bar() {
+    let _serial = serial();
+    let mut secs: Vec<Sec> = (0..16_384)
+        .map(|k| Sec {
+            name: ".r",
+            rva: 0x1000 * (k + 1),
+            data: Vec::new(),
+            vsize: 1,
+            raw_size: Some(0),
+            chars: DATA,
+        })
+        .collect();
+    secs.push(Sec {
+        name: ".all",
+        rva: 0x800,
+        data: Vec::new(),
+        vsize: 0x0400_1000,
+        raw_size: Some(0),
+        chars: DATA,
+    });
+    let b = pe32(&secs, &[]);
+    assert_eq!(b.len(), 655_872);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.sections.len(), 16_385);
 }

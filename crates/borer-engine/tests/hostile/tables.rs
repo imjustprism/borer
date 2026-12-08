@@ -145,7 +145,7 @@ fn many_exports_behind_many_rows_load_within_the_bound() {
 /// Returns an image of an export table of [`EXPORTS`] names behind every row
 /// a header can count, and a debug directory no row maps.
 ///
-/// Two mebibytes of overlay let the file allow the [`EXPORTS`] symbols
+/// Three mebibytes of overlay let the file allow the [`EXPORTS`] symbols
 /// beside the heap its rows take and, entangled, the copy of it the tables
 /// are read from.
 fn exports_behind_many_rows() -> Vec<u8> {
@@ -153,7 +153,7 @@ fn exports_behind_many_rows() -> Vec<u8> {
         &behind_empty_rows(exports_table()),
         &[(EXPORT_DIR, AT, 40), (DEBUG_DIR, 0x7fff_0000, 28)],
     );
-    b.resize(b.len() + 0x20_0000, 0);
+    b.resize(b.len() + 0x30_0000, 0);
     b
 }
 
@@ -923,7 +923,7 @@ fn an_entangled_export_table_of_short_runs_behind_many_rows_is_hidden() {
 /// symbols its file allows says that limit.
 ///
 /// Eight descriptors share one lookup table of 94 words in a file of 2,560
-/// bytes, which allows 128 symbols, 124 beside its two section rows.
+/// bytes, which allows 128 symbols, 123 beside its two section rows.
 #[test]
 fn an_import_table_past_the_symbols_its_file_allows_names_that_limit() {
     let _serial = serial();
@@ -946,7 +946,7 @@ fn an_import_table_past_the_symbols_its_file_allows_names_that_limit() {
     let summary = load(b).summary();
     assert!(
         summary.contains(
-            "import table implausible (125+ descriptors and entries, past the limit of 124, one symbol per 20 file bytes, shared by the import, delay-load and export tables): not read"
+            "import table implausible (124+ descriptors and entries, past the limit of 123, one symbol per 20 file bytes, shared by the import, delay-load and export tables): not read"
         ),
         "{summary}"
     );
@@ -1445,10 +1445,10 @@ fn an_entangled_tls_entry_left_for_the_parser_stays_within_the_heap_bar() {
 /// A TLS list left for the parser beside imports near the allowance loads
 /// within the heap bar, cut at what the allowance leaves.
 ///
-/// The import table's 8,244 entries and its descriptor leave 68 of the 8,313
-/// symbols a PE32 of 166,400 bytes and three section rows allows. The 68
-/// symbols left hold 68 * 109 / 8 = 926 eight-byte callbacks, and 32 more
-/// are read past the allowance: 958. The list of 32,769 was read whole beside
+/// The import table's 8,244 entries and its descriptor leave 67 of the 8,312
+/// symbols a PE32 of 166,400 bytes and three section rows allows. The 67
+/// symbols left hold 67 * 117 / 8 = 979 eight-byte callbacks, and 32 more
+/// are read past the allowance: 1,011. The list of 32,769 was read whole beside
 /// the imports' symbols, two bytes per file byte past the allowance.
 #[test]
 fn a_tls_list_beside_imports_at_the_allowance_stays_within_the_heap_bar() {
@@ -1465,7 +1465,7 @@ fn a_tls_list_beside_imports_at_the_allowance_stays_within_the_heap_bar() {
     assert_eq!(b.len(), 166_400);
     let p = within_the_heap_bar(b);
     assert_eq!(p.headers.implausible_imports, None);
-    assert_eq!(p.headers.tls_callbacks.len(), 958);
+    assert_eq!(p.headers.tls_callbacks.len(), 1_011);
     assert!(p.headers.tls_callbacks.iter().all(|&c| c == 0x40_1000));
 }
 
@@ -1793,20 +1793,20 @@ fn an_import_table_of_one_ordinal_per_word_is_refused_within_the_heap_bar() {
     let b = one_ordinal_per_word(false);
     assert_eq!(b.len(), 264_192);
     let p = within_the_heap_bar(b);
-    assert_eq!(p.headers.implausible_imports, Some(13_206));
+    assert_eq!(p.headers.implausible_imports, Some(13_205));
     assert_eq!(of_kind(&p, SymbolKind::Import), []);
     let summary = p.summary();
     let note = format!(
-        "import table implausible (13206+ descriptors and entries, past the limit of 13205, {SHARED}): not read"
+        "import table implausible (13205+ descriptors and entries, past the limit of 13204, {SHARED}): not read"
     );
     assert!(summary.contains(&note), "{summary}");
 }
 
 /// Import, export and delay-load tables over the same words of a 264 KB
-/// PE32 share one allowance of 13,205 symbols, within the heap bar.
+/// PE32 share one allowance of 13,204 symbols, within the heap bar.
 ///
 /// The imports end at a zero word after [`IMPORTED`] entries and are read;
-/// the delay-load entries pass the 3,204 symbols they and their descriptor
+/// the delay-load entries pass the 3,203 symbols they and their descriptor
 /// leave, and the 65,534 addresses the export table counts that are not zero
 /// pass the whole allowance, and each of those tables is refused. Each table had a limit of its own, and the three held 35 heap
 /// bytes per file byte.
@@ -1822,16 +1822,16 @@ fn tables_sharing_their_words_share_one_allowance_within_the_heap_bar() {
         p.headers.implausible_exports,
         Some(ExportsUnread::Symbols {
             wanted: 65_534,
-            left: 3_204
+            left: 3_203
         })
     );
     let summary = p.summary();
     let exports = format!(
-        "export table implausible (65534 symbols, past the 3204 left of {SHARED}): not read"
+        "export table implausible (65534 symbols, past the 3203 left of {SHARED}): not read"
     );
     assert!(summary.contains(&exports), "{summary}");
     let delay = format!(
-        "delay-load table not read: its 3205+ descriptors and entries pass the 3204 the import table left of the {SHARED}"
+        "delay-load table not read: its 3204+ descriptors and entries pass the 3203 the import table left of the {SHARED}"
     );
     assert!(
         p.headers.lenient.contains(&delay),
@@ -1873,7 +1873,7 @@ fn a_long_module_imported_by_ordinal_to_the_allowance_loads_within_the_heap_bar(
     let _serial = serial();
     let module = [vec![b'A'; 240], b".dll".to_vec()].concat();
     for (thunks, rdata_len, len, kept) in [
-        (13_204, 0x4_0200, 264_192, 2_080),
+        (13_203, 0x4_0200, 264_192, 2_080),
         (16_385, 0x4_FC00, 328_192, 2_584),
     ] {
         let b = one_descriptor(&module, None, thunks, rdata_len);
@@ -1892,15 +1892,15 @@ fn a_long_module_imported_by_ordinal_to_the_allowance_loads_within_the_heap_bar(
 #[test]
 fn long_names_to_the_allowance_load_within_the_heap_bar() {
     let _serial = serial();
-    let b = one_descriptor(b"X.dll", Some(&[b'B'; 250]), 13_204, 0x4_0200);
+    let b = one_descriptor(b"X.dll", Some(&[b'B'; 250]), 13_203, 0x4_0200);
     assert_eq!(b.len(), 264_192);
     let p = within_the_heap_bar(b);
     assert_eq!(p.headers.implausible_imports, None);
-    assert_eq!(of_kind(&p, SymbolKind::Import).len(), 13_204);
+    assert_eq!(of_kind(&p, SymbolKind::Import).len(), 13_203);
 }
 
 /// Returns a PE32 of a `.rdata` of 0x1000 bytes, a file of 5,632 bytes that
-/// allows 281 symbols, 277 beside its two section rows.
+/// allows 281 symbols, 276 beside its two section rows.
 ///
 /// Its export table counts `exports` addresses from 0x100, each in `.text`;
 /// when `delay` is not zero, its delay-load table imports `delay` ordinals
@@ -1950,7 +1950,7 @@ fn an_export_count_past_the_file_marks_only_the_words_it_holds() {
     assert_eq!(of_kind(&p, SymbolKind::Export).len(), 4);
 }
 
-/// The 200 delay-load imports read leave the export table 77 of the 277
+/// The 200 delay-load imports read leave the export table 76 of the 276
 /// symbols its file allows, and its 200 exports are refused as starved.
 ///
 /// The exports were read first and the delay-load table, refused, was
@@ -1965,35 +1965,35 @@ fn delay_imports_read_leave_the_export_table_what_is_left() {
         p.headers.implausible_exports,
         Some(ExportsUnread::Starved {
             wanted: 200,
-            left: 77
+            left: 76
         })
     );
     let note = format!(
-        "export table not read: its 200 symbols pass the 77 the import and delay-load tables left of the {SHARED}"
+        "export table not read: its 200 symbols pass the 76 the import and delay-load tables left of the {SHARED}"
     );
     assert!(p.summary().contains(&note), "{}", p.summary());
 }
 
-/// An export table of as many symbols as its file allows, 277, is read, and
-/// one of 278 is refused and says why.
+/// An export table of as many symbols as its file allows, 276, is read, and
+/// one of 277 is refused and says why.
 #[test]
 fn an_export_table_one_past_what_is_left_is_refused() {
     let _serial = serial();
-    let p = load(exports_then_delay(277, 0));
+    let p = load(exports_then_delay(276, 0));
     assert_eq!(p.headers.implausible_exports, None);
-    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 277);
-    let p = load(exports_then_delay(278, 0));
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 276);
+    let p = load(exports_then_delay(277, 0));
     assert_eq!(
         p.headers.implausible_exports,
         Some(ExportsUnread::Symbols {
-            wanted: 278,
-            left: 277
+            wanted: 277,
+            left: 276
         })
     );
     assert_eq!(of_kind(&p, SymbolKind::Export), []);
     let summary = p.summary();
     let note =
-        format!("export table implausible (278 symbols, past the 277 left of {SHARED}): not read");
+        format!("export table implausible (277 symbols, past the 276 left of {SHARED}): not read");
     assert!(summary.contains(&note), "{summary}");
 }
 

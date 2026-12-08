@@ -410,6 +410,27 @@ pub struct Program {
     pub(crate) digest: std::sync::OnceLock<[u8; 32]>,
 }
 
+/// A section's span in [`Program::index_sections`]: its first address, one
+/// past its last, and its key.
+type Span = (u64, u64, SpanKey);
+
+/// A section's key in [`Program::index_sections`]: whether it has no file
+/// bytes, then its index, so file-backed sections and earlier ones sort
+/// first.
+type SpanKey = (bool, usize);
+
+/// Most heap bytes [`Program::index_sections`] holds at once per section.
+///
+/// That is its span, its end, its two bounds, the two rows it can cut
+/// (a section's start and end each begin at most one), and its key in the
+/// set of open sections: a B-tree leaf keeps at least five of its eleven
+/// key slots full, so each key costs under four keys' bytes with its node.
+pub(crate) const INDEX_HEAP: usize = size_of::<Span>()
+    + size_of::<(u64, SpanKey)>()
+    + 2 * size_of::<u64>()
+    + 2 * size_of::<SectionRow>()
+    + 4 * size_of::<SpanKey>();
+
 /// Rows of [`Program::section_index`]: one stretch of addresses and the
 /// first-declared section holding all of it, a file-backed one before one
 /// the file holds no bytes for.
@@ -1696,22 +1717,24 @@ impl Program {
     ///
     /// The rows, sorted by virtual address.
     pub(crate) fn index_sections(sections: &[Section]) -> Vec<SectionRow> {
-        let mut spans: Vec<(u64, u64, (bool, usize))> = sections
-            .iter()
-            .enumerate()
-            .map(|(index, s)| (s.span().start, s.span().end, (s.file_size == 0, index)))
-            .filter(|&(va, end, _)| end > va)
-            .collect();
+        let mut spans: Vec<Span> = Vec::with_capacity(sections.len());
+        spans.extend(
+            sections
+                .iter()
+                .enumerate()
+                .map(|(index, s)| (s.span().start, s.span().end, (s.file_size == 0, index)))
+                .filter(|&(va, end, _)| end > va),
+        );
         spans.sort_unstable();
-        let mut ends: Vec<(u64, (bool, usize))> =
-            spans.iter().map(|&(_, end, key)| (end, key)).collect();
+        let mut ends: Vec<(u64, SpanKey)> = spans.iter().map(|&(_, end, key)| (end, key)).collect();
         ends.sort_unstable();
-        let mut bounds: Vec<u64> = spans.iter().flat_map(|&(va, end, _)| [va, end]).collect();
+        let mut bounds: Vec<u64> = Vec::with_capacity(spans.len() * 2);
+        bounds.extend(spans.iter().flat_map(|&(va, end, _)| [va, end]));
         bounds.sort_unstable();
         bounds.dedup();
         let (mut opened, mut closed) = (0, 0);
-        let mut live: BTreeSet<(bool, usize)> = BTreeSet::new();
-        let mut rows: Vec<SectionRow> = Vec::new();
+        let mut live: BTreeSet<SpanKey> = BTreeSet::new();
+        let mut rows: Vec<SectionRow> = Vec::with_capacity(bounds.len().saturating_sub(1));
         for pair in bounds.windows(2) {
             let &[lo, hi] = pair else {
                 continue;
@@ -1736,6 +1759,8 @@ impl Program {
                 }),
             }
         }
+        drop((spans, ends, bounds, live));
+        rows.shrink_to_fit();
         rows
     }
 
