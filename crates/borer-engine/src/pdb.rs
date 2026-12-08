@@ -1346,6 +1346,16 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
+    /// Parses the test binary's bytes as a PE with the options a load uses.
+    ///
+    /// # Panics
+    ///
+    /// When the bytes are no PE.
+    fn parsed(bytes: &[u8]) -> goblin::pe::PE<'_> {
+        goblin::pe::PE::parse_with_opts(bytes, &crate::program::file::pe_options())
+            .expect("the test binary is a parseable PE")
+    }
+
     /// Makes the [`pdb::RawString`] the gather tests feed, from a name.
     fn raw(name: &str) -> pdb::RawString<'_> {
         pdb::RawString::from(name)
@@ -1652,7 +1662,7 @@ mod tests {
         if bytes.first_chunk::<2>() != Some(b"MZ") {
             return;
         }
-        let pe = goblin::pe::PE::parse(&bytes).expect("the test binary is a parseable PE");
+        let pe = parsed(&bytes);
         let Some(cv) = pe
             .debug_data
             .as_ref()
@@ -1715,7 +1725,7 @@ mod tests {
         if bytes.first_chunk::<2>() != Some(b"MZ") {
             return;
         }
-        let pe = goblin::pe::PE::parse(&bytes).expect("the test binary is a parseable PE");
+        let pe = parsed(&bytes);
         let Some(cv) = pe
             .debug_data
             .as_ref()
@@ -1833,7 +1843,7 @@ mod tests {
         if bytes.first_chunk::<2>() != Some(b"MZ") {
             return;
         }
-        let pe = goblin::pe::PE::parse(&bytes).expect("the test binary is a parseable PE");
+        let pe = parsed(&bytes);
         let Some(cv) = pe
             .debug_data
             .as_ref()
@@ -1892,7 +1902,7 @@ mod tests {
         if bytes.first_chunk::<2>() != Some(b"MZ") {
             return;
         }
-        let pe = goblin::pe::PE::parse(&bytes).expect("the test binary is a parseable PE");
+        let pe = parsed(&bytes);
         let Some(cv) = pe
             .debug_data
             .as_ref()
@@ -1998,7 +2008,7 @@ mod tests {
         if bytes.first_chunk::<2>() != Some(b"MZ") {
             return;
         }
-        let pe = goblin::pe::PE::parse(&bytes).expect("the test binary is a parseable PE");
+        let pe = parsed(&bytes);
         let Some(cv) = pe
             .debug_data
             .as_ref()
@@ -2152,7 +2162,7 @@ mod tests {
         if bytes.first_chunk::<2>() != Some(b"MZ") {
             return;
         }
-        let pe = goblin::pe::PE::parse(&bytes).expect("the test binary is a parseable PE");
+        let pe = parsed(&bytes);
         let Some(cv) = pe
             .debug_data
             .as_ref()

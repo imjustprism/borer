@@ -48,7 +48,7 @@ disallowed-methods = [
   { path = "goblin::pe::resource::ManifestData::parse", reason = "it follows a chain of resource subdirectories with no depth limit: read the resources through rsrc" },
   { path = "goblin::pe::resource::ImageResourceDirectory::parse", reason = "maps the directory by scanning every section row: read the resources through rsrc" },
   { path = "goblin::pe::resource::ImageResourceDirectory::parse_with_opts", reason = "maps the directory by scanning every section row: read the resources through rsrc" },
-  { path = "goblin::pe::certificate_table::AttributeCertificate::parse", reason = "goblin keeps a record of each certificate for the life of the parse: read the table with authenticode::table" },
+  { path = "goblin::pe::PE::parse", reason = "it parses with the default options, the attribute certificate table among them: parse with program::file::pe_options" },
   { path = "goblin::pe::options::ParseOptions::with_parse_tls_data", reason = "goblin reads this option nowhere, so it skips nothing: program::pe hides the TLS entry for the parse" },
   { path = "std::time::Instant::now", reason = "the engine is deterministic: bound work in steps, not time" },
   { path = "std::time::SystemTime::now", reason = "the engine is deterministic: no answer depends on the time" },

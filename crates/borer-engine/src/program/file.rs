@@ -42,6 +42,20 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// Returns the options every goblin parse of a PE takes.
+///
+/// goblin parses neither the import table, which borer walks itself
+/// (`pe_symbols`), nor the resources (`rsrc`), nor the attribute
+/// certificate table, which it would keep a record of per entry for the
+/// life of the parse (`authenticode::table`).
+pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
+    let mut options = goblin::pe::options::ParseOptions::default()
+        .with_parse_imports(false)
+        .with_parse_resources(false);
+    options.parse_attribute_certificates = false;
+    options
+}
+
 /// Parses a byte image into a goblin object, retrying a damaged one leniently.
 ///
 /// A protector rewrites the section table and data directories so a strict
@@ -85,12 +99,9 @@ pub(super) fn parse_object<'b>(
     bytes: &'b [u8],
     loosened: &super::pe::Loosened,
 ) -> anyhow::Result<(goblin::Object<'b>, Option<String>)> {
-    use goblin::pe::options::{ParseMode, ParseOptions};
+    use goblin::pe::options::ParseMode;
     if bytes.first_chunk::<2>() == Some(b"MZ") {
-        let mut strict = ParseOptions::default()
-            .with_parse_imports(false)
-            .with_parse_resources(false);
-        strict.parse_attribute_certificates = false;
+        let strict = pe_options();
         let (mut pe, why) = match caught(|| goblin::pe::PE::parse_with_opts(bytes, &strict))? {
             Ok(pe) => (pe, None),
             Err(strict_err) => {
@@ -779,5 +790,27 @@ impl super::Program {
             (FileShown::Name, Some(name)) => name.to_string_lossy().into_owned(),
             (FileShown::Path | FileShown::Name, _) => self.path.display().to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A PE is parsed with goblin's import, resource and certificate parses
+    /// off.
+    ///
+    /// # Panics
+    ///
+    /// When one of the options is on.
+    #[test]
+    fn goblin_parses_no_table_borer_reads_itself() {
+        let o = super::pe_options();
+        assert_eq!(
+            (
+                o.parse_imports,
+                o.parse_resources,
+                o.parse_attribute_certificates
+            ),
+            (false, false, false)
+        );
     }
 }
