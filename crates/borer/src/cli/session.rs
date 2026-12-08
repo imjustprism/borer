@@ -327,6 +327,17 @@ impl Session {
         ))
     }
 
+    /// Returns the analysis the project was held to the code with
+    /// ([`Session::checked`]), for a command that reads only the file and
+    /// says more where an analysis is already built.
+    ///
+    /// # Returns
+    ///
+    /// The analysis, `None` where none was computed.
+    pub(super) fn built(&self) -> Option<Analysis> {
+        self.ready.take()
+    }
+
     /// Says why the engine cannot discover the program's functions, for a
     /// command that read managed code through an empty analysis
     /// ([`Self::analysis_or_empty`]) and found none to answer from.

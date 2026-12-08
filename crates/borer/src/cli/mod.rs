@@ -355,10 +355,10 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
             );
         }
         Query::Symbols => {
-            let a = s.analysis_or_empty();
             let (offset, limit) = cli_page(args, 3, 50, 1000)?;
             let filter = args.get(2).map(String::as_str).filter(|f| !f.is_empty());
-            let rows = render::symbol_rows(&s.program, &a, None, filter, offset, limit);
+            let a = s.built();
+            let rows = render::symbol_rows(&s.program, a.as_ref(), None, filter, offset, limit);
             print!("{}", rows.spell());
         }
         Query::Hexdump => {

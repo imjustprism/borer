@@ -1531,7 +1531,7 @@ pub fn symbols_blocking(
     let filter = (!filter.is_empty()).then_some(filter);
     symbol_rows(
         &loaded.program,
-        &loaded.analysis,
+        Some(&loaded.analysis),
         Some(kind),
         filter,
         0,

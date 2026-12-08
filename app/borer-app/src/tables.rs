@@ -212,6 +212,7 @@ const fn slot_word(slot: SlotUse) -> &'static str {
         SlotUse::Referenced => "yes",
         SlotUse::Unreferenced => "no",
         SlotUse::NoSlot => "-",
+        SlotUse::Unchecked => "?",
     }
 }
 

@@ -13,6 +13,7 @@ mod parity;
 mod project;
 mod reload;
 mod resources;
+mod tables;
 
 /// An answer with its evidence line taken off, so two emissions of one
 /// answer compare: the id names the emission, so that is the one line that

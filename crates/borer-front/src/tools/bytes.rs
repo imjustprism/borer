@@ -359,7 +359,8 @@ pub fn strings(h: &dyn Held, p: &StringsParams) -> Result<String, Failure> {
 /// Lists imports and exports with filtering and paging.
 ///
 /// An import nothing references is a redirected or leftover slot, the shape
-/// a patched binary leaves behind, so its row says so.
+/// a patched binary leaves behind, so its row says so once the analysis is
+/// held; the table is the file's, so the listing never waits for one.
 ///
 /// # Arguments
 ///
@@ -372,10 +373,10 @@ pub fn strings(h: &dyn Held, p: &StringsParams) -> Result<String, Failure> {
 pub fn symbols(h: &dyn Held, p: &SymbolsParams) -> Result<String, Failure> {
     let want = p.kind.map(borer_engine::program::SymbolKind::from);
     let page = Page::new(p.offset, p.limit, p.count_only, 50, 1000)?;
-    run(h, Need::Best(Feature::Discover), |s| {
+    run(h, Need::File, |s| {
         let rows = render::symbol_rows(
             s.program(),
-            s.analysis(),
+            s.kept(),
             want,
             p.filter.as_deref(),
             page.offset,

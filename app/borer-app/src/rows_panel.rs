@@ -1748,13 +1748,13 @@ pub(crate) mod tests {
         let imports = panel_of::<Imports>(&workspace, &loaded, cx);
         for filter in [None, Some("sleep")] {
             set_filter(&imports, filter.unwrap_or_default(), cx);
-            let want = symbol_rows(p, a, Some(SymbolKind::Import), filter, 0, PAGE_ROWS);
+            let want = symbol_rows(p, Some(a), Some(SymbolKind::Import), filter, 0, PAGE_ROWS);
             let header = count_text(want.rows.len(), want.total, "imports");
             assert_shows(&imports, (&want.rows, want.total), &header, cx);
         }
         let exports = panel_of::<Exports>(&workspace, &loaded, cx);
         let [exported, forwarded] = [SymbolKind::Export, SymbolKind::Forwarder]
-            .map(|kind| symbol_rows(p, a, Some(kind), None, 0, PAGE_ROWS));
+            .map(|kind| symbol_rows(p, Some(a), Some(kind), None, 0, PAGE_ROWS));
         assert_eq!((exported.total, forwarded.total), (2, 1));
         let rows: Vec<_> = exported
             .rows
