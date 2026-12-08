@@ -1974,6 +1974,26 @@ fn delay_imports_read_leave_the_export_table_what_is_left() {
     assert!(p.summary().contains(&note), "{}", p.summary());
 }
 
+/// A DLL's exports are read before its delay-load imports: its 200 exports
+/// leave the delay-load table 76 of the 276 symbols its file allows, and
+/// its 200 entries are refused as starved.
+///
+/// The exports were read last for a DLL too, though every module importing
+/// from it reads them, and the delay-load imports took the allowance.
+#[test]
+fn a_dlls_exports_are_read_before_its_delay_load_imports() {
+    let _serial = serial();
+    let mut b = exports_then_delay(200, 200);
+    put16(&mut b, PE_AT + 22, 0x2102);
+    let p = load(b);
+    assert_eq!(of_kind(&p, SymbolKind::Export).len(), 200);
+    assert!(p.headers.delay_imports.is_empty());
+    let note = format!(
+        "delay-load table not read: its 77+ descriptors and entries pass the 76 the import table left of the {SHARED}"
+    );
+    assert!(p.headers.lenient.contains(&note), "{:?}", p.headers.lenient);
+}
+
 /// An export table of as many symbols as its file allows, 276, is read, and
 /// one of 277 is refused and says why.
 #[test]

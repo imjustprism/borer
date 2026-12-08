@@ -1233,9 +1233,11 @@ impl Tls {
 /// it is refused whole, and a refused import table skips the delay-load one.
 /// The export table is read through the same index ([`read_exports`]), and
 /// the modules' names, each place once ([`libraries()`]), and the TLS
-/// directory last ([`read_tls`]). The import, delay-load and export tables,
-/// read in that order, the export table last as the loader of an executable
-/// never reads it, share one allowance of symbols ([`SYMBOL_BYTES`]), and
+/// directory last ([`read_tls`]). The import, export and delay-load tables of
+/// a DLL, read in that order, the exports before the delay-load imports as
+/// every module that imports from it reads them, and the import, delay-load
+/// and export tables of an executable, its exports last as no loader reads
+/// them, share one allowance of symbols ([`SYMBOL_BYTES`]), and
 /// each is refused whole past what it leaves, a table the ones before it
 /// starved saying so; the TLS callbacks take what is left and
 /// [`TLS_FLOOR`] more.
@@ -1292,32 +1294,29 @@ pub(super) fn pe_symbols(
         &mut tables,
         &mut damage,
     );
-    if tables.refused_imports.is_none() {
-        let first = symbols.len();
+    let dll = pe.header.coff_header.characteristics & IMAGE_FILE_DLL != 0;
+    if dll {
         let room = left(symbols, &tables);
-        if let Some(n) = read_imports(
-            &walk(Imports::Delay, room),
+        tables.refused_exports =
+            read_exports(pe, bytes, &layout, names, symbols, (room, allowance));
+    }
+    if tables.refused_imports.is_none() {
+        let room = left(symbols, &tables);
+        let delay = walk(Imports::Delay, room);
+        read_delay(
+            &delay,
+            room < allowance,
             names,
             symbols,
             &mut tables,
             &mut damage,
-        ) {
-            tables.notes.push(if room < allowance {
-                starved("delay-load table", n)
-            } else {
-                refused("delay-load table", n)
-            });
-        }
-        tables.delay_slots = symbols
-            .get(first..)
-            .unwrap_or_default()
-            .iter()
-            .map(|s| s.addr)
-            .collect();
-        tables.delay_slots.sort_unstable();
+        );
     }
-    let room = left(symbols, &tables);
-    tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, allowance));
+    if !dll {
+        let room = left(symbols, &tables);
+        tables.refused_exports =
+            read_exports(pe, bytes, &layout, names, symbols, (room, allowance));
+    }
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(damage.line());
     for h in hidden.hidden().filter(|h| h.entangled) {
@@ -1336,6 +1335,45 @@ pub(super) fn pe_symbols(
         callbacks.saturating_add(TLS_FLOOR),
     );
     tables
+}
+
+/// `IMAGE_FILE_DLL`: the image is a DLL, whose exports other modules import.
+const IMAGE_FILE_DLL: u16 = 0x2000;
+
+/// Reads a PE's delay-load table into `symbols` and its slots into
+/// `tables` ([`read_imports`]), noting a refusal.
+///
+/// # Arguments
+///
+/// * `walk` - The table's walk, its limit what the tables before it left.
+/// * `starved` - Whether the tables before it took part of the allowance.
+/// * `names` - The load's name budget.
+/// * `symbols` - The symbol table, appended to.
+/// * `tables` - Where the slots and the note go.
+/// * `damage` - The damage the walks met.
+fn read_delay(
+    walk: &ImportWalk<'_>,
+    starved: bool,
+    names: &mut crate::text::Names,
+    symbols: &mut Vec<Symbol>,
+    tables: &mut PeTables,
+    damage: &mut Damages,
+) {
+    let first = symbols.len();
+    if let Some(n) = read_imports(walk, names, symbols, tables, damage) {
+        tables.notes.push(if starved {
+            self::starved("delay-load table", n)
+        } else {
+            refused("delay-load table", n)
+        });
+    }
+    tables.delay_slots = symbols
+        .get(first..)
+        .unwrap_or_default()
+        .iter()
+        .map(|s| s.addr)
+        .collect();
+    tables.delay_slots.sort_unstable();
 }
 
 /// Returns the modules of the import descriptors whose names lie at
