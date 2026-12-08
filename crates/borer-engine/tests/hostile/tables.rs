@@ -24,7 +24,7 @@ use super::{
 const AT: u32 = 0x2000;
 
 /// Where `.rdata` maps in the images built beside a `.text`.
-const RDATA: u32 = 0x2000;
+pub(super) const RDATA: u32 = 0x2000;
 
 /// Where `.big` maps, after the short `.rdata`.
 const BIG: u32 = 0x3000;
@@ -1392,6 +1392,28 @@ fn a_hidden_tls_entry_a_section_holds_reads_as_the_file_states_it() {
     reads_as_the_file_states_it(TLS_DIR, PAST_KEPT);
 }
 
+/// Returns a PE32 with an entangled TLS entry naming `callbacks` callbacks.
+///
+/// The TLS directory starts `.rdata`, which is `rdata`, and its callbacks
+/// run from 0x20; a section over the headers has the row that covers the
+/// entry, and `dirs` are the other data directories.
+fn entangled_tls(mut rdata: Vec<u8>, callbacks: usize, dirs: &[(usize, u32, u32)]) -> Vec<u8> {
+    let mut code = vec![0u8; 0x200];
+    code[0] = 0xc3;
+    put32(&mut rdata, 12, 0x40_2020);
+    for k in 0..callbacks {
+        put32(&mut rdata, 0x20 + 4 * k, 0x40_1000);
+    }
+    let secs = [
+        Sec::sound(".text", 0x1000, code, CODE),
+        Sec::sound(".rdata", RDATA, rdata, DATA),
+        Sec::sound(".hdr", 0x3_0000, vec![0u8; 0x200], DATA),
+    ];
+    let mut b = pe32(&secs, &[&[(TLS_DIR, RDATA, 24)], dirs].concat());
+    put32(&mut b, PE_AT + 24 + 224 + 2 * 40 + 20, 0);
+    b
+}
+
 /// An entangled TLS entry left in place for the parser, naming a list of
 /// 32,769 callbacks, loads within the heap bar: the parser's list and then
 /// borer's.
@@ -1403,20 +1425,7 @@ fn a_hidden_tls_entry_a_section_holds_reads_as_the_file_states_it() {
 fn an_entangled_tls_entry_left_for_the_parser_stays_within_the_heap_bar() {
     let _serial = serial();
     const CALLBACKS: usize = 32_769;
-    let mut code = vec![0u8; 0x200];
-    code[0] = 0xc3;
-    let mut rdata = vec![0u8; 0x20 + (CALLBACKS + 1) * 4];
-    put32(&mut rdata, 12, 0x40_2020);
-    for k in 0..CALLBACKS {
-        put32(&mut rdata, 0x20 + 4 * k, 0x40_1000);
-    }
-    let secs = [
-        Sec::sound(".text", 0x1000, code, CODE),
-        Sec::sound(".rdata", RDATA, rdata, DATA),
-        Sec::sound(".hdr", 0x3_0000, vec![0u8; 0x200], DATA),
-    ];
-    let mut b = pe32(&secs, &[(TLS_DIR, RDATA, 24)]);
-    put32(&mut b, PE_AT + 24 + 224 + 2 * 40 + 20, 0);
+    let b = entangled_tls(vec![0u8; 0x20 + (CALLBACKS + 1) * 4], CALLBACKS, &[]);
     assert_eq!(b.len(), 133_632);
     let p = within_the_heap_bar(b);
     assert_eq!(p.headers.tls_callbacks, vec![0x40_1000; CALLBACKS]);
@@ -1425,6 +1434,32 @@ fn an_entangled_tls_entry_left_for_the_parser_stays_within_the_heap_bar() {
         "{:?}",
         p.headers.lenient
     );
+}
+
+/// A TLS list left for the parser beside imports near the allowance loads
+/// within the heap bar, cut at what the allowance leaves.
+///
+/// The import table's 8,244 entries leave 76 of the 8,320 symbols a PE32 of
+/// 166,400 bytes allows. The 76 symbols left hold 76 * 109 / 8 = 1,035 eight-byte callbacks. The
+/// list of 32,769 was read whole beside the imports' symbols, two bytes per
+/// file byte past the allowance.
+#[test]
+fn a_tls_list_beside_imports_at_the_allowance_stays_within_the_heap_bar() {
+    let _serial = serial();
+    const IMPORTS: usize = 8_244;
+    let mut rdata = vec![0u8; 0x2_0100 + (IMPORTS + 1) * 4];
+    let words = RDATA + 0x2_0100;
+    descriptor(&mut rdata, 0x2_0040, words, RDATA + 0x2_0080, words);
+    rdata[0x2_0080..0x2_0086].copy_from_slice(b"X.dll\0");
+    for k in 0..IMPORTS {
+        put32(&mut rdata, 0x2_0100 + 4 * k, 0x8000_0001);
+    }
+    let b = entangled_tls(rdata, 32_769, &[(IMPORT_DIR, RDATA + 0x2_0040, 40)]);
+    assert_eq!(b.len(), 166_400);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.headers.implausible_imports, None);
+    assert_eq!(p.headers.tls_callbacks.len(), 1_035);
+    assert!(p.headers.tls_callbacks.iter().all(|&c| c == 0x40_1000));
 }
 
 /// A `/` row-name patch over a hidden TLS entry is undone before the entry

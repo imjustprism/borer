@@ -1,7 +1,9 @@
 //! Attribute certificate tables: read in borer, within the heap bar.
 
-use super::tables::{with_rdata, within_the_heap_bar};
-use super::{load, pe, serial};
+use borer_engine::headers::ExportsUnread;
+
+use super::tables::{RDATA, with_rdata, within_the_heap_bar};
+use super::{EXPORT_DIR, load, pe, put32, serial};
 
 /// The certificate directory's slot; its address is a file offset.
 const CERTIFICATE_DIR: usize = 4;
@@ -48,5 +50,38 @@ fn a_certificate_record_of_an_unknown_revision_signs_nothing() {
         p.headers.lenient.iter().any(|w| w == note),
         "{:?}",
         p.headers.lenient
+    );
+}
+
+/// A PE32+ of 133,120 bytes whose certificate table holds 16,384 empty
+/// records and whose export directory states a function per file byte
+/// loads within the heap bar, signed, its exports refused.
+///
+/// The parser kept a record of each certificate and reserved the export
+/// tables at the counts the directory states, both held at once.
+#[test]
+fn certificates_beside_an_export_table_per_file_byte_stay_within_the_heap_bar() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x200];
+    put32(&mut rdata, 20, 133_120);
+    put32(&mut rdata, 24, 133_120);
+    for field in [28, 32, 36] {
+        put32(&mut rdata, field, RDATA + 0x100);
+    }
+    let size = 16_384 * 8;
+    let mut b = pe(
+        &with_rdata(rdata),
+        &[(CERTIFICATE_DIR, 0x800, size), (EXPORT_DIR, RDATA, 40)],
+    );
+    assert_eq!(b.len(), 0x800);
+    for _ in 0..16_384 {
+        b.extend_from_slice(&[8, 0, 0, 0, 0, 2, 2, 0]);
+    }
+    assert_eq!(b.len(), 133_120);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.headers.signed, Some(true));
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Ordinals(133_120))
     );
 }

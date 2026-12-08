@@ -260,13 +260,26 @@ const IMPORTS_MAX: u64 = 1 << 16;
 /// The names the tables copy come out of the name budget, two bytes per
 /// file byte ([`Names`](crate::text::Names)), an ordinal's new name among
 /// them ([`name_imports`]). Beside its name an entry costs the load at most
-/// about 109 bytes of heap at once: its [`Symbol`], reserved for its table,
-/// held twice while the next table's reservation moves the vector, two marks
-/// ([`ImportMarks`]) and a `<name N>` placeholder; an [`ImportName`] comes
-/// only once the moves are over. One symbol per 20 file bytes keeps a load
-/// to 2 + 109 / 20, about 7.5 bytes of heap per file byte, under the bar of
-/// 8. A real table spends more of the file than that on an entry.
+/// [`ENTRY_HEAP`] bytes of heap at once. One symbol per 20 file bytes keeps
+/// a load to 2 + 109 / 20, about 7.5 bytes of heap per file byte, under the
+/// bar of 8; the copy of the file the readers take when an entry hidden
+/// from the parse overlaps the headers ([`Loosened::original`]), one byte
+/// per file byte, and the TLS callbacks ([`read_tls`]) are taken from the
+/// same allowance at that rate. A real table spends more of the file than
+/// that on an entry.
 const SYMBOL_BYTES: usize = 20;
+
+/// Most heap bytes one table entry costs a load at once beside its name.
+///
+/// That is its [`Symbol`], reserved for its table, held twice while the next table's
+/// reservation moves the vector, two marks ([`ImportMarks`]) and a
+/// `<name N>` placeholder; an [`ImportName`] comes only once the moves are
+/// over.
+const ENTRY_HEAP: usize = 109;
+
+/// Heap bytes one TLS callback costs: its address in the list
+/// [`read_tls`] keeps.
+const CALLBACK_HEAP: usize = 8;
 
 /// Most entries an export table may name before it is refused.
 ///
@@ -1225,7 +1238,13 @@ pub(super) fn pe_symbols(
     let original = hidden.original(bytes);
     let bytes = &*original;
     let layout = Layout::new(pe, bytes, pe.image_base, sections);
-    let (first, allowance) = (symbols.len(), from_usize(bytes.len() / SYMBOL_BYTES));
+    let copied = if matches!(original, Cow::Owned(_)) {
+        bytes.len()
+    } else {
+        0
+    };
+    let first = symbols.len();
+    let allowance = from_usize((bytes.len() / SYMBOL_BYTES).saturating_sub(copied / ENTRY_HEAP));
     let left = |symbols: &[Symbol]| {
         allowance.saturating_sub(from_usize(symbols.len().saturating_sub(first)))
     };
@@ -1262,7 +1281,14 @@ pub(super) fn pe_symbols(
             h.noun
         ));
     }
-    read_tls(pe, bytes, &layout, &mut tables);
+    let callbacks = usize::try_from(left(symbols)).unwrap_or(usize::MAX);
+    read_tls(
+        pe,
+        bytes,
+        &layout,
+        &mut tables,
+        callbacks.saturating_mul(ENTRY_HEAP) / CALLBACK_HEAP,
+    );
     tables
 }
 
@@ -1383,7 +1409,8 @@ enum Slot {
 /// Each field is read where its own address maps, one that maps nowhere
 /// reading zero. The list is read slot by slot to a zero word, a slot past
 /// its section's file bytes, damage, or one past the limit: one slot per
-/// word of the file and at most [`TLS_CALLBACKS_MAX`]. A first pass finds
+/// word of the file, at most [`TLS_CALLBACKS_MAX`], and no more than the
+/// tables left of the load's allowance. A first pass finds
 /// where it ends, allocating nothing; a second reads that many callbacks
 /// into a list of that length. A list damage ends keeps at most
 /// [`TLS_DAMAGED_KEPT`] callbacks; damage and a cut are named in
@@ -1395,7 +1422,14 @@ enum Slot {
 /// * `bytes` - The file goblin parsed.
 /// * `layout` - Where the image's sections lie in `bytes`.
 /// * `tables` - Where the index, the callbacks and the notes go.
-fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: &mut PeTables) {
+/// * `left` - Most callbacks the load's allowance leaves ([`SYMBOL_BYTES`]).
+fn read_tls(
+    pe: &goblin::pe::PE<'_>,
+    bytes: &[u8],
+    layout: &Layout<'_>,
+    tables: &mut PeTables,
+    left: usize,
+) {
     let Some(o) = pe.header.optional_header.as_ref() else {
         return;
     };
@@ -1427,7 +1461,7 @@ fn read_tls(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, tables: 
         let at = first.saturating_add(from_usize(k).saturating_mul(from_usize(word)));
         tls_slot(bytes, layout, word, &headers, at)
     };
-    let limit = (bytes.len() / word).min(TLS_CALLBACKS_MAX);
+    let limit = (bytes.len() / word).min(TLS_CALLBACKS_MAX).min(left);
     let mut k = 0;
     let keep = loop {
         let damage = match slot(k) {
