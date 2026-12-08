@@ -1247,7 +1247,7 @@ impl Program {
                 headers.import_names = name_imports(&mut symbols, &tables.marks, &mut names);
                 headers.implausible_imports = tables.refused_imports;
                 headers.implausible_exports = tables.refused_exports;
-                lenient.extend(tables.notes);
+                lenient.extend(headers.lenient.drain(..).chain(tables.notes));
                 pdb_record = pe
                     .debug_data
                     .as_ref()

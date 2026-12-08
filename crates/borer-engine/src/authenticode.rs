@@ -93,6 +93,52 @@ impl<'a> Der<'a> {
     }
 }
 
+/// Returns what a PE's attribute certificate table holds, read as goblin
+/// 0.10.7 reads it, one record at a time and none kept.
+///
+/// A record is `dwLength`, `wRevision` and `wCertificateType`, then
+/// `dwLength` - 8 bytes of certificate, the next record at the following
+/// multiple of eight. Records start inside the table, which must end within
+/// the file; a record's bytes may run past the table, not past the file.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file.
+/// * `at` - File offset of the table.
+/// * `size` - The table's size in bytes.
+///
+/// # Returns
+///
+/// Whether the table holds a record, and the first signature [`read`] reads
+/// from one; `None` when the table ends past the file or a record does not
+/// parse (bytes past the file, a revision other than 1.0 or 2.0, a type
+/// outside 1..=4), where no record counts.
+pub(crate) fn table(bytes: &[u8], at: u32, size: u32) -> Option<(bool, Option<Signature>)> {
+    let start = usize::try_from(at).ok()?;
+    let end = start.saturating_add(usize::try_from(size).ok()?);
+    if end > bytes.len() {
+        return None;
+    }
+    let (mut at, mut any, mut signature) = (start, false, None);
+    while at < end {
+        let len = usize::try_from(crate::num::u32_le(bytes, at)?).ok()?;
+        let revision = crate::num::u16_le(bytes, at.checked_add(4)?)?;
+        let kind = crate::num::u16_le(bytes, at.checked_add(6)?)?;
+        let data = at.checked_add(8)?;
+        let next = data.checked_add(len.saturating_sub(8))?;
+        let cert = bytes.get(data..next)?;
+        if !matches!(revision, 0x100 | 0x200) || !(1..=4).contains(&kind) {
+            return None;
+        }
+        any = true;
+        if signature.is_none() {
+            signature = read(cert);
+        }
+        at = next.checked_next_multiple_of(8)?;
+    }
+    Some((any, signature))
+}
+
 /// Reads the signature in a certificate table entry's PKCS#7 bytes.
 ///
 /// # Arguments

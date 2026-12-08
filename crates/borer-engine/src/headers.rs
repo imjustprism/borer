@@ -856,11 +856,9 @@ pub(crate) fn from_pe(
     }
     let stamp = pe.header.coff_header.time_date_stamp;
     h.timestamp = (stamp != 0).then_some(stamp);
-    h.signed = Some(!pe.certificates.is_empty());
-    h.signature = pe
-        .certificates
-        .iter()
-        .find_map(|c| crate::authenticode::read(c.certificate));
+    let (signed, signature) = certificates(pe, bytes, &mut h.lenient);
+    h.signed = Some(signed);
+    h.signature = signature;
     let pe_pointer = usize::try_from(pe.header.dos_header.pe_pointer).unwrap_or(usize::MAX);
     h.rich = rich_header(bytes, pe_pointer);
     if let Some(cv) = pe
@@ -988,6 +986,38 @@ pub(crate) fn from_pe(
         h.add_overlay(cert + size, file_len);
     }
     h
+}
+
+/// Returns whether a PE's attribute certificate table holds a certificate
+/// and the first signature it reads ([`crate::authenticode::table`]).
+///
+/// # Arguments
+///
+/// * `pe` - The parsed image, whose header states the table.
+/// * `bytes` - The whole file.
+/// * `notes` - Receives a warning when the table does not parse.
+///
+/// # Returns
+///
+/// `(false, None)` for a file with no table or one that does not parse.
+fn certificates(
+    pe: &PE<'_>,
+    bytes: &[u8],
+    notes: &mut Vec<String>,
+) -> (bool, Option<crate::authenticode::Signature>) {
+    let table = pe
+        .header
+        .optional_header
+        .and_then(|o| o.data_directories.get_certificate_table().copied());
+    table.map_or((false, None), |t| {
+        crate::authenticode::table(bytes, t.virtual_address, t.size).unwrap_or_else(|| {
+            notes.push(
+                "the attribute certificate table does not parse: the file is read as unsigned"
+                    .to_owned(),
+            );
+            (false, None)
+        })
+    })
 }
 
 /// The `VS_VERSIONINFO` string fields a summary shows, in its order.

@@ -56,8 +56,10 @@ pub(crate) fn magic_name(bytes: &[u8]) -> Option<&'static str> {
 /// goblin maps each entry of a PE's import, export and TLS tables by
 /// scanning every section row, so borer reads them itself
 /// ([`pe_symbols`](super::pe::pe_symbols)): the import table is never parsed
-/// here, and the export and TLS tables only when their entries were left in
-/// place because the file is cheap to walk. The resource tree is not
+/// here, the export table never, and the TLS table only when its entry was
+/// left in place because the file is cheap to walk. Nor are the attribute
+/// certificates, which goblin keeps a record of each for the life of the
+/// parse: [`crate::authenticode::table`] reads them. The resource tree is not
 /// parsed either: goblin follows its subdirectories with no depth limit,
 /// so [`crate::headers::read_resources`] reads it through [`crate::rsrc`]'s
 /// bounded walk. The data directory entries
@@ -85,9 +87,10 @@ pub(super) fn parse_object<'b>(
 ) -> anyhow::Result<(goblin::Object<'b>, Option<String>)> {
     use goblin::pe::options::{ParseMode, ParseOptions};
     if bytes.first_chunk::<2>() == Some(b"MZ") {
-        let strict = ParseOptions::default()
+        let mut strict = ParseOptions::default()
             .with_parse_imports(false)
             .with_parse_resources(false);
+        strict.parse_attribute_certificates = false;
         let (mut pe, why) = match caught(|| goblin::pe::PE::parse_with_opts(bytes, &strict))? {
             Ok(pe) => (pe, None),
             Err(strict_err) => {
