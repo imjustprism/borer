@@ -1990,3 +1990,19 @@ fn an_entangled_export_table_stating_a_count_per_file_byte_loads_within_the_heap
         p.headers.lenient
     );
 }
+
+/// A program of 13,000 imports by name, in a 264,192-byte PE32, keeps less
+/// than three heap bytes per file byte once loaded.
+///
+/// The loader reserved an origin of 24 bytes for every import, named by the
+/// file or not, and kept the reservation for the program's life: 962,651
+/// bytes held, 3.6 per file byte.
+#[test]
+fn imports_by_name_keep_no_origin_each() {
+    let _serial = serial();
+    let b = one_descriptor(b"X.dll\0", Some(b"Func\0"), 13_000, 0x4_0200);
+    assert_eq!(b.len(), 264_192);
+    let (p, held) = super::kept(|| load(b));
+    assert_eq!(of_kind(&p, SymbolKind::Import).len(), 13_000);
+    assert!(held < 3 * 264_192, "the program kept {held} bytes");
+}

@@ -1022,6 +1022,7 @@ pub(super) fn name_imports(
             module: module.then_some(OrdinalName::Made),
         });
     }
+    out.shrink_to_fit();
     ImportOrigins::new(out)
 }
 
