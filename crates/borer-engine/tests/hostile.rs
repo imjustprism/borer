@@ -36,6 +36,8 @@ mod machogen;
 mod a32;
 #[path = "hostile/asserts.rs"]
 mod asserts;
+#[path = "hostile/certificates.rs"]
+mod certificates;
 #[path = "hostile/classes.rs"]
 mod classes;
 #[path = "hostile/discover.rs"]
