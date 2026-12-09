@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 use super::abi::{self, Conv};
 use super::expr::{Expr, Key, Names, negative_magnitude};
-use super::lift::{ArgAt, Call, Callee, EffectKind, Shown, guid_type, import_decl, import_tables};
+use super::lift::{
+    ArgAt, Call, Callee, EffectKind, Shown, guid_type, import_decl, import_tables, param_positions,
+};
 use super::literal::spelled_guid;
 use super::{Analysis, Overlay, decompiled_cached, name_of};
 use crate::analysis::typelib::Decl;
@@ -168,7 +170,7 @@ pub(crate) fn call_sites(
             };
             let mut args = positioned(&c, conv, bitness, &names);
             let decl = target.and_then(|t| import_decl(analysis, &imports, program.format, t));
-            spell_guids(program, decl, &mut args);
+            spell_guids(program, decl, bitness, &mut args);
             out.push(CallSite {
                 at: e.at,
                 target,
@@ -267,13 +269,16 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
 ///
 /// * `program` - The loaded image.
 /// * `decl` - The declaration of the import the call reaches, if any.
+/// * `bitness` - 32 or 64, which lays the parameters out
+///   ([`param_positions`]).
 /// * `args` - The arguments by position.
-fn spell_guids(program: &Program, decl: Option<&Decl>, args: &mut [CallArg]) {
+fn spell_guids(program: &Program, decl: Option<&'static Decl>, bitness: u32, args: &mut [CallArg]) {
     let Some(decl) = decl else {
         return;
     };
-    for (arg, param) in args.iter_mut().zip(&decl.params) {
-        if guid_type(param.ty)
+    for (at, param) in param_positions(decl, bitness, program.format) {
+        if let Some(arg) = args.get_mut(at)
+            && guid_type(param.ty)
             && arg.text.starts_with("0x")
             && let Some(text) = arg.value.and_then(|v| spelled_guid(program, v))
         {

@@ -150,3 +150,46 @@ fn calls_rows_name_an_iid_and_spell_any_other() {
         "{out}"
     );
 }
+
+/// A 32-bit `EventWriteTransfer` spells its `ActivityId`, not its
+/// `EventDescriptor`.
+///
+/// Its first parameter, a `REGHANDLE`, takes two stack words, so the
+/// GUID parameters sit one position past their index in the declaration.
+#[test]
+fn a_wide_parameter_moves_the_guid_parameters_on_32_bit() {
+    let code = [
+        0x6a, 0x00, // ASM: push 0
+        0x6a, 0x00, // ASM: push 0
+        0x6a, 0x00, // ASM: push 0
+        0x68, 0x20, 0x21, 0x40, 0x00, // ASM: push 0x402120
+        0x68, 0x10, 0x21, 0x40, 0x00, // ASM: push 0x402110
+        0x6a, 0x00, // ASM: push 0
+        0x6a, 0x05, // ASM: push 5
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [EventWriteTransfer]
+        0xc3, // ASM: ret
+    ];
+    let mut data = vec![0u8; 0x130];
+    data[0x110..0x120].copy_from_slice(&[
+        0x01, 0x00, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f,
+    ]);
+    data[0x120..0x130].copy_from_slice(&UNKNOWN_BYTES);
+    let mut p = crate::raw::image(Arch::X86, &code, &data);
+    p.format = BinaryFormat::Pe;
+    p.symbols = vec![Symbol {
+        name: "ADVAPI32.dll!EventWriteTransfer".to_owned(),
+        addr: 0x402000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x401000);
+    let a = Analysis::compute(&p);
+    let rows = calls_tsv(&p, &a, &Overlay::default(), "EventWriteTransfer").expect("calls");
+    for out in [&text, &rows] {
+        assert!(
+            out.contains("0x402120 /* {12345678-9ABC-DEF0-1122-334455667788} */"),
+            "{out}"
+        );
+        assert!(!out.contains("0x402110 /*"), "{out}");
+    }
+}

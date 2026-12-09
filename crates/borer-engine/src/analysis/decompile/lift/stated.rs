@@ -114,6 +114,38 @@ pub(in crate::analysis::decompile) fn import_decl(
     typelib::declared(name, format)
 }
 
+/// Returns each parameter of a declaration with the argument position it
+/// starts at.
+///
+/// Those are the positions the text and a call site's arguments use: its
+/// index on a 64-bit target, the stack words before it on a 32-bit one,
+/// where a 64-bit integer or a `double` takes two ([`typelib::words32`]).
+///
+/// # Arguments
+///
+/// * `decl` - The declaration.
+/// * `bitness` - 32 or 64.
+/// * `format` - The calling binary's format.
+pub(in crate::analysis::decompile) fn param_positions(
+    decl: &'static Decl,
+    bitness: u32,
+    format: BinaryFormat,
+) -> Vec<(usize, &'static typelib::Param)> {
+    let mut at = 0usize;
+    decl.params
+        .iter()
+        .map(|p| {
+            let here = at;
+            at += if bitness == 32 {
+                typelib::words32(typelib::pass_of(p.ty, 32, format))
+            } else {
+                1
+            };
+            (here, p)
+        })
+        .collect()
+}
+
 /// Reads a library declaration as the arity a call passes.
 ///
 /// On a 64-bit target a parameter is one position, a float one in a vector
@@ -343,7 +375,10 @@ impl Exec<'_, '_> {
             return;
         };
         let word = u8::try_from(self.ctx.bitness).unwrap_or(64);
-        for (arg, param) in args.iter_mut().zip(&decl.params) {
+        for (at, param) in param_positions(decl, self.ctx.bitness, self.ctx.program.format) {
+            let Some(arg) = args.get_mut(at) else {
+                continue;
+            };
             let Some(v) = arg_value(arg) else {
                 continue;
             };
