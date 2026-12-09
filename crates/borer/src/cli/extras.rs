@@ -30,7 +30,7 @@ pub(super) enum Extra {
     /// `diff <other>`: which functions changed, appeared or went away in
     /// another build, or since a fingerprint sidecar.
     Diff,
-    /// `addr <va|rva:<n>|off:<n>>`: one place as a virtual address, relative address, file offset, section and function.
+    /// `addr <va|rva:<n>|off:<n>>`: one place as a virtual address, relative address, file offset and section.
     Addr,
     /// `encoded [filter]`: base64 and hex strings that decode to text or a known file.
     Encoded,

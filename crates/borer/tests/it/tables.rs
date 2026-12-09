@@ -25,8 +25,9 @@ const NOT_ANALYZED: &str = ", not analyzed yet;";
 ///
 /// Over MCP the session still says the binary is not analyzed after them;
 /// a symbol page says that what references an import is not known yet,
-/// and `addr` that the function holding an address is, at the CLI as over
-/// MCP, then names the function once the analysis is built.
+/// and `addr` that the function holding an address is, over MCP until the
+/// analysis is built and at the CLI with the command that names it, which
+/// does.
 #[test]
 fn the_file_s_tables_answer_before_the_analysis() {
     let file = std::env::temp_dir().join(format!("borer_tables_{}.exe", std::process::id()));
@@ -40,6 +41,11 @@ fn the_file_s_tables_answer_before_the_analysis() {
     let after = read(&mut client, "borer://addr/rva:0x1000").expect("answers");
     client.finish();
     let (ok, addr_cli) = run_env(None, &[], &["addr", &file.to_string_lossy(), "rva:0x1000"]);
+    let (ok_fn, named) = run_env(
+        None,
+        &[],
+        &["function", &file.to_string_lossy(), "rva:0x1000"],
+    );
     std::fs::remove_file(&file).ok();
     let place = "va:       0x140001000\nrva:      0x1000\noffset:   0x200\nsection:  .text\n";
     let unknown = format!(
@@ -51,7 +57,14 @@ fn the_file_s_tables_answer_before_the_analysis() {
         format!("{place}function: sub_140001000 (entry 0x140001000)\n")
     );
     assert!(ok, "{addr_cli}");
-    assert_eq!(addr_cli, unknown);
+    assert_eq!(
+        addr_cli,
+        format!(
+            "{place}function: - (not analyzed by this command; `borer function <binary> rva:0x1000` names it)\n"
+        )
+    );
+    assert!(ok_fn, "{named}");
+    assert_eq!(named.lines().next(), Some("name:    sub_140001000"));
     assert!(dump.contains("c3 cc cc cc"), "{dump}");
     assert!(value.contains("\n0x140001000 "), "{value}");
     assert!(session.contains(NOT_ANALYZED), "{session}");
@@ -95,6 +108,7 @@ fn an_import_table_lists_before_the_analysis() {
     let held = client.text("symbols", "{}");
     client.finish();
     let (ok, at_cli) = run_env(None, &[], &["symbols", &shown]);
+    let (ok_refs, refs) = run_env(None, &[], &["xrefs", &shown, "Sleep"]);
     std::fs::remove_file(&file).ok();
     assert_eq!(without_evidence(&listed), UNCHECKED);
     assert!(session.contains(NOT_ANALYZED), "{session}");
@@ -103,7 +117,15 @@ fn an_import_table_lists_before_the_analysis() {
         "# showing 1 of 1 symbols\n# kind addr name\n# module: KERNEL32.dll\nimport 0x140001160 Sleep  unreferenced\n"
     );
     assert!(ok, "{at_cli}");
-    assert_eq!(at_cli, UNCHECKED);
+    assert_eq!(
+        at_cli,
+        "# showing 1 of 1 symbols\n# no import is marked unreferenced: not analyzed by this command; `borer xrefs <binary> <import>` lists what references one\n# kind addr name\n# module: KERNEL32.dll\nimport 0x140001160 Sleep\n"
+    );
+    assert!(ok_refs, "{refs}");
+    assert_eq!(
+        refs,
+        "# 0 xrefs to 0x140001160 in 0 groups, showing 0 of 0 from 0\n# function: site kind, ...\n"
+    );
 }
 
 /// The fixture's symbol page with its machine field set to RISC-V, which

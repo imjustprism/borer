@@ -7,13 +7,13 @@ use std::sync::Arc;
 use anyhow::{Context as _, bail};
 use borer_engine::analysis::project::skipped_classes;
 use borer_engine::analysis::{
-    Analysis, Analyzed, NOT_YET, Overlay, decompile, parse_addr, render, resolve_suggesting, stated,
+    Analysis, Analyzed, Overlay, decompile, parse_addr, render, resolve_suggesting, stated,
 };
 use borer_engine::clr::managed;
 use borer_engine::layout::Layout;
 use borer_engine::pack::Packs;
 use borer_engine::program::{Feature, Program};
-use borer_engine::text::short_path;
+use borer_engine::text::{one_line, short_path};
 
 use super::USAGE;
 use super::args::{arg, command_usage, decompile_args, entry_at};
@@ -353,7 +353,11 @@ impl Session {
     pub(super) fn addr_text(&self, args: &[String]) -> anyhow::Result<String> {
         let what = arg(args, 2, "addr needs a virtual address, rva:<n> or off:<n>")?;
         let built = self.built();
-        let known = Analyzed::of(&self.program, built.as_ref(), NOT_YET);
+        let hint = format!(
+            "not analyzed by this command; `borer function <binary> {}` names it",
+            one_line(what.trim())
+        );
+        let known = Analyzed::of(&self.program, built.as_ref(), &hint);
         borer_engine::fileinfo::locate(&self.program, &known, &self.overlay, what)
             .map_err(anyhow::Error::msg)
     }
@@ -372,7 +376,7 @@ impl Session {
         let (offset, limit) = super::args::cli_page(args, 3, 50, 1000)?;
         let filter = args.get(2).map(String::as_str).filter(|f| !f.is_empty());
         let built = self.built();
-        let known = Analyzed::of(&self.program, built.as_ref(), NOT_YET);
+        let known = Analyzed::of(&self.program, built.as_ref(), SYMBOLS_UNCHECKED);
         Ok(render::symbol_rows(&self.program, &known, None, filter, offset, limit).spell())
     }
 
@@ -598,6 +602,11 @@ impl Session {
         Ok((a, entry))
     }
 }
+
+/// What `symbols` says of the import slots, since no command analyzes
+/// the binary for a listing read from the file alone.
+const SYMBOLS_UNCHECKED: &str =
+    "not analyzed by this command; `borer xrefs <binary> <import>` lists what references one";
 
 /// Answers `decompile <binary> <address|name> [skeleton|full] [offset]
 /// [limit]`: the function's pseudo-C as the `decompile` tool answers it
