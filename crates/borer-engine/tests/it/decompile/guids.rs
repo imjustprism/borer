@@ -15,6 +15,12 @@ const UNKNOWN: u64 = 0x1_4000_2010;
 const IID: u64 = 0x1_4000_2020;
 /// The same 16 bytes as `IID_ID3D11Device`, in writable `.data`.
 const WRITABLE: u64 = 0x1_4000_3000;
+/// The unknown GUID's bytes again, in executable `.text`.
+const IN_CODE: u64 = 0x1_4000_1800;
+/// The unknown GUID's bytes again, in writable `.data`.
+const IN_DATA: u64 = 0x1_4000_3010;
+/// The unknown GUID's bytes again, in a section no one may read.
+const UNREADABLE: u64 = 0x1_4000_4000;
 
 /// `{12345678-9ABC-DEF0-1122-334455667788}` as a binary holds it.
 const UNKNOWN_BYTES: [u8; 16] = [
@@ -41,6 +47,23 @@ fn rip(code: &mut Vec<u8>, head: &[u8], target: u64) {
     code.extend_from_slice(&disp.to_le_bytes());
 }
 
+/// Appends `CoCreateInstance(class, 0, 1, &IID_ID3D11Device, ..)`, its last
+/// argument already on the stack.
+///
+/// # Arguments
+///
+/// * `code` - The code so far, at 0x140001000.
+/// * `class` - The address passed as the class.
+fn create(code: &mut Vec<u8>, class: u64) {
+    rip(code, &[0x4c, 0x8d, 0x0d], IID); // ASM: lea r9,[rip+IID]
+    code.extend_from_slice(&[
+        0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov r8d,1
+        0x31, 0xd2, // ASM: xor edx,edx
+    ]);
+    rip(code, &[0x48, 0x8d, 0x0d], class); // ASM: lea rcx,[rip+class]
+    rip(code, &[0xff, 0x15], SLOT); // ASM: call [rip+SLOT]
+}
+
 /// Builds an x64 PE whose one function creates two COM objects.
 ///
 /// It calls `CoCreateInstance(&UNKNOWN, 0, 1, &IID_ID3D11Device, &p)`, asks
@@ -52,13 +75,7 @@ fn creator() -> Program {
         0x48, 0x8d, 0x44, 0x24, 0x38, // ASM: lea rax,[rsp+0x38]
         0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
     ];
-    rip(&mut code, &[0x4c, 0x8d, 0x0d], IID); // ASM: lea r9,[rip+IID]
-    code.extend_from_slice(&[
-        0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov r8d,1
-        0x31, 0xd2, // ASM: xor edx,edx
-    ]);
-    rip(&mut code, &[0x48, 0x8d, 0x0d], UNKNOWN); // ASM: lea rcx,[rip+UNKNOWN]
-    rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+SLOT]
+    create(&mut code, UNKNOWN);
     code.extend_from_slice(&[
         0x48, 0x8b, 0x4c, 0x24, 0x38, // ASM: mov rcx,[rsp+0x38]
         0x4c, 0x8d, 0x44, 0x24, 0x30, // ASM: lea r8,[rsp+0x30]
@@ -70,13 +87,7 @@ fn creator() -> Program {
         0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
         0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
     ]);
-    rip(&mut code, &[0x4c, 0x8d, 0x0d], IID); // ASM: lea r9,[rip+IID]
-    code.extend_from_slice(&[
-        0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov r8d,1
-        0x31, 0xd2, // ASM: xor edx,edx
-    ]);
-    rip(&mut code, &[0x48, 0x8d, 0x0d], WRITABLE); // ASM: lea rcx,[rip+WRITABLE]
-    rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+SLOT]
+    create(&mut code, WRITABLE);
     code.extend_from_slice(&[
         0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
         0xc3, // ASM: ret
@@ -85,18 +96,22 @@ fn creator() -> Program {
 }
 
 /// Builds an x64 PE of `code` at 0x140001000 importing `import` at
-/// [`SLOT`], with the GUIDs at [`UNKNOWN`], [`IID`] and [`WRITABLE`].
+/// [`SLOT`], with the GUIDs at [`UNKNOWN`], [`IID`], [`WRITABLE`],
+/// [`IN_CODE`], [`IN_DATA`] and [`UNREADABLE`].
 ///
 /// # Arguments
 ///
 /// * `code` - The bytes of `.text`.
 /// * `import` - The import's name.
 fn pe64(code: &[u8], import: &str) -> Program {
-    let mut bytes = vec![0u8; 0x3000];
+    let mut bytes = vec![0u8; 0x4000];
     bytes[..code.len()].copy_from_slice(code);
     bytes[0x1010..0x1020].copy_from_slice(&UNKNOWN_BYTES);
     bytes[0x1020..0x1030].copy_from_slice(&D3D11_DEVICE);
     bytes[0x2000..0x2010].copy_from_slice(&D3D11_DEVICE);
+    for at in [0x800, 0x2010, 0x3000] {
+        bytes[at..at + 16].copy_from_slice(&UNKNOWN_BYTES);
+    }
     let mut p = Program::raw(
         bytes,
         Arch::X86_64,
@@ -106,6 +121,10 @@ fn pe64(code: &[u8], import: &str) -> Program {
             Section::mapped(".text", 0x1_4000_1000, 0, 0x1000, false, true),
             Section::mapped(".rdata", 0x1_4000_2000, 0x1000, 0x1000, false, false),
             Section::mapped(".data", WRITABLE, 0x2000, 0x1000, true, false),
+            Section {
+                readable: false,
+                ..Section::mapped(".noread", UNREADABLE, 0x3000, 0x1000, false, false)
+            },
         ],
     );
     p.format = BinaryFormat::Pe;
@@ -237,4 +256,31 @@ fn an_sdk_guid_pointer_is_a_guid_parameter() {
         "{text}"
     );
     assert!(text.contains("->Release()"), "{text}");
+}
+
+/// Only a GUID in read-only data is spelled: the same bytes in code, in
+/// writable data or in a section no one may read stay a bare address, in
+/// the text and in the calls rows.
+#[test]
+fn a_guid_outside_read_only_data_is_not_spelled() {
+    for class in [IN_CODE, IN_DATA, UNREADABLE] {
+        let mut code = vec![
+            0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+            0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
+            0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+        ];
+        create(&mut code, class);
+        code.extend_from_slice(&[
+            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+            0xc3, // ASM: ret
+        ]);
+        let p = pe64(&code, "ole32.dll!CoCreateInstance");
+        let text = decompiled(&p, 0x1_4000_1000);
+        let a = Analysis::compute(&p);
+        let rows = calls_tsv(&p, &a, &Overlay::default(), "CoCreateInstance").expect("calls");
+        for out in [&text, &rows] {
+            assert!(out.contains("CoCreateInstance("), "{class:#x}: {out}");
+            assert!(!out.contains("/* {12345678"), "{class:#x}: {out}");
+        }
+    }
 }
