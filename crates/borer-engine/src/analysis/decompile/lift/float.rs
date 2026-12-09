@@ -125,6 +125,7 @@ impl Exec<'_, '_> {
             return;
         };
         let x = self.val(instr, 0);
+        self.note_float_read(instr, 0, &x);
         let bits = lane_mask(abs, ty, broadcast)
             .filter(|_| self.ctx.bitness == 64 && !self.mask_negates(instr, ty));
         let operand = match &x {
@@ -242,6 +243,25 @@ impl Exec<'_, '_> {
             None
         };
         if let Some(s) = slot {
+            self.ctx.frame.note_float_use(s);
+        }
+    }
+
+    /// Records that a float operation reads a value a move copied from a
+    /// slot into any register that still holds it ([`Exec::copied`]): the
+    /// slot holds a float.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    fn note_copied(&mut self, v: &Expr) {
+        let slots: Vec<i64> = self
+            .copied
+            .values()
+            .filter(|(_, c)| c == v)
+            .map(|&(s, _)| s)
+            .collect();
+        for s in slots {
             self.ctx.frame.note_float_use(s);
         }
     }
@@ -1237,6 +1257,11 @@ impl Exec<'_, '_> {
                 .iter()
                 .any(|v| matches!(***v, Expr::Var(Key::Param(_))) && !self.float_param(v))
         {
+            for arg in &args {
+                if let Expr::Call(_, inner) = arg {
+                    inner.iter().for_each(|v| self.note_copied(v));
+                }
+            }
             let upper = upper.clone();
             self.write_scalar_lane(instr, select, ty, &upper);
             return;

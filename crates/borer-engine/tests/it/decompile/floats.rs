@@ -1181,3 +1181,44 @@ fn a_subnormal_an_sse_operation_reads_from_its_copy_keeps_its_slot_a_float() {
     let text = runs_agree(&program64(&code), 0x1_4000_1000);
     assert!(text.contains("\ndouble local_10;\n"), "{text}");
 }
+
+/// A subnormal a sign mask or a blend reads keeps its slot a float.
+///
+/// After the call of [`escaped_slot`] and `movsd xmm0,[rsp+0x20]`,
+/// `andpd xmm0,[rip+0xfdb]` clears the sign with the mask at
+/// 0x140002000, and `movapd xmm1,xmm4; cmpltsd xmm1,xmm5; movapd
+/// xmm2,xmm1; andnpd xmm2,xmm0; andpd xmm1,xmm6; orpd xmm1,xmm2; movapd
+/// xmm0,xmm1` selects the copy or `xmm6` on a compare of two other
+/// registers: either is a float operation on the copy, so the slot holds
+/// a double.
+#[test]
+fn a_subnormal_a_mask_or_a_blend_reads_keeps_its_slot_a_float() {
+    let mask = escaped_slot(
+        &[],
+        &[
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
+            0x66, 0x0f, 0x54, 0x05, 0xdb, 0x0f, 0x00, 0x00, // ASM: andpd xmm0,[rip+0xfdb]
+        ],
+    );
+    let data: Vec<u8> = [i64::MAX.cast_unsigned(); 2]
+        .iter()
+        .flat_map(|m| m.to_le_bytes())
+        .collect();
+    let text = decompiled(&program64_with_data(&mask, &data), 0x1_4000_1000);
+    assert!(text.contains("\ndouble local_10;\n"), "{text}");
+    let blend = escaped_slot(
+        &[],
+        &[
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
+            0x66, 0x0f, 0x28, 0xcc, // ASM: movapd xmm1,xmm4
+            0xf2, 0x0f, 0xc2, 0xcd, 0x01, // ASM: cmpltsd xmm1,xmm5
+            0x66, 0x0f, 0x28, 0xd1, // ASM: movapd xmm2,xmm1
+            0x66, 0x0f, 0x55, 0xd0, // ASM: andnpd xmm2,xmm0
+            0x66, 0x0f, 0x54, 0xce, // ASM: andpd xmm1,xmm6
+            0x66, 0x0f, 0x56, 0xca, // ASM: orpd xmm1,xmm2
+            0x66, 0x0f, 0x28, 0xc1, // ASM: movapd xmm0,xmm1
+        ],
+    );
+    let text = decompiled(&program64(&blend), 0x1_4000_1000);
+    assert!(text.contains("\ndouble local_10;\n"), "{text}");
+}
