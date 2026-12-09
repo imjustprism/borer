@@ -206,7 +206,7 @@ impl Exec<'_, '_> {
     ///
     /// * `v` - The value.
     /// * `ty` - The lane, [`Ty::F32`] or [`Ty::F64`].
-    pub(super) fn float_lane(&mut self, v: Expr, ty: Ty) -> Expr {
+    pub(super) fn read_float_operand(&mut self, v: Expr, ty: Ty) -> Expr {
         if let Expr::Var(Key::Slot(k)) = v {
             self.ctx.frame.note_float_use(k);
         }
@@ -219,7 +219,7 @@ impl Exec<'_, '_> {
     }
 
     /// Returns operand `k` of a scalar float operation in the lane it
-    /// reads ([`Exec::float_lane`]).
+    /// reads ([`Exec::read_float_operand`]).
     ///
     /// # Arguments
     ///
@@ -228,7 +228,7 @@ impl Exec<'_, '_> {
     /// * `ty` - The lane, [`Ty::F32`] or [`Ty::F64`].
     pub(super) fn operand_lane(&mut self, instr: &Instruction, k: u32, ty: Ty) -> Expr {
         let v = self.val(instr, k);
-        self.float_lane(v, ty)
+        self.read_float_operand(v, ty)
     }
 
     /// The float a conversion reads from operand `k`, at width `from`.

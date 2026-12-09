@@ -521,7 +521,7 @@ impl Exec<'_, '_> {
             {
                 let ty = scalar_ty(mn);
                 let upper = self.val(instr, 0);
-                let l = self.float_lane(upper.clone(), ty);
+                let l = self.read_float_operand(upper.clone(), ty);
                 let r = self.operand_lane(instr, 1, ty);
                 let v = match mn {
                     Mnemonic::Addsd => self.unsigned_to_double(&l, &r),
@@ -546,7 +546,7 @@ impl Exec<'_, '_> {
             {
                 let ty = scalar_ty(mn);
                 let upper = self.val(instr, 1);
-                let l = self.float_lane(upper.clone(), ty);
+                let l = self.read_float_operand(upper.clone(), ty);
                 let r = self.operand_lane(instr, 2, ty);
                 let v = fold(float_op(mn), l, r, bits);
                 self.write_scalar_lane(instr, v, ty, &upper);
