@@ -1626,13 +1626,12 @@ impl Program {
     /// # Returns
     ///
     /// The fixed-up words' addresses, in table order for a PE and address
-    /// order for an ELF or a Mach-O, at most a million; empty for any other
-    /// file or one with no relocations. A PE word whose address would pass
-    /// the top of the address space ([`rva_to_va`]) is left out.
+    /// order for an ELF or a Mach-O; empty for any other file or one with no
+    /// relocations. A PE's are every word its table holds, two bytes of the
+    /// file each, so the file's size bounds them; a PE word whose address
+    /// would pass the top of the address space ([`rva_to_va`]) is left out.
     #[must_use]
     pub fn relocated_words(&self) -> Vec<u64> {
-        /// Most relocated words read, whatever the table claims.
-        const WORDS_MAX: usize = 1 << 20;
         /// `IMAGE_REL_BASED_HIGHLOW`, a 32-bit address.
         const HIGHLOW: u16 = 3;
         /// `IMAGE_REL_BASED_DIR64`, a 64-bit address.
@@ -1658,7 +1657,7 @@ impl Program {
         };
         let wanted = if self.is_64 { DIR64 } else { HIGHLOW };
         let mut at = 0usize;
-        while at + 8 <= table.len() && out.len() < WORDS_MAX {
+        while at + 8 <= table.len() {
             let (Some(page), Some(block)) = (u32_le(table, at), u32_le(table, at + 4)) else {
                 break;
             };
@@ -1678,7 +1677,6 @@ impl Program {
             }
             at += block;
         }
-        out.truncate(WORDS_MAX);
         out
     }
 

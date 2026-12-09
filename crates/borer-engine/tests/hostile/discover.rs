@@ -14,7 +14,8 @@
 //!
 //! The address bits discovery keeps are sized by the code the file holds:
 //! not per walker thread, not by a section's stated memory size, and not
-//! once per section that maps the same file bytes.
+//! once per section that maps the same file bytes. A base relocation table
+//! of more than a million words gives discovery every word.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -24,8 +25,8 @@ use borer_engine::program::Program;
 use borer_engine::progress::Workers;
 
 use super::{
-    CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, elfgen, load, measured, pe, put16,
-    put32, serial, text,
+    BASE_RELOC_DIR, CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, elfgen, load, measured,
+    pe, put16, put32, serial, text,
 };
 
 /// The exception directory's slot.
@@ -496,4 +497,34 @@ fn a_section_table_that_overstates_code_sizes_no_bits() {
         vast < base + 4 * len,
         "a vast section held {vast} bytes, the sound image {base}"
     );
+}
+
+/// A base relocation table of more than a million words in one page block
+/// yields every word, the last one too.
+///
+/// The reader stopped at 2^20 words and said nothing, so discovery took the
+/// first 1,048,576 of these 1,048,577 for the whole table.
+#[test]
+fn a_base_relocation_table_past_a_million_words_is_read_whole() {
+    let _serial = serial();
+    const RELOC: u32 = 0x2000;
+    const BLOCK: usize = 8 + 2 * 1_048_577;
+    let mut reloc = vec![0u8; BLOCK];
+    put32(&mut reloc, 0, 0x1000);
+    put32(&mut reloc, 4, u32::try_from(BLOCK).expect("fits"));
+    for at in (8..BLOCK).step_by(2) {
+        put16(&mut reloc, at, 0xa008);
+    }
+    put16(&mut reloc, BLOCK - 2, 0xa010);
+    let p = load(pe(
+        &[
+            Sec::sound(".text", 0x1000, text(), CODE),
+            Sec::sound(".reloc", RELOC, reloc, DATA),
+        ],
+        &[(BASE_RELOC_DIR, RELOC, u32::try_from(BLOCK).expect("fits"))],
+    ));
+    let words = p.relocated_words();
+    assert_eq!(words.len(), 1_048_577);
+    assert_eq!(words.first(), Some(&(IMAGE_BASE + 0x1008)));
+    assert_eq!(words.last(), Some(&(IMAGE_BASE + 0x1010)));
 }
