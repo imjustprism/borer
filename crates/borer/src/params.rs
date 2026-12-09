@@ -125,7 +125,7 @@ pub(crate) struct LoadProjectParams {
 pub(crate) struct LiveAttachParams {
     /// Name or pid.
     pub(crate) process: String,
-    /// Module or base, if renamed.
+    /// Module, or process base; names then rest on it.
     pub(crate) image: Option<String>,
 }
 

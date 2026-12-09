@@ -556,7 +556,7 @@ impl BorerServer {
     ///
     /// Never; detaching with nothing attached is a no-op.
     #[tool(
-        description = "Detach from the attached process, dropping its watches and scan sets.",
+        description = "Detach, dropping watches and scan sets.",
         meta = effects(&[Effect::ChangesSession]),
         annotations(
             read_only_hint = false,
