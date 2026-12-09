@@ -1423,8 +1423,16 @@ mod tests {
                     .to_owned()
             )
         );
-        let cafe = super::stated_base(&modules, "cafe").unwrap_err();
-        assert!(cafe.starts_with("no module is named cafe; "), "{cafe}");
+        assert_eq!(
+            super::stated_base(&modules, "7ff6a0000000"),
+            Err("no module is named 7ff6a0000000; the process has 6 modules, among them host.exe, ntdll.dll, NTDLL.DLL, d3d11.dll, face.exe, face.dll; a base is written 0x7ff6a0000000".to_owned())
+        );
+        assert_eq!(
+            super::stated_base(&modules, "0x7ff6a0000000"),
+            Ok(0x7ff6_a000_0000)
+        );
+        let title = super::stated_base(&modules, "title.exe").unwrap_err();
+        assert!(!title.contains("0x"), "{title}");
         assert!(super::stated_base(&modules, "title.exe").is_err());
     }
 

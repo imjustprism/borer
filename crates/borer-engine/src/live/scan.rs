@@ -655,7 +655,8 @@ pub fn module_named<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module,
 ///
 /// When none has the name, or several do (`game` for `game.exe` and
 /// `game.dll`, or the two `ntdll.dll` of a WOW64 process); the message
-/// lists them or some that exist.
+/// lists them or some that exist, and says a base takes `0x` when the
+/// name is all hex digits.
 fn module_by_name<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module, String> {
     let want = name.trim().to_lowercase();
     let mut hits = modules.iter().filter(|m| {
@@ -664,10 +665,16 @@ fn module_by_name<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module, S
     });
     let Some(first) = hits.next() else {
         let some: Vec<&str> = modules.iter().take(8).map(|m| m.name.as_str()).collect();
+        let hex = !want.is_empty() && want.bytes().all(|b| b.is_ascii_hexdigit());
         return Err(format!(
-            "no module is named {name}; the process has {} modules, among them {}",
+            "no module is named {name}; the process has {} modules, among them {}{}",
             modules.len(),
-            some.join(", ")
+            some.join(", "),
+            if hex {
+                format!("; a base is written 0x{want}")
+            } else {
+                String::new()
+            }
         ));
     };
     let rest: Vec<&Module> = hits.collect();
