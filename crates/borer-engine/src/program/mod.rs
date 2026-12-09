@@ -1665,7 +1665,10 @@ impl Program {
             if block < 8 {
                 break;
             }
-            let end = (at + block).min(table.len());
+            let Some(next) = at.checked_add(block) else {
+                break;
+            };
+            let end = next.min(table.len());
             let page = rva_to_va(self.image_base, page);
             for e in table[at + 8..end].chunks_exact(2) {
                 let entry = u16::from_le_bytes([e[0], e[1]]);
@@ -1675,7 +1678,7 @@ impl Program {
                     out.push(va);
                 }
             }
-            at += block;
+            at = next;
         }
         out
     }

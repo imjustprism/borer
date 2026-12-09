@@ -15,7 +15,8 @@
 //! The address bits discovery keeps are sized by the code the file holds:
 //! not per walker thread, not by a section's stated memory size, and not
 //! once per section that maps the same file bytes. A base relocation table
-//! of more than a million words gives discovery every word.
+//! of more than a million words gives discovery every word, and a block
+//! whose stated size runs past the address space ends the table there.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -527,4 +528,34 @@ fn a_base_relocation_table_past_a_million_words_is_read_whole() {
     assert_eq!(words.len(), 1_048_577);
     assert_eq!(words.first(), Some(&(IMAGE_BASE + 0x1008)));
     assert_eq!(words.last(), Some(&(IMAGE_BASE + 0x1010)));
+}
+
+/// A base relocation block whose stated size would wrap a 32-bit `usize`
+/// ends the table and keeps the words of the blocks before it.
+///
+/// The reader added the size to its offset unchecked: on a 32-bit build
+/// (wasm) `12 + 0xffff_fffc` wrapped to 8 and the slice from 20 to 8
+/// panicked.
+#[test]
+fn a_base_relocation_block_past_the_address_space_ends_the_table() {
+    let _serial = serial();
+    const RELOC: u32 = 0x2000;
+    let mut reloc = vec![0u8; 0x40];
+    put32(&mut reloc, 0, 0x1000);
+    put32(&mut reloc, 4, 12);
+    put16(&mut reloc, 8, 0xa008);
+    put32(&mut reloc, 12, 0x1000);
+    put32(&mut reloc, 16, 0xffff_fffc);
+    put16(&mut reloc, 20, 0xa010);
+    let p = load(pe(
+        &[
+            Sec::sound(".text", 0x1000, text(), CODE),
+            Sec::sound(".reloc", RELOC, reloc, DATA),
+        ],
+        &[(BASE_RELOC_DIR, RELOC, 0x40)],
+    ));
+    assert_eq!(
+        p.relocated_words(),
+        vec![IMAGE_BASE + 0x1008, IMAGE_BASE + 0x1010]
+    );
 }
