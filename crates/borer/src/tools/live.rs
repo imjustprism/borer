@@ -109,9 +109,7 @@ pub(crate) fn stated_base(modules: &[live::Module], text: &str) -> Result<u64, S
     if hex_prefixed(text) {
         return parse_addr(text).ok_or_else(|| format!("{text} is not an address"));
     }
-    live::scan::module_named(modules, text)
-        .map(|m| m.base)
-        .map_err(String::from)
+    live::scan::module_named(modules, text).map(|m| m.base)
 }
 
 /// An image base the agent stated at attach, and the binary it holds.
