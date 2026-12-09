@@ -1437,7 +1437,11 @@ fn a_hidden_tls_entry_a_section_holds_reads_as_the_file_states_it() {
 /// The TLS directory starts `.rdata`, which is `rdata`, and its callbacks
 /// run from 0x20; a section over the headers has the row that covers the
 /// entry, and `dirs` are the other data directories.
-fn entangled_tls(mut rdata: Vec<u8>, callbacks: usize, dirs: &[(usize, u32, u32)]) -> Vec<u8> {
+pub(super) fn entangled_tls(
+    mut rdata: Vec<u8>,
+    callbacks: usize,
+    dirs: &[(usize, u32, u32)],
+) -> Vec<u8> {
     let mut code = vec![0u8; 0x200];
     code[0] = 0xc3;
     put32(&mut rdata, 12, 0x40_2020);

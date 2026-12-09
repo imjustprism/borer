@@ -3,7 +3,9 @@
 use borer_engine::headers::ExportsUnread;
 use borer_engine::program::SymbolKind;
 
-use super::tables::{RDATA, exports_then_delay, of_kind, shared, within_the_heap_bar};
+use super::tables::{
+    RDATA, entangled_tls, exports_then_delay, of_kind, shared, within_the_heap_bar,
+};
 use super::{DATA, IMPORT_DIR, PE_AT, Sec, descriptor, load, pe, pe32, put16, put32, serial};
 
 /// The delay-load directory's slot.
@@ -301,6 +303,23 @@ fn an_export_table_one_past_what_is_left_is_refused() {
         shared(281, 5)
     );
     assert!(summary.contains(&note), "{summary}");
+}
+
+/// An entangled TLS list of 32,769 callbacks left for the parser, in a file
+/// whose debug directory maps nowhere, loads within the heap bar.
+///
+/// The failed strict parse makes the load check which tables fail it. That
+/// check parsed the list again while the parser's list was still held: two
+/// lists of 65,536 slots at once, past the bar.
+#[test]
+fn a_strict_check_beside_a_kept_tls_list_stays_within_the_heap_bar() {
+    let _serial = serial();
+    const CALLBACKS: usize = 32_769;
+    let rdata = vec![0u8; 0x20 + (CALLBACKS + 1) * 4];
+    let b = entangled_tls(rdata, CALLBACKS, &[(6, 0x9_0000, 28)]);
+    assert_eq!(b.len(), 133_632);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.headers.tls_callbacks, vec![0x40_1000; CALLBACKS]);
 }
 
 /// A debug directory only the first section row past the rows read maps

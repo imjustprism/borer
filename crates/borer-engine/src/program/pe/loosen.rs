@@ -543,7 +543,9 @@ pub(super) fn disarm(bytes: &[u8]) -> [Option<Entry>; HIDDEN.len()] {
 /// for a PE32's four-byte words, up to four with the slack of a vector grown
 /// by doubling. [`give_back`] drops that list before borer reads its own
 /// ([`read_tls`]), reserved at its exact length, two bytes of heap per file
-/// byte, so the two are never held at once. The cap holds the parser's list
+/// byte, so the two are never held at once; the strict checks of
+/// [`give_back`] ([`strict_errors`]) parse the list again only once the
+/// parser's is dropped, and drop each at once. The cap holds the parser's list
 /// to about 1.5 MiB at its peak. The entangled files the tests build to keep
 /// their entries are at most 133,632 bytes, the one that keeps a TLS list of
 /// 32,769 callbacks.
@@ -678,11 +680,13 @@ const SECTOR: u64 = 0x200;
 ///
 /// goblin 0.10.7's TLS parse (`pe/tls.rs`) maps four directory fields and
 /// then at most one callback per word of the file from where
-/// `AddressOfCallBacks` maps, each by a scan of every row, and a failed
-/// strict parse is followed by a permissive one: at most 2 * (`len` / 4 +
-/// 5) * `rows` <= `len` * `rows`. The bound, `len` * (`rows` + `run` + 1)
-/// with `run` the longest stretch of the file without a NUL, is looser than
-/// that, so a walk left in place costs at most [`WALK_MAX`].
+/// `AddressOfCallBacks` maps, each by a scan of every row. A failed strict
+/// parse is followed by a permissive one, and [`give_back`]'s strict checks
+/// ([`strict_errors`]) walk it twice more: at most 4 * (`len` / 4 + 5) *
+/// `rows` = (`len` + 20) * `rows`, where 20 * `rows` is below `len` since
+/// each row takes 40 bytes of the file. The bound, `len` * (`rows` +
+/// `run` + 1) with `run` the longest stretch of the file without a NUL, is
+/// looser than that, so a walk left in place costs at most [`WALK_MAX`].
 ///
 /// # Arguments
 ///
@@ -740,10 +744,10 @@ pub(in crate::program) fn give_back<'b>(
         .iter()
         .flatten()
         .any(|h| h.slot != EXPORT_SLOT && !h.fate.zeroed());
+    pe.tls_data = None;
     let before = why
         .is_some()
         .then(|| strict_errors(pe, bytes, &strict, tls));
-    pe.tls_data = None;
     let table = section_table(bytes);
     let mut rows = false;
     for h in l.entries.iter().flatten() {
