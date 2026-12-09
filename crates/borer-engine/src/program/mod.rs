@@ -1024,8 +1024,8 @@ impl Program {
     /// executable `<flat>` section and [`Program::flat_fallback`] is set. The
     /// import, delay-load and export tables, read in that order, share one
     /// allowance of one symbol per 20 file bytes, less what the section rows
-    /// and the exception table's lists, each reserved for exactly what it
-    /// holds, take. An import table whose descriptors and entries pass it, or
+    /// and the exception table's lists, each reserved for the most it may
+    /// hold, take. An import table whose descriptors and entries pass it, or
     /// 65,536, is not read ([`Headers::implausible_imports`]); nor is a
     /// delay-load table past what the imports left or 65,536, named in a
     /// warning ([`Headers::lenient`]), nor an export table that claims more

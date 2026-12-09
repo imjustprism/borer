@@ -1568,8 +1568,8 @@ pub(super) const EXTENT_HEAP: usize = 16;
 /// ([`ExceptionHandler`](crate::headers::ExceptionHandler)).
 pub(super) const HANDLER_HEAP: usize = 24;
 
-/// What an image's exception directory states, each table sized to what
-/// it holds ([`gather`]).
+/// What an image's exception directory states, each table reserved for
+/// the most it may hold ([`gather`]).
 #[derive(Debug, Default)]
 pub(super) struct Unwinds {
     /// The functions' extents, in table order.
@@ -1604,31 +1604,26 @@ enum Unwound {
 }
 
 /// Returns the tables of the entries `entries` yields, each reserved for
-/// exactly what it takes.
+/// the most of its kind the caller counted without parsing an entry.
 ///
-/// The entries are walked twice, once to count and once to fill, so that
-/// no table grows by doubling and none is held twice while it moves.
+/// The counts are upper bounds, so that no table grows by doubling and none
+/// is held twice while it moves.
 ///
 /// # Arguments
 ///
-/// * `entries` - Yields the directory's entries afresh at each call.
-fn gather<I: Iterator<Item = Unwound>>(entries: impl Fn() -> I) -> Unwinds {
-    let (mut functions, mut handlers, mut chunks) = (0usize, 0usize, 0usize);
-    for entry in entries() {
-        match entry {
-            Unwound::Function(_, handler) => {
-                functions += 1;
-                handlers += usize::from(handler.is_some());
-            }
-            Unwound::Chunk(_) => chunks += 1,
-        }
-    }
+/// * `(functions, handlers, chunks)` - The most functions, handlers and
+///   chunks the entries may yield.
+/// * `entries` - The directory's entries.
+fn gather(
+    (functions, handlers, chunks): (usize, usize, usize),
+    entries: impl Iterator<Item = Unwound>,
+) -> Unwinds {
     let mut out = Unwinds {
         functions: Vec::with_capacity(functions),
         handlers: Vec::with_capacity(handlers),
         chunks: Vec::with_capacity(chunks),
     };
-    for entry in entries() {
+    for entry in entries {
         match entry {
             Unwound::Function(extent, handler) => {
                 out.functions.push(extent);
@@ -1721,7 +1716,19 @@ pub(super) fn arm64_pdata(
             Unwound::Function((start, end), None)
         })
     };
-    gather(|| ex.functions_arm64().flatten().filter_map(entry))
+    let rows = || ex.functions_arm64().flatten();
+    let chunks = rows()
+        .filter(|rf| rf.flag() == ARM64_PDATA_PACKED_UNWIND_FRAGMENT)
+        .count();
+    let functions = rows()
+        .filter(|rf| {
+            matches!(
+                rf.flag(),
+                ARM64_PDATA_PACKED_UNWIND_FUNCTION | ARM64_PDATA_REF_TO_FULL_XDATA
+            )
+        })
+        .count();
+    gather((functions, 0, chunks), rows().filter_map(entry))
 }
 
 /// Returns what an x64 or ARM64 image's exception directory states.
@@ -1765,8 +1772,9 @@ fn pdata(pe: &goblin::pe::PE<'_>, bytes: &[u8], base: u64, sections: &[super::Se
 ///
 /// # Returns
 ///
-/// The tables read. goblin parses each unwind info, so the caller runs
-/// this under [`caught`].
+/// The tables read. The entries are counted first from each unwind info's
+/// first byte alone, then goblin parses those of a version it reads, so
+/// the caller runs this under [`caught`].
 pub(super) fn x64_pdata(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
@@ -1795,19 +1803,37 @@ pub(super) fn x64_pdata(
         return Unwinds::default();
     };
     let held = dir.len.min(bytes.len().saturating_sub(dir.off));
-    let entry = |k: usize| {
-        let rf = dir.at(bytes, k.checked_mul(RUNTIME_FUNCTION_LEN)?)?;
-        let extent = rva_to_va(base, rf.begin_address)
-            .zip(rva_to_va(base, rf.end_address))
-            .filter(|(start, end)| start < end)?;
-        let Some((u, at)) = unwind_rva(bytes, rf, dir)
-            .and_then(|rva| layout.map(rva))
-            .and_then(|at| Some((UnwindInfo::parse(bytes, at.off).ok()?, at)))
+    let rows = || {
+        (0..held / RUNTIME_FUNCTION_LEN).filter_map(|k| {
+            let rf = dir.at(bytes, k.checked_mul(RUNTIME_FUNCTION_LEN)?)?;
+            let extent = rva_to_va(base, rf.begin_address)
+                .zip(rva_to_va(base, rf.end_address))
+                .filter(|(start, end)| start < end)?;
+            Some((rf, extent))
+        })
+    };
+    let info = |rf| {
+        let at = unwind_rva(bytes, rf, dir).and_then(|rva| layout.map(rva))?;
+        let head = *bytes.get(at.off)?;
+        matches!(head & UNWIND_VERSION, 1 | 2).then_some((at, head >> 3))
+    };
+    let (mut functions, mut handlers, mut chunks) = (0usize, 0usize, 0usize);
+    for (rf, _) in rows() {
+        functions += 1;
+        match info(rf).map(|(_, flags)| flags) {
+            Some(flags) if flags & UNW_CHAINED != 0 => chunks += 1,
+            Some(flags) if flags & UNW_HANDLER != 0 => handlers += 1,
+            _ => {}
+        }
+    }
+    let entry = |(rf, extent): (_, (u64, u64))| {
+        let Some((u, at)) =
+            info(rf).and_then(|(at, _)| Some((UnwindInfo::parse(bytes, at.off).ok()?, at)))
         else {
-            return Some(Unwound::Function(extent, None));
+            return Unwound::Function(extent, None);
         };
         if u.chained_info.is_some() {
-            return Some(Unwound::Chunk(extent));
+            return Unwound::Chunk(extent);
         }
         let handler = match u.handler {
             Some(ExceptionHandler(handler, data) | TerminationHandler(handler, data)) => {
@@ -1823,10 +1849,19 @@ pub(super) fn x64_pdata(
             }
             None => None,
         };
-        Some(Unwound::Function(extent, handler))
+        Unwound::Function(extent, handler)
     };
-    gather(|| (0..held / RUNTIME_FUNCTION_LEN).filter_map(entry))
+    gather((functions, handlers, chunks), rows().map(entry))
 }
+
+/// The bits of an x64 unwind info's first byte that state its version.
+const UNWIND_VERSION: u8 = 0b111;
+
+/// `UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER`: the unwind info names a handler.
+const UNW_HANDLER: u8 = 0b011;
+
+/// `UNW_FLAG_CHAININFO`: the unwind info chains to another entry's.
+const UNW_CHAINED: u8 = 0b100;
 
 /// Bytes of one x64 `RUNTIME_FUNCTION` entry.
 const RUNTIME_FUNCTION_LEN: usize = 12;
