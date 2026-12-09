@@ -1348,13 +1348,26 @@ fn read_tls(
         let at = first.saturating_add(from_usize(k).saturating_mul(from_usize(word)));
         tls_slot(bytes, layout, word, &headers, at)
     };
-    let limit = (bytes.len() / word).min(TLS_CALLBACKS_MAX).min(left);
+    let (words, limit) = (
+        bytes.len() / word,
+        (bytes.len() / word).min(TLS_CALLBACKS_MAX).min(left),
+    );
+    let why = if limit == TLS_CALLBACKS_MAX {
+        "the most a list is read to".to_owned()
+    } else if limit == words {
+        "one per word of the file".to_owned()
+    } else {
+        format!(
+            "what the tables read before it left of the {}, and {TLS_FLOOR} more",
+            tables.allowance.why()
+        )
+    };
     let mut k = 0;
     let keep = loop {
         let damage = match slot(k) {
             Slot::Callback(_) if k == limit => {
                 tables.notes.push(format!(
-                    "the TLS callback list runs past {limit} entries: the rest is not read"
+                    "the TLS callback list runs past {limit} entries, {why}: the rest is not read"
                 ));
                 tables.tls.list = crate::headers::TlsList::Cut;
                 break limit;

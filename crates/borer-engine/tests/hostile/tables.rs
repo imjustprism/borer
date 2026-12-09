@@ -1187,7 +1187,9 @@ fn a_tls_list_longer_than_the_files_words_is_cut_at_them() {
     assert_eq!(p.headers.tls_callbacks, vec![0x1_4000_1000; 4_416]);
     assert_eq!(
         tls_notes(&p),
-        ["the TLS callback list runs past 4416 entries: the rest is not read"]
+        [
+            "the TLS callback list runs past 4416 entries, one per word of the file: the rest is not read"
+        ]
     );
     tls_counted(&p, "at least 4416");
 }
@@ -1297,7 +1299,9 @@ fn many_tls_callbacks_behind_many_rows_load_within_the_bound() {
     assert_eq!(p.headers.tls_index, Some(0x1_4000_2028));
     assert_eq!(
         tls_notes(&p),
-        ["the TLS callback list runs past 65536 entries: the rest is not read"]
+        [
+            "the TLS callback list runs past 65536 entries, the most a list is read to: the rest is not read"
+        ]
     );
     assert_eq!(
         tls_line(&p),
@@ -1474,6 +1478,11 @@ fn a_tls_list_beside_imports_at_the_allowance_stays_within_the_heap_bar() {
     let p = within_the_heap_bar(b);
     assert_eq!(p.headers.implausible_imports, None);
     assert_eq!(p.headers.tls_callbacks.len(), 1_011);
+    let note = format!(
+        "the TLS callback list runs past 1011 entries, what the tables read before it left of the {}, and 32 more: the rest is not read",
+        shared(8_320, 8)
+    );
+    assert!(p.headers.lenient.contains(&note), "{:?}", p.headers.lenient);
     assert!(p.headers.tls_callbacks.iter().all(|&c| c == 0x40_1000));
 }
 
