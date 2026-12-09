@@ -79,7 +79,8 @@ fn tiny_pe_importing() -> Vec<u8> {
 }
 
 /// The import table lists at once, over MCP and at the CLI, and says that
-/// what references an import is not known yet.
+/// what references an import is not known yet; once the analysis is held,
+/// the import nothing references is marked so.
 #[test]
 fn an_import_table_lists_before_the_analysis() {
     let file = std::env::temp_dir().join(format!("borer_imports_{}.exe", std::process::id()));
@@ -88,11 +89,17 @@ fn an_import_table_lists_before_the_analysis() {
     let mut client = Client::start(&shown);
     let listed = client.text("symbols", "{}");
     let session = read(&mut client, "borer://session").expect("answers");
+    client.text("functions", r#"{"count_only":true}"#);
+    let held = client.text("symbols", "{}");
     client.finish();
     let (ok, at_cli) = run_env(None, &[], &["symbols", &shown]);
     std::fs::remove_file(&file).ok();
     assert_eq!(without_evidence(&listed), UNCHECKED);
     assert!(session.contains(NOT_ANALYZED), "{session}");
+    assert_eq!(
+        without_evidence(&held),
+        "# showing 1 of 1 symbols\n# kind addr name\n# module: KERNEL32.dll\nimport 0x140001160 Sleep  unreferenced\n"
+    );
     assert!(ok, "{at_cli}");
     assert_eq!(at_cli, UNCHECKED);
 }
