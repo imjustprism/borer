@@ -117,9 +117,9 @@ pub(crate) fn stated_base(modules: &[live::Module], text: &str) -> Result<u64, S
 pub(crate) struct Stated {
     /// The image's base in the process.
     pub(crate) base: u64,
-    /// The SHA-256 of the binary it was stated for ([`Program::digest`]);
-    /// `None` when nothing was loaded at attach, so the first binary mapped
-    /// takes it.
+    /// The SHA-256 of the first binary mapped at it ([`Program::digest`]),
+    /// the only one it applies to from then on; `None` until a mapping at
+    /// it succeeds.
     pub(crate) digest: Option<[u8; 32]>,
 }
 
@@ -194,28 +194,37 @@ impl LiveSession {
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let digest = p.digest();
-        let stated = match &mut self.stated {
-            Some(s) if s.digest.is_none_or(|d| d == digest) => {
-                s.digest = Some(digest);
-                Some(s.base)
-            }
-            _ => None,
+        let (stated, mut out) = match self.stated {
+            Some(s) if s.digest.is_none_or(|d| d == digest) => (Some(s.base), String::new()),
+            Some(s) => (
+                None,
+                format!(
+                    "the base {:#x} stated at attach was mapped for another binary, so it is not used for {file}\n",
+                    s.base
+                ),
+            ),
+            None => (None, String::new()),
         };
         let (r, why) = match Rebase::of(p, &self.process, stated) {
             Ok(found) => found,
             Err(why) => {
-                let out = format!(
-                    "the loaded binary {file} is not mapped onto this process: {why}; static addresses and names do not apply, numbers are taken as live addresses, and reads use the process's {}-byte pointers\n",
+                let _ = writeln!(
+                    out,
+                    "the loaded binary {file} is not mapped onto this process: {why}; static addresses and names do not apply, numbers are taken as live addresses, and reads use the process's {}-byte pointers",
                     self.word
                 );
                 self.rebase = Err(why);
                 return out;
             }
         };
+        if let (Some(s), Some(_)) = (self.stated.as_mut(), stated) {
+            s.digest = Some(digest);
+        }
         self.rebase = Ok(r);
         self.word = word_size(Some(p));
-        let mut out = format!(
-            "image {file} at live {:#x} = static {:#x} ({:#x} bytes), {why}: static addresses and names rebase automatically\n",
+        let _ = writeln!(
+            out,
+            "image {file} at live {:#x} = static {:#x} ({:#x} bytes), {why}: static addresses and names rebase automatically",
             r.live_base,
             r.static_base,
             r.static_end - r.static_base
@@ -494,10 +503,7 @@ impl BorerServer {
             modules.len()
         );
         let mut session = LiveSession::new(proc);
-        session.stated = stated.map(|base| Stated {
-            base,
-            digest: self.loaded().map(|p| p.digest()),
-        });
+        session.stated = stated.map(|base| Stated { base, digest: None });
         out.push_str(&session.map(self.loaded().as_deref()));
         out.push_str("modules:\n");
         for m in modules.iter().take(ATTACH_MODULES) {
@@ -1563,15 +1569,21 @@ mod tests {
         assert!(!refused.message.contains("modules"), "{}", refused.message);
     }
 
-    /// A base stated for one binary is not taken by the next one loaded,
-    /// which maps by its own headers.
+    /// Loads `first` into a server that may attach anywhere, then attaches
+    /// it to this process stating the test binary's module as the image.
+    ///
+    /// # Returns
+    ///
+    /// The server, the test binary's path, and the attach answer.
     ///
     /// # Panics
     ///
-    /// When the next binary is mapped at the stated base or not mapped.
+    /// When the test binary has no path, `first` does not load, or the
+    /// attach is refused.
     #[cfg(windows)]
-    #[test]
-    fn a_stated_base_stays_with_its_binary() {
+    fn attach_stating_self(
+        first: Option<&std::path::Path>,
+    ) -> (crate::BorerServer, std::path::PathBuf, String) {
         use crate::params::LiveAttachParams;
         use rmcp::handler::server::wrapper::Parameters;
         let exe = std::env::current_exe().expect("the test binary has a path");
@@ -1579,18 +1591,32 @@ mod tests {
             live_any: true,
             ..crate::BorerServer::default()
         };
-        load_into(&server, &exe);
+        load_into(&server, first.unwrap_or(&exe));
         let name = exe
             .file_name()
             .expect("a file name")
             .to_string_lossy()
             .into_owned();
-        server
+        let attached = server
             .live_attach(Parameters(LiveAttachParams {
                 process: std::process::id().to_string(),
                 image: Some(name),
             }))
             .expect("attach to self");
+        (server, exe, attached)
+    }
+
+    /// A base stated for one binary is not taken by the next one loaded,
+    /// which maps by its own headers, and the answer says so.
+    ///
+    /// # Panics
+    ///
+    /// When the next binary is mapped at the stated base, not mapped, or
+    /// the answer is silent about the base.
+    #[cfg(windows)]
+    #[test]
+    fn a_stated_base_stays_with_its_binary() {
+        let (server, _, _) = attach_stating_self(None);
         let next = load_into(
             &server,
             std::path::Path::new(r"C:\Windows\System32\kernel32.dll"),
@@ -1601,6 +1627,36 @@ mod tests {
             "{next}"
         );
         assert!(!next.contains("# names rest on"), "{next}");
+        assert!(
+            next.contains(" stated at attach was mapped for another binary, so it is not used for kernel32.dll\n"),
+            "{next}"
+        );
+        server.live_detach().expect("detach");
+    }
+
+    /// A stated base that the binary loaded at attach does not map at stays
+    /// free for the next binary, which maps there with no note.
+    ///
+    /// # Panics
+    ///
+    /// When the first binary maps, or the next one is told the base is
+    /// another binary's.
+    #[cfg(windows)]
+    #[test]
+    fn a_stated_base_is_bound_only_by_a_mapping() {
+        let (server, exe, attached) = attach_stating_self(Some(std::path::Path::new(
+            r"C:\Windows\System32\kernel32.dll",
+        )));
+        assert!(
+            attached.contains("the loaded binary kernel32.dll is not mapped onto this process"),
+            "{attached}"
+        );
+        let next = load_into(&server, &exe);
+        assert!(
+            next.contains(", its headers match the file: static"),
+            "{next}"
+        );
+        assert!(!next.contains("another binary"), "{next}");
         server.live_detach().expect("detach");
     }
 }
