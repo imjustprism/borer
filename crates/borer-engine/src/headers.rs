@@ -96,8 +96,8 @@ impl ExportsUnread {
 }
 
 /// The symbols a PE's import, delay-load and export tables may add between
-/// them: one per 20 file bytes, less what the section rows and a copy of
-/// the file take of the same heap.
+/// them: one per 20 file bytes, less what the section rows, a copy of the
+/// file and the exception table take of the same heap.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TableAllowance {
     /// One symbol per 20 file bytes.
@@ -106,14 +106,17 @@ pub struct TableAllowance {
     pub rows: u64,
     /// The symbols the copy of the file the tables are read from takes.
     pub copy: u64,
+    /// The symbols the exception table's functions, chunks and handlers take.
+    pub exceptions: u64,
 }
 
 impl TableAllowance {
     /// Returns the symbols the tables may add.
     #[must_use]
     pub fn symbols(self) -> u64 {
+        let less = self.rows.saturating_add(self.copy);
         self.file
-            .saturating_sub(self.rows.saturating_add(self.copy))
+            .saturating_sub(less.saturating_add(self.exceptions))
     }
 
     /// Returns how a refusal note names the allowance and what shrank it.
@@ -121,6 +124,7 @@ impl TableAllowance {
         let less: Vec<String> = [
             (self.rows, "the section rows"),
             (self.copy, "the copy of the file the tables are read from"),
+            (self.exceptions, "the exception table"),
         ]
         .into_iter()
         .filter(|&(n, _)| n > 0)

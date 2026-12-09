@@ -1,12 +1,15 @@
 //! What the PE tables, sections and TLS callbacks share of a load's heap.
 
-use borer_engine::headers::ExportsUnread;
+use borer_engine::headers::{ExportsUnread, TableAllowance};
 use borer_engine::program::SymbolKind;
 
 use super::tables::{
     RDATA, entangled_tls, exports_then_delay, of_kind, shared, within_the_heap_bar,
 };
-use super::{DATA, IMPORT_DIR, PE_AT, Sec, descriptor, load, pe, pe32, put16, put32, serial};
+use super::{
+    CODE, DATA, EXCEPTION_DIR, EXPORT_DIR, IMAGE_BASE, IMPORT_DIR, OPTIONAL, PE_AT, Sec,
+    descriptor, load, pe, pe32, put16, put32, put64, serial, text,
+};
 
 /// The delay-load directory's slot.
 const DELAY_DIR: usize = 13;
@@ -466,4 +469,184 @@ fn rows_past_what_the_file_holds_are_cut_within_the_heap_bar() {
         );
         assert!(p.headers.lenient.contains(&note), "{:?}", p.headers.lenient);
     }
+}
+
+/// Bytes of the exception directory of [`pdata_beside_tables`]: 262,145 x64
+/// entries of 12 bytes, or 393,217 ARM64 entries of 8 bytes and 4 bytes past
+/// the size the directory states.
+const PDATA_LEN: usize = 3_145_740;
+
+/// Where `.pdata` maps, after `.rdata`.
+const PDATA_AT: u32 = 0x5000;
+
+/// Returns a PE32+ of `.text`, `.rdata` and a `.pdata` of [`PDATA_LEN`]
+/// bytes naming one function throughout.
+///
+/// `.rdata` holds 64 import and 64 delay-load descriptors sharing one table
+/// of 1,012 entries naming one name of 250 characters, and the unwind info
+/// `09 00 00 00` with a handler, which every x64 entry names; an ARM64
+/// entry packs a function of 4 bytes. `hidden` adds an export entry hidden
+/// from the parse over the headers a `.hdr` row maps, so that the readers
+/// take a copy of the file.
+fn pdata_beside_tables(arm64: bool, hidden: bool) -> Vec<u8> {
+    let mut rdata = vec![0u8; 0x3000];
+    let (name, thunks, hint, delay, unwind) = (0x514, 0x520, 0x2500, 0x2600, 0x2e40);
+    let rva = |at: usize| RDATA + u32::try_from(at).expect("fits");
+    for k in 0..64 {
+        descriptor(&mut rdata, k * 20, rva(thunks), rva(name), rva(thunks));
+        let at = delay + k * 32;
+        put32(&mut rdata, at, 1);
+        put32(&mut rdata, at + 4, rva(name));
+        put32(&mut rdata, at + 12, rva(thunks));
+        put32(&mut rdata, at + 16, rva(thunks));
+    }
+    rdata[name..name + 6].copy_from_slice(b"X.dll\0");
+    for k in 0..1_012 {
+        put64(&mut rdata, thunks + 8 * k, u64::from(rva(hint)));
+    }
+    rdata[hint + 2..hint + 252].fill(b'B');
+    rdata[unwind] = 9;
+    put32(&mut rdata, unwind + 4, 0x1000);
+    let mut pdata = vec![0u8; PDATA_LEN];
+    let (entry, stated) = if arm64 {
+        (8, PDATA_LEN - 4)
+    } else {
+        (12, PDATA_LEN)
+    };
+    for at in (0..stated).step_by(entry) {
+        put32(&mut pdata, at, 0x1000);
+        put32(&mut pdata, at + 4, if arm64 { 5 } else { 0x1006 });
+        if !arm64 {
+            put32(&mut pdata, at + 8, rva(unwind));
+        }
+    }
+    let mut secs = vec![
+        Sec::sound(".text", 0x1000, text(), CODE),
+        Sec::sound(".rdata", RDATA, rdata, DATA),
+        Sec::sound(".pdata", PDATA_AT, pdata, DATA),
+    ];
+    let mut dirs = vec![
+        (IMPORT_DIR, RDATA, 65 * 20),
+        (DELAY_DIR, rva(delay), 65 * 32),
+        (
+            EXCEPTION_DIR,
+            PDATA_AT,
+            u32::try_from(stated).expect("fits"),
+        ),
+    ];
+    if hidden {
+        secs.push(Sec::sound(".hdr", 0x40_0000, vec![0u8; 0x200], DATA));
+        dirs.push((EXPORT_DIR, u32::from_le_bytes(*b"K.dl"), u32::from(b'l')));
+    }
+    let mut b = pe(&secs, &dirs);
+    if hidden {
+        put32(&mut b, PE_AT + 24 + OPTIONAL + 3 * 40 + 20, 0);
+    }
+    if arm64 {
+        put16(&mut b, PE_AT + 4, 0xaa64);
+    }
+    b
+}
+
+/// Loads [`pdata_beside_tables`] within the heap bar and checks what its
+/// tables read.
+///
+/// # Arguments
+///
+/// * `arm64`, `hidden` - As [`pdata_beside_tables`] takes them.
+/// * `end` - The end of the one function, relative to the image base.
+/// * `handlers` - The handlers the exception table registers.
+/// * `allowance` - What the tables were allowed.
+/// * `imports` - The imports read: 64,768, or none once the allowance
+///   left refuses the import table.
+fn pdata_within_the_bar(
+    arm64: bool,
+    hidden: bool,
+    end: u64,
+    handlers: usize,
+    allowance: TableAllowance,
+    imports: usize,
+) {
+    let p = within_the_heap_bar(pdata_beside_tables(arm64, hidden));
+    assert_eq!(p.function_ranges, [(IMAGE_BASE + 0x1000, IMAGE_BASE + end)]);
+    assert_eq!(p.headers.exception_handlers.len(), handlers);
+    assert_eq!(p.headers.table_allowance, allowance);
+    assert_eq!(of_kind(&p, SymbolKind::Import).len(), imports);
+    assert!(p.headers.delay_imports.is_empty());
+}
+
+/// An x64 exception table of 262,145 entries beside full import tables
+/// loads within the heap bar.
+///
+/// Every entry names one function and its handler. The table's heap is
+/// charged to the allowance the tables share, which starves the delay-load
+/// table. The reader grew the functions and handlers by doubling and the
+/// load copied the functions into the function ranges, outside the
+/// allowance: 42,213,517 bytes held for a file of 3,160,064.
+#[test]
+fn an_x64_exception_table_is_charged_to_the_tables_allowance() {
+    let _serial = serial();
+    pdata_within_the_bar(
+        false,
+        false,
+        0x1006,
+        262_145,
+        TableAllowance {
+            file: 158_003,
+            rows: 8,
+            copy: 0,
+            exceptions: 89_622,
+        },
+        64_768,
+    );
+}
+
+/// The same table beside the copy of the file the readers take loads
+/// within the heap bar.
+///
+/// A hidden export entry makes the readers take the copy. The copy and the
+/// table are both charged, which leaves too little for the import table.
+/// The copy was charged but the table was not: 45,375,527 bytes held for a
+/// file of 3,160,576.
+#[test]
+fn an_x64_exception_table_beside_the_copy_of_the_file_is_charged() {
+    let _serial = serial();
+    pdata_within_the_bar(
+        false,
+        true,
+        0x1006,
+        262_145,
+        TableAllowance {
+            file: 158_028,
+            rows: 11,
+            copy: 27_013,
+            exceptions: 89_622,
+        },
+        0,
+    );
+}
+
+/// An ARM64 exception table of 393,217 packed entries beside full import
+/// tables loads within the heap bar.
+///
+/// Every entry names one function. The table's heap is charged to the
+/// allowance. The reader grew the functions by doubling and the load copied
+/// them, outside the allowance: 29,630,549 bytes held for a file of
+/// 3,160,064.
+#[test]
+fn an_arm64_exception_table_is_charged_to_the_tables_allowance() {
+    let _serial = serial();
+    pdata_within_the_bar(
+        true,
+        false,
+        0x1004,
+        0,
+        TableAllowance {
+            file: 158_003,
+            rows: 8,
+            copy: 0,
+            exceptions: 53_773,
+        },
+        64_768,
+    );
 }

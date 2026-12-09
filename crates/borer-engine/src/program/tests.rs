@@ -662,7 +662,7 @@ fn the_panic_hook_is_put_back_after_a_parse() {
 /// When a cost is below the structs it stands for.
 #[test]
 fn the_pe_heap_costs_cover_their_structs() {
-    use super::pe::{CALLBACK_HEAP, ENTRY_HEAP, ROW_HEAP};
+    use super::pe::{CALLBACK_HEAP, ENTRY_HEAP, EXTENT_HEAP, HANDLER_HEAP, ROW_HEAP};
     let row = size_of::<goblin::pe::section_table::SectionTable>()
         + size_of::<super::Section>()
         + size_of::<super::pe::Patch>()
@@ -675,4 +675,6 @@ fn the_pe_heap_costs_cover_their_structs() {
         + "<name 99999>".len();
     assert!(ENTRY_HEAP >= entry, "{ENTRY_HEAP} < {entry}");
     assert!(CALLBACK_HEAP >= size_of::<u64>());
+    assert!(EXTENT_HEAP >= size_of::<(u64, u64)>());
+    assert!(HANDLER_HEAP >= size_of::<crate::headers::ExceptionHandler>());
 }

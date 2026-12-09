@@ -36,7 +36,8 @@ const IMPORTS_MAX: u64 = 1 << 16;
 /// bar of 8; the copy of the file the readers take when an entry hidden
 /// from the parse overlaps the headers ([`Loosened::original`]), one byte
 /// per file byte, the section rows ([`ROW_HEAP`] each), each import
-/// descriptor read (a symbol each) and the TLS callbacks past
+/// descriptor read (a symbol each), the exception table's functions,
+/// chunks and handlers ([`Unwinds::heap`]) and the TLS callbacks past
 /// [`TLS_FLOOR`] ([`read_tls`]) are taken from the same allowance at that
 /// rate. A real table spends more of the file than that on an entry.
 pub(crate) const SYMBOL_BYTES: usize = 20;
@@ -998,6 +999,9 @@ pub(super) struct PeTables {
     pub(super) tls: Tls,
     /// The symbols the tables were allowed between them.
     pub(super) allowance: TableAllowance,
+    /// What the exception directory states ([`pdata`]), read first so
+    /// that its heap is charged to the allowance.
+    pub(super) unwinds: Unwinds,
 }
 
 /// What [`read_tls`] read of a PE's TLS directory: the callbacks travel with
@@ -1058,6 +1062,9 @@ impl Tls {
 /// starved saying so; the TLS callbacks take what is left and
 /// [`TLS_FLOOR`] more.
 ///
+/// The exception directory is read first ([`pdata`]), and the heap its
+/// tables hold is taken from the allowance before any table reads.
+///
 /// Each data directory entry hidden although it overlaps the headers it
 /// describes ([`disarm`](loosen::disarm)) is named in a warning, since the header parse read
 /// zeroes there; the readers here read the file's own bytes
@@ -1086,6 +1093,7 @@ pub(super) fn pe_symbols(
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
 ) -> PeTables {
+    let unwinds = pdata(pe, bytes, pe.image_base, sections);
     let layout = Layout::new(pe, bytes, pe.image_base, sections);
     let copied = if hidden.copy { bytes.len() } else { 0 };
     let rows = pe.sections.len().saturating_mul(ROW_HEAP);
@@ -1094,6 +1102,7 @@ pub(super) fn pe_symbols(
         file: from_usize(bytes.len() / SYMBOL_BYTES),
         rows: from_usize(rows / ENTRY_HEAP),
         copy: from_usize(copied / ENTRY_HEAP),
+        exceptions: from_usize(unwinds.heap() / ENTRY_HEAP),
     };
     let allowance = whole.symbols();
     let left = |symbols: &[Symbol], tables: &PeTables| {
@@ -1102,6 +1111,7 @@ pub(super) fn pe_symbols(
     };
     let walk = |kind, left| ImportWalk::new(kind, bytes, &layout, pe.is_64, left);
     let mut tables = PeTables {
+        unwinds,
         allowance: whole,
         ..PeTables::default()
     };
@@ -1540,6 +1550,86 @@ impl Late {
 /// states, `end` exclusive.
 pub(super) type Extents = Vec<(u64, u64)>;
 
+/// Heap bytes one extent of an unwind table costs a load: its `(start, end)`.
+pub(super) const EXTENT_HEAP: usize = 16;
+
+/// Heap bytes one handler an x64 unwind table registers costs a load
+/// ([`ExceptionHandler`](crate::headers::ExceptionHandler)).
+pub(super) const HANDLER_HEAP: usize = 24;
+
+/// What an image's exception directory states, each table sized to what
+/// it holds ([`gather`]).
+#[derive(Debug, Default)]
+pub(super) struct Unwinds {
+    /// The functions' extents, in table order.
+    pub(super) functions: Extents,
+    /// The handlers the functions register, in table order.
+    pub(super) handlers: Vec<crate::headers::ExceptionHandler>,
+    /// The extents that are no function start, sorted: x64 chunks whose
+    /// unwind info is chained, ARM64 fragments.
+    pub(super) chunks: Extents,
+}
+
+impl Unwinds {
+    /// Returns the heap bytes the tables hold, at [`EXTENT_HEAP`] and
+    /// [`HANDLER_HEAP`] each.
+    pub(super) fn heap(&self) -> usize {
+        let extents = self
+            .functions
+            .capacity()
+            .saturating_add(self.chunks.capacity());
+        extents
+            .saturating_mul(EXTENT_HEAP)
+            .saturating_add(self.handlers.capacity().saturating_mul(HANDLER_HEAP))
+    }
+}
+
+/// One entry of an exception directory that states an extent.
+enum Unwound {
+    /// A function's extent and the handler it registers, if any.
+    Function((u64, u64), Option<crate::headers::ExceptionHandler>),
+    /// The extent of a chunk that is no function start.
+    Chunk((u64, u64)),
+}
+
+/// Returns the tables of the entries `entries` yields, each reserved for
+/// exactly what it takes.
+///
+/// The entries are walked twice, once to count and once to fill, so that
+/// no table grows by doubling and none is held twice while it moves.
+///
+/// # Arguments
+///
+/// * `entries` - Yields the directory's entries afresh at each call.
+fn gather<I: Iterator<Item = Unwound>>(entries: impl Fn() -> I) -> Unwinds {
+    let (mut functions, mut handlers, mut chunks) = (0usize, 0usize, 0usize);
+    for entry in entries() {
+        match entry {
+            Unwound::Function(_, handler) => {
+                functions += 1;
+                handlers += usize::from(handler.is_some());
+            }
+            Unwound::Chunk(_) => chunks += 1,
+        }
+    }
+    let mut out = Unwinds {
+        functions: Vec::with_capacity(functions),
+        handlers: Vec::with_capacity(handlers),
+        chunks: Vec::with_capacity(chunks),
+    };
+    for entry in entries() {
+        match entry {
+            Unwound::Function(extent, handler) => {
+                out.functions.push(extent);
+                out.handlers.extend(handler);
+            }
+            Unwound::Chunk(extent) => out.chunks.push(extent),
+        }
+    }
+    out.chunks.sort_unstable();
+    out
+}
+
 /// Reads an ARM64 image's exception directory (`.pdata`): the extent of
 /// every function it declares, and of every fragment.
 ///
@@ -1563,23 +1653,21 @@ pub(super) type Extents = Vec<(u64, u64)>;
 ///
 /// # Returns
 ///
-/// `(functions, fragments)`: `(start, end)` virtual addresses, the
-/// fragments sorted. Reading the directory can panic in goblin on a
-/// damaged file, so the caller runs this under [`caught`].
+/// The functions and, as chunks, the fragments; no handlers. Reading the
+/// directory can panic in goblin on a damaged file, so the caller runs
+/// this under [`caught`].
 pub(super) fn arm64_pdata(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
     base: u64,
     sections: &[super::Section],
-) -> (Extents, Extents) {
+) -> Unwinds {
     use goblin::pe::exception::{
         ARM64_PDATA_PACKED_UNWIND_FRAGMENT, ARM64_PDATA_PACKED_UNWIND_FUNCTION,
         ARM64_PDATA_REF_TO_FULL_XDATA, Arm64UnwindInfo,
     };
-    let mut functions = Vec::new();
-    let mut fragments = Vec::new();
     let Some(o) = pe.header.optional_header else {
-        return (functions, fragments);
+        return Unwinds::default();
     };
     let (dirs, align) = (&o.data_directories, o.windows_fields.file_alignment);
     let permissive = crate::program::file::pe_options()
@@ -1593,37 +1681,36 @@ pub(super) fn arm64_pdata(
             &permissive,
         )
     }) else {
-        return (functions, fragments);
+        return Unwinds::default();
     };
     let layout = Layout::new(pe, bytes, base, sections);
-    for rf in ex.functions_arm64().flatten() {
+    let entry = |rf: goblin::pe::exception::Arm64RuntimeFunction| {
         let (len, fragment) = match rf.flag() {
             ARM64_PDATA_PACKED_UNWIND_FUNCTION => (rf.function_length(), false),
             ARM64_PDATA_PACKED_UNWIND_FRAGMENT => (rf.function_length(), true),
-            ARM64_PDATA_REF_TO_FULL_XDATA => match layout
-                .map(rf.unwind_data_rva())
-                .and_then(|at| Arm64UnwindInfo::parse(bytes, at.off).ok())
-            {
-                Some(info) => (info.header.function_length(), false),
-                None => continue,
-            },
-            _ => continue,
+            ARM64_PDATA_REF_TO_FULL_XDATA => {
+                let at = layout.map(rf.unwind_data_rva())?;
+                (
+                    Arm64UnwindInfo::parse(bytes, at.off)
+                        .ok()?
+                        .header
+                        .function_length(),
+                    false,
+                )
+            }
+            _ => return None,
         };
-        let Some(start) = base.checked_add(u64::from(rf.begin_address)) else {
-            continue;
-        };
-        let Some(end) = start.checked_add(u64::from(len)).filter(|&end| end > start) else {
-            continue;
-        };
-        let extent = (start, end);
-        if fragment {
-            fragments.push(extent);
+        let start = base.checked_add(u64::from(rf.begin_address))?;
+        let end = start
+            .checked_add(u64::from(len))
+            .filter(|&end| end > start)?;
+        Some(if fragment {
+            Unwound::Chunk((start, end))
         } else {
-            functions.push(extent);
-        }
-    }
-    fragments.sort_unstable();
-    (functions, fragments)
+            Unwound::Function((start, end), None)
+        })
+    };
+    gather(|| ex.functions_arm64().flatten().filter_map(entry))
 }
 
 /// Returns what an x64 or ARM64 image's exception directory states.
@@ -1639,22 +1726,14 @@ pub(super) fn arm64_pdata(
 ///   ([`Loosened::original`]).
 /// * `base` - The image base the addresses are relative to.
 /// * `sections` - borer's sections of the image, in declaration order.
-pub(super) fn pdata(
-    pe: &goblin::pe::PE<'_>,
-    bytes: &[u8],
-    base: u64,
-    sections: &[super::Section],
-) -> (Extents, Vec<crate::headers::ExceptionHandler>, Extents) {
+fn pdata(pe: &goblin::pe::PE<'_>, bytes: &[u8], base: u64, sections: &[super::Section]) -> Unwinds {
     use goblin::pe::header::{COFF_MACHINE_ARM64, COFF_MACHINE_X86_64};
-    match pe.header.coff_header.machine {
-        COFF_MACHINE_X86_64 => caught(|| x64_pdata(pe, bytes, base, sections)).unwrap_or_default(),
-        COFF_MACHINE_ARM64 => {
-            let (functions, fragments) =
-                caught(|| arm64_pdata(pe, bytes, base, sections)).unwrap_or_default();
-            (functions, Vec::new(), fragments)
-        }
-        _ => Default::default(),
-    }
+    let read = match pe.header.coff_header.machine {
+        COFF_MACHINE_X86_64 => x64_pdata,
+        COFF_MACHINE_ARM64 => arm64_pdata,
+        _ => return Unwinds::default(),
+    };
+    caught(|| read(pe, bytes, base, sections)).unwrap_or_default()
 }
 
 /// Returns what an x64 image's exception directory states: its functions,
@@ -1675,24 +1754,22 @@ pub(super) fn pdata(
 ///
 /// # Returns
 ///
-/// `(functions, handlers, chunks)`: `(start, end)` virtual addresses, the
-/// chunks sorted. goblin parses each unwind info, so the caller runs this
-/// under [`caught`].
+/// The tables read. goblin parses each unwind info, so the caller runs
+/// this under [`caught`].
 pub(super) fn x64_pdata(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
     base: u64,
     sections: &[super::Section],
-) -> (Extents, Vec<crate::headers::ExceptionHandler>, Extents) {
+) -> Unwinds {
     use goblin::pe::exception::UnwindHandler::{ExceptionHandler, TerminationHandler};
     use goblin::pe::exception::UnwindInfo;
-    let (mut functions, mut handlers, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
     let Some(table) = pe
         .header
         .optional_header
         .and_then(|o| o.data_directories.get_exception_table().copied())
     else {
-        return (functions, handlers, chunks);
+        return Unwinds::default();
     };
     let layout = Layout::new(pe, bytes, base, sections);
     let Some(dir) = layout
@@ -1704,52 +1781,40 @@ pub(super) fn x64_pdata(
             len,
         })
     else {
-        return (functions, handlers, chunks);
+        return Unwinds::default();
     };
-    for k in 0..dir.len / RUNTIME_FUNCTION_LEN {
-        let Some(rf) = k
-            .checked_mul(RUNTIME_FUNCTION_LEN)
-            .and_then(|rel| dir.at(bytes, rel))
-        else {
-            break;
-        };
-        let Some(extent) = rva_to_va(base, rf.begin_address)
+    let held = dir.len.min(bytes.len().saturating_sub(dir.off));
+    let entry = |k: usize| {
+        let rf = dir.at(bytes, k.checked_mul(RUNTIME_FUNCTION_LEN)?)?;
+        let extent = rva_to_va(base, rf.begin_address)
             .zip(rva_to_va(base, rf.end_address))
-            .filter(|(start, end)| start < end)
-        else {
-            continue;
-        };
+            .filter(|(start, end)| start < end)?;
         let Some((u, at)) = unwind_rva(bytes, rf, dir)
             .and_then(|rva| layout.map(rva))
             .and_then(|at| Some((UnwindInfo::parse(bytes, at.off).ok()?, at)))
         else {
-            functions.push(extent);
-            continue;
+            return Some(Unwound::Function(extent, None));
         };
         if u.chained_info.is_some() {
-            chunks.push(extent);
-            continue;
+            return Some(Unwound::Chunk(extent));
         }
-        functions.push(extent);
-        let Some(ExceptionHandler(handler, data) | TerminationHandler(handler, data)) = u.handler
-        else {
-            continue;
+        let handler = match u.handler {
+            Some(ExceptionHandler(handler, data) | TerminationHandler(handler, data)) => {
+                let off = (data.as_ptr() as usize).wrapping_sub(bytes.as_ptr() as usize);
+                off.checked_sub(at.off)
+                    .and_then(|rel| at.va.checked_add(from_usize(rel)))
+                    .zip(rva_to_va(base, handler))
+                    .map(|(data, handler)| crate::headers::ExceptionHandler {
+                        function: extent.0,
+                        handler,
+                        data,
+                    })
+            }
+            None => None,
         };
-        let off = (data.as_ptr() as usize).wrapping_sub(bytes.as_ptr() as usize);
-        if let Some(data) = off
-            .checked_sub(at.off)
-            .and_then(|rel| at.va.checked_add(from_usize(rel)))
-            && let Some(handler) = rva_to_va(base, handler)
-        {
-            handlers.push(crate::headers::ExceptionHandler {
-                function: extent.0,
-                handler,
-                data,
-            });
-        }
-    }
-    chunks.sort_unstable();
-    (functions, handlers, chunks)
+        Some(Unwound::Function(extent, handler))
+    };
+    gather(|| (0..held / RUNTIME_FUNCTION_LEN).filter_map(entry))
 }
 
 /// Bytes of one x64 `RUNTIME_FUNCTION` entry.

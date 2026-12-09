@@ -1024,7 +1024,8 @@ impl Program {
     /// executable `<flat>` section and [`Program::flat_fallback`] is set. The
     /// import, delay-load and export tables, read in that order, share one
     /// allowance of one symbol per 20 file bytes, less what the section rows
-    /// take. An import table whose descriptors and entries pass it, or
+    /// and the exception table's lists, each reserved for exactly what it
+    /// holds, take. An import table whose descriptors and entries pass it, or
     /// 65,536, is not read ([`Headers::implausible_imports`]); nor is a
     /// delay-load table past what the imports left or 65,536, named in a
     /// warning ([`Headers::lenient`]), nor an export table that claims more
@@ -1241,17 +1242,16 @@ impl Program {
                 }
 
                 let tables = pe_symbols(pe, &own, &loosened, &sections, &mut names, &mut symbols);
-                let (found, handlers, chunks) = pe::pdata(pe, &own, image_base, &sections);
-                function_ranges.extend(found);
                 own = std::borrow::Cow::Borrowed(&[]);
+                let found = tables.unwinds.functions.len();
                 headers =
-                    caught(|| from_pe(pe, &bytes, file_len, &sections, function_ranges.len()))
-                        .unwrap_or_default();
+                    caught(|| from_pe(pe, &bytes, file_len, &sections, found)).unwrap_or_default();
                 tables.refusals(&mut headers);
+                function_ranges = tables.unwinds.functions;
                 headers.libraries = tables.libraries;
                 tables.tls.fill(&mut headers);
-                headers.exception_handlers = handlers;
-                headers.chained_chunks = chunks;
+                headers.exception_handlers = tables.unwinds.handlers;
+                headers.chained_chunks = tables.unwinds.chunks;
                 headers.delay_imports = tables.delay_slots;
                 headers.import_names = name_imports(&mut symbols, &tables.marks, &mut names);
                 lenient.extend(headers.lenient.drain(..).chain(tables.notes));
