@@ -10,6 +10,7 @@
 //! an object nothing shows the interface of keeps `vtable[k]`.
 
 use super::*;
+use crate::analysis::decompile::literal::{guid_at, spelled_guid};
 use crate::analysis::sdk::{self, Method, Out};
 
 impl Exec<'_, '_> {
@@ -67,7 +68,8 @@ impl Exec<'_, '_> {
                 for (_, out) in &m.outs {
                     if let Out::ByIid(j) = *out
                         && let Some(arg) = args.get_mut(j)
-                        && let Some(text) = spelled_guid(self.ctx.program, arg)
+                        && let Some(text) =
+                            arg_value(arg).and_then(|v| spelled_guid(self.ctx.program, v))
                     {
                         *arg = text;
                     }

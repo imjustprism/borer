@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use super::abi::{self, Conv};
 use super::expr::{Expr, Key, Names, negative_magnitude};
-use super::lift::{ArgAt, Call, Callee, EffectKind, Shown, guid_type, spelled_guid};
+use super::lift::{ArgAt, Call, Callee, EffectKind, Shown, guid_type};
+use super::literal::spelled_guid;
 use super::{Analysis, Overlay, decompiled_cached, name_of};
 use crate::program::{Program, SymbolKind};
 use crate::strings::{cstr_text_at, wstr_text_at};
@@ -284,7 +285,8 @@ fn spell_guids(n: &Names<'_>, target: Option<u64>, args: &mut [CallArg]) {
     };
     for (arg, param) in args.iter_mut().zip(&decl.params) {
         if guid_type(param.ty)
-            && let Some(text) = spelled_guid(n.program, &arg.text)
+            && arg.text.starts_with("0x")
+            && let Some(text) = arg.value.and_then(|v| spelled_guid(n.program, v))
         {
             arg.text = text;
         }

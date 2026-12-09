@@ -13,8 +13,8 @@
 //! no claim of agreement with the binary.
 
 use super::*;
+use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::typelib::{self, Decl, Pass};
-use crate::program::Program;
 
 /// What a declaration states a callee hands back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +192,7 @@ pub(in crate::analysis::decompile) fn stated_returns(
 /// # Returns
 ///
 /// The value, or `None` when the argument is not a bare number.
-fn arg_value(text: &str) -> Option<u64> {
+pub(super) fn arg_value(text: &str) -> Option<u64> {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
@@ -216,53 +216,6 @@ pub(in crate::analysis::decompile) fn guid_type(ty: &str) -> bool {
         ty,
         "REFIID" | "REFCLSID" | "REFGUID" | "GUID *" | "const GUID *" | "LPGUID" | "LPCGUID"
     )
-}
-
-/// Returns the 16 bytes at `addr` when the file holds all of them inside
-/// one readable section that is neither writable nor executable, where a
-/// GUID constant lives.
-///
-/// # Arguments
-///
-/// * `program` - The loaded image.
-/// * `addr` - Address of the 16 bytes.
-pub(in crate::analysis::decompile) fn guid_at(program: &Program, addr: u64) -> Option<[u8; 16]> {
-    program
-        .section_at(addr)
-        .filter(|s| s.readable && !s.writable && !s.executable)?;
-    program.read_va(addr, 16)?.try_into().ok()
-}
-
-/// Returns `&IID_<Name>` when `addr` holds the IID of an SDK COM
-/// interface ([`guid_at`]).
-///
-/// # Arguments
-///
-/// * `program` - The loaded image.
-/// * `addr` - The constant.
-pub(in crate::analysis::decompile) fn iid_name(program: &Program, addr: u64) -> Option<String> {
-    crate::analysis::sdk::interface_of_iid(&guid_at(program, addr)?)
-        .map(|i| format!("&IID_{}", i.name))
-}
-
-/// Returns a GUID argument's text with the GUID it points at beside it,
-/// `0x1800c0f10 /* {BCDE0395-E52F-467C-8E3D-C4579291692E} */`.
-///
-/// # Arguments
-///
-/// * `program` - The loaded image.
-/// * `arg` - The argument as rendered; only a bare number changes.
-///
-/// # Returns
-///
-/// The text, or `None` when the argument is no number or its 16 bytes
-/// are not read-only data ([`guid_at`]).
-pub(in crate::analysis::decompile) fn spelled_guid(program: &Program, arg: &str) -> Option<String> {
-    let g = guid_at(program, arg_value(arg)?)?;
-    Some(format!(
-        "{arg} /* {} */",
-        crate::analysis::sdk::spell_guid(&g)
-    ))
 }
 
 /// Spells a value read as a signed integer of `bits` as a negative number,
@@ -377,7 +330,7 @@ impl Exec<'_, '_> {
                 (Some(g), _) => typelib::render(g, v, pass.map_or(word, |p| p.bits(word)).max(8)),
                 (None, Some(Pass::Pointer)) if v == 0 => Some("NULL".to_owned()),
                 (None, Some(Pass::Pointer)) if guid_type(param.ty) => {
-                    spelled_guid(self.ctx.program, arg)
+                    spelled_guid(self.ctx.program, v)
                 }
                 (None, Some(Pass::Int { bits, signed: true })) => negative(v, bits),
                 (None, _) => None,

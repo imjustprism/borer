@@ -178,7 +178,7 @@ impl Names<'_> {
         if !mapped && let Some(n) = crate::winconst::name(v) {
             return Some(n.to_owned());
         }
-        if let Some(iid) = super::lift::iid_name(self.program, v) {
+        if let Some(iid) = super::literal::iid_name(self.program, v) {
             return Some(iid);
         }
         if literal

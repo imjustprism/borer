@@ -3,7 +3,50 @@
 
 use super::*;
 use crate::analysis::naming;
+use crate::analysis::sdk::{self, Guid};
 use crate::strings::{cstr_text_at, wide_run_start, wstr_text_at};
+
+/// Returns the GUID at `addr` when the file holds its 16 bytes inside one
+/// readable section that is neither writable nor executable, where a GUID
+/// constant lives.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `addr` - Address of the 16 bytes.
+pub(super) fn guid_at(program: &Program, addr: u64) -> Option<Guid> {
+    program
+        .section_at(addr)
+        .filter(|s| s.readable && !s.writable && !s.executable)?;
+    Guid::from_bytes(program.read_va(addr, 16)?)
+}
+
+/// Returns `&IID_<Name>` when `addr` holds the IID of an SDK COM
+/// interface ([`guid_at`]).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `addr` - The constant.
+pub(super) fn iid_name(program: &Program, addr: u64) -> Option<String> {
+    sdk::interface_of_iid(&guid_at(program, addr)?).map(|i| format!("&IID_{}", i.name))
+}
+
+/// Returns a GUID argument with the GUID it points at beside it,
+/// `0x1800c0f10 /* {BCDE0395-E52F-467C-8E3D-C4579291692E} */`.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `addr` - The argument's value.
+///
+/// # Returns
+///
+/// The text, or `None` when the 16 bytes are not read-only data
+/// ([`guid_at`]).
+pub(super) fn spelled_guid(program: &Program, addr: u64) -> Option<String> {
+    Some(format!("{addr:#x} /* {} */", guid_at(program, addr)?))
+}
 
 /// Renders the literal at `addr` compactly.
 ///

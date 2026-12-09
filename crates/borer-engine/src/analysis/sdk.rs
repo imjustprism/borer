@@ -342,19 +342,51 @@ pub struct Method {
 pub struct Interface {
     /// The interface's name (`IDirect3D9`).
     pub name: &'static str,
-    /// Its IID as the 16 bytes a binary holds, `None` when the headers
-    /// define none.
-    pub iid: Option<[u8; 16]>,
+    /// Its IID, `None` when the headers define none.
+    pub iid: Option<Guid>,
     /// Its methods by vtable slot.
     pub methods: Vec<Method>,
 }
 
-/// Reads a GUID in registry form as the bytes a binary holds.
+/// A GUID as the 16 bytes a binary holds; it prints in registry form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Guid([u8; 16]);
+
+impl Guid {
+    /// Reads a GUID from the 16 bytes a binary holds. Outside this table
+    /// only the decompiler's reader of a program's GUIDs builds one.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes; any length but 16 is no GUID.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Guid> {
+        Some(Guid(bytes.try_into().ok()?))
+    }
+}
+
+impl std::fmt::Display for Guid {
+    /// Writes the GUID as `StringFromGUID2` and the registry do:
+    /// `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`, uppercase.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, e @ ..] = self.0;
+        write!(
+            f,
+            "{{{:08X}-{:04X}-{:04X}-{d0:02X}{d1:02X}-",
+            u32::from_le_bytes([a0, a1, a2, a3]),
+            u16::from_le_bytes([b0, b1]),
+            u16::from_le_bytes([c0, c1]),
+        )?;
+        e.iter().try_for_each(|x| write!(f, "{x:02X}"))?;
+        f.write_str("}")
+    }
+}
+
+/// Reads a GUID in registry form.
 ///
 /// # Arguments
 ///
 /// * `text` - `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
-fn guid(text: &str) -> Option<[u8; 16]> {
+fn guid(text: &str) -> Option<Guid> {
     let hex: String = text.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
         return None;
@@ -363,7 +395,7 @@ fn guid(text: &str) -> Option<[u8; 16]> {
     b.get_mut(..4)?.reverse();
     b.get_mut(4..6)?.reverse();
     b.get_mut(6..8)?.reverse();
-    Some(b)
+    Some(Guid(b))
 }
 
 /// Reads one method column of `interfaces.tsv`: `Name`, then `:k=Iface`
@@ -413,8 +445,8 @@ pub fn interface(name: &str) -> Option<&'static Interface> {
     INTERFACES.get(name)
 }
 
-/// The COM interfaces the headers give an IID, by the IID's 16 bytes.
-static BY_IID: LazyLock<BTreeMap<[u8; 16], &'static Interface>> = LazyLock::new(|| {
+/// The COM interfaces the headers give an IID, by the IID.
+static BY_IID: LazyLock<BTreeMap<Guid, &'static Interface>> = LazyLock::new(|| {
     INTERFACES
         .values()
         .filter_map(|i| Some((i.iid?, i)))
@@ -425,30 +457,10 @@ static BY_IID: LazyLock<BTreeMap<[u8; 16], &'static Interface>> = LazyLock::new(
 ///
 /// # Arguments
 ///
-/// * `iid` - The 16 bytes the binary holds.
+/// * `iid` - The IID.
 #[must_use]
-pub fn interface_of_iid(iid: &[u8]) -> Option<&'static Interface> {
-    BY_IID.get(<&[u8; 16]>::try_from(iid).ok()?).copied()
-}
-
-/// Spells a GUID in registry form, as `StringFromGUID2` and the registry
-/// write it: `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`, uppercase.
-///
-/// # Arguments
-///
-/// * `b` - The 16 bytes a binary holds.
-#[must_use]
-pub fn spell_guid(b: &[u8; 16]) -> String {
-    let [a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, e @ ..] = *b;
-    let hex = |s: &[u8]| s.iter().map(|x| format!("{x:02X}")).collect::<String>();
-    format!(
-        "{{{:08X}-{:04X}-{:04X}-{}-{}}}",
-        u32::from_le_bytes([a0, a1, a2, a3]),
-        u16::from_le_bytes([b0, b1]),
-        u16::from_le_bytes([c0, c1]),
-        hex(&[d0, d1]),
-        hex(&e)
-    )
+pub fn interface_of_iid(iid: &Guid) -> Option<&'static Interface> {
+    BY_IID.get(iid).copied()
 }
 
 /// Returns the COM interface a type points at through `depth` pointers.
@@ -640,9 +652,9 @@ fn declarator(ty: &str, n: &str) -> String {
 )]
 mod tests {
     use super::{
-        BY_IID, DECLS, INTERFACES, NAMES, Out, STRUCTS, TYPES, WORDS, decl, declared, guid,
-        interface, interface_of_iid, outs_of, pointed_interface, pointee, spell, spell_guid,
-        structure, typedef,
+        BY_IID, DECLS, Guid, INTERFACES, NAMES, Out, STRUCTS, TYPES, WORDS, decl, declared, guid,
+        interface, interface_of_iid, outs_of, pointed_interface, pointee, spell, structure,
+        typedef,
     };
     use crate::analysis::typelib::{Conv, Os};
 
@@ -756,13 +768,14 @@ mod tests {
             0xca, 0xcb, 0xbd, 0x81, 0xd4, 0x64, 0x6d, 0x42, 0xae, 0x8d, 0xad, 0x01, 0x47, 0xf4,
             0x27, 0x5c,
         ];
+        let iid = Guid::from_bytes(&iid).expect("16 bytes");
         assert_eq!(d3d.iid, Some(iid));
         assert_eq!(interface_of_iid(&iid).map(|i| i.name), Some("IDirect3D9"));
         assert_eq!(
             BY_IID.len(),
             INTERFACES.values().filter(|i| i.iid.is_some()).count()
         );
-        assert_eq!(spell_guid(&iid), "{81BDCBCA-64D4-426D-AE8D-AD0147F4275C}");
+        assert_eq!(iid.to_string(), "{81BDCBCA-64D4-426D-AE8D-AD0147F4275C}");
         assert_eq!(guid("81bdcbca-64d4-426d-ae8d-ad0147f4275c"), Some(iid));
         let device = interface("IDirect3DDevice9").expect("d3d9.h");
         assert_eq!(device.methods.get(41).map(|m| m.name), Some("BeginScene"));
