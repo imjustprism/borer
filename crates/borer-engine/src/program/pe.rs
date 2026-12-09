@@ -1600,6 +1600,37 @@ pub(super) fn arm64_pdata(
     (functions, fragments)
 }
 
+/// Returns what an x64 or ARM64 image's exception directory states.
+///
+/// Those are its functions, the handlers they register, and the chunks
+/// that are no function start ([`x64_pdata`], [`arm64_pdata`]); nothing
+/// for another machine or a directory whose read panics in goblin.
+///
+/// # Arguments
+///
+/// * `pe` - The parsed image.
+/// * `bytes` - The file as it was before [`loosen_pe`] changed it
+///   ([`Loosened::original`]).
+/// * `base` - The image base the addresses are relative to.
+/// * `sections` - borer's sections of the image, in declaration order.
+pub(super) fn pdata(
+    pe: &goblin::pe::PE<'_>,
+    bytes: &[u8],
+    base: u64,
+    sections: &[super::Section],
+) -> (Extents, Vec<crate::headers::ExceptionHandler>, Extents) {
+    use goblin::pe::header::{COFF_MACHINE_ARM64, COFF_MACHINE_X86_64};
+    match pe.header.coff_header.machine {
+        COFF_MACHINE_X86_64 => caught(|| x64_pdata(pe, bytes, base, sections)).unwrap_or_default(),
+        COFF_MACHINE_ARM64 => {
+            let (functions, fragments) =
+                caught(|| arm64_pdata(pe, bytes, base, sections)).unwrap_or_default();
+            (functions, Vec::new(), fragments)
+        }
+        _ => Default::default(),
+    }
+}
+
 /// Returns what an x64 image's exception directory states: its functions,
 /// the handlers they register, and the chunks whose unwind info is chained.
 ///

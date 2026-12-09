@@ -83,6 +83,8 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
 /// # Arguments
 ///
 /// * `bytes` - The file image.
+/// * `original` - The file as it was before
+///   [`loosen_pe`](super::pe::loosen_pe) changed it.
 /// * `loosened` - What [`loosen_pe`](super::pe::loosen_pe) changed.
 ///
 /// # Returns
@@ -100,6 +102,7 @@ pub(crate) fn pe_options() -> goblin::pe::options::ParseOptions {
 /// each said.
 pub(super) fn parse_object<'b>(
     bytes: &'b [u8],
+    original: &[u8],
     loosened: &super::pe::Loosened,
 ) -> anyhow::Result<(goblin::Object<'b>, Option<String>)> {
     use goblin::pe::options::ParseMode;
@@ -114,7 +117,7 @@ pub(super) fn parse_object<'b>(
                 (pe, Some(strict_err.to_string()))
             }
         };
-        super::pe::give_back(&mut pe, bytes, loosened, &mut why);
+        super::pe::give_back(&mut pe, bytes, original, loosened, &mut why);
         return Ok((goblin::Object::PE(pe), why));
     }
     if let Some(Ok(goblin::Hint::COFF | goblin::Hint::TE)) =

@@ -28,8 +28,7 @@ pub use file::{
 };
 use file::{Take, magic_name, parse_object, read_program_bytes};
 use pe::{
-    SANE_MAX, arm64_pdata, directory_entry, loosen_pe, name_imports, pe_symbols, rva_to_va,
-    sound_section_table, x64_pdata,
+    SANE_MAX, directory_entry, loosen_pe, name_imports, pe_symbols, rva_to_va, sound_section_table,
 };
 
 /// Container format of the loaded file.
@@ -1037,7 +1036,7 @@ impl Program {
     /// Imports record their IAT
     /// slot address, exports their entry; x64 exception-table entries whose
     /// unwind info is not chained, and ARM64 `.pdata` entries that are not
-    /// fragments, become [`Program::function_ranges`] ([`arm64_pdata`]), save
+    /// fragments, become [`Program::function_ranges`] ([`arm64_pdata`](pe::arm64_pdata)), save
     /// an entry or a handler whose address would pass the top of the address
     /// space ([`rva_to_va`]). The
     /// debug directory's `CodeView` record names a PDB, applied when it is on
@@ -1119,7 +1118,8 @@ impl Program {
             return Ok(dump);
         }
         let (loosened, mut lenient) = loosen_pe(&mut bytes);
-        let (obj, strict) = parse_object(&bytes, &loosened).map_err(|e| {
+        let mut own = loosened.original(&bytes);
+        let (obj, strict) = parse_object(&bytes, &own, &loosened).map_err(|e| {
             match magic_name(&bytes) {
                 Some(kind) => anyhow!(
                     "the file starts like {kind} but its headers do not parse, even leniently: it is truncated or damaged ({} bytes; {e})",
@@ -1144,8 +1144,6 @@ impl Program {
         let mut unmapped: Vec<Section> = Vec::new();
         let mut symbols: Vec<Symbol> = Vec::new();
         let mut function_ranges: Vec<(u64, u64)> = Vec::new();
-        let mut exception_handlers: Vec<crate::headers::ExceptionHandler> = Vec::new();
-        let mut chained_chunks: Vec<(u64, u64)> = Vec::new();
         let mut headers = Headers::default();
         let mut flat_fallback = false;
         let file_len = from_usize(bytes.len());
@@ -1241,29 +1239,18 @@ impl Program {
                     flat_fallback = true;
                 }
 
-                let own = loosened.original(&bytes);
                 let tables = pe_symbols(pe, &own, &loosened, &sections, &mut names, &mut symbols);
-                if arch == Arch::X86_64 {
-                    let (found, registered, chunks) =
-                        caught(|| x64_pdata(pe, &own, image_base, &sections)).unwrap_or_default();
-                    function_ranges.extend(found);
-                    exception_handlers = registered;
-                    chained_chunks = chunks;
-                }
-                if arch == Arch::Arm64 {
-                    let (found, fragments) =
-                        caught(|| arm64_pdata(pe, &own, image_base, &sections)).unwrap_or_default();
-                    function_ranges.extend(found);
-                    chained_chunks = fragments;
-                }
-                let ranges = function_ranges.len();
+                let (found, handlers, chunks) = pe::pdata(pe, &own, image_base, &sections);
+                function_ranges.extend(found);
+                own = std::borrow::Cow::Borrowed(&[]);
                 headers =
-                    caught(|| from_pe(pe, &bytes, file_len, &sections, ranges)).unwrap_or_default();
+                    caught(|| from_pe(pe, &bytes, file_len, &sections, function_ranges.len()))
+                        .unwrap_or_default();
                 tables.refusals(&mut headers);
                 headers.libraries = tables.libraries;
                 tables.tls.fill(&mut headers);
-                headers.exception_handlers = exception_handlers;
-                headers.chained_chunks = chained_chunks;
+                headers.exception_handlers = handlers;
+                headers.chained_chunks = chunks;
                 headers.delay_imports = tables.delay_slots;
                 headers.import_names = name_imports(&mut symbols, &tables.marks, &mut names);
                 lenient.extend(headers.lenient.drain(..).chain(tables.notes));
@@ -1442,7 +1429,7 @@ impl Program {
             goblin::Object::Archive(_) => format = BinaryFormat::Archive,
             _ => {}
         }
-        drop(obj);
+        drop((obj, own));
         let modes = if arch == Arch::Arm {
             let mut code = arm::Code {
                 entry: &mut entry,

@@ -742,6 +742,8 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 ///
 /// * `pe` - The parsed image.
 /// * `bytes` - The file goblin parsed.
+/// * `original` - The file as it was before [`loosen_pe`] changed it
+///   ([`Loosened::original`]).
 /// * `l` - What [`loosen_pe`] changed.
 /// * `why` - What failed the strict parse, `None` when it passed: the
 ///   parse that succeeded was permissive. Dropped only when a table read
@@ -750,6 +752,7 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 pub(in crate::program) fn give_back<'b>(
     pe: &mut goblin::pe::PE<'b>,
     bytes: &'b [u8],
+    original: &[u8],
     l: &Loosened,
     why: &mut Option<String>,
 ) {
@@ -765,18 +768,21 @@ pub(in crate::program) fn give_back<'b>(
         .flatten()
         .any(|h| h.slot != EXPORT_SLOT && !h.fate.zeroed());
     pe.tls_data = None;
-    let before = why
-        .is_some()
-        .then(|| strict_errors(pe, bytes, &strict, tls));
     let table = section_table(bytes);
-    let mut rows = false;
+    let row_of = |h: &Entry, k: usize| {
+        let rel = h.at.checked_add(k)?.checked_sub(table?)?;
+        Some((rel / SECTION_ROW, rel % SECTION_ROW))
+    };
+    let rows = l.entries.iter().flatten().any(|h| {
+        (0..DIRECTORY_ENTRY).any(|k| row_of(h, k).is_some_and(|(r, _)| r < pe.sections.len()))
+    });
+    let before = (why.is_some() && rows).then(|| strict_errors(pe, bytes, &strict, tls));
     for h in l.entries.iter().flatten() {
         for (k, &b) in h.saved.iter().enumerate() {
-            if let Some(rel) = table.and_then(|t| h.at.checked_add(k)?.checked_sub(t))
-                && let Some(row) = pe.sections.get_mut(rel / SECTION_ROW)
+            if let Some((r, at)) = row_of(h, k)
+                && let Some(row) = pe.sections.get_mut(r)
             {
-                put_row_byte(row, rel % SECTION_ROW, b);
-                rows = true;
+                put_row_byte(row, at, b);
             }
         }
         let (Some(virtual_address), Some(size)) = (u32_le(&h.saved, 0), u32_le(&h.saved, 4)) else {
@@ -795,7 +801,7 @@ pub(in crate::program) fn give_back<'b>(
         }
     }
     if rows || l.copy {
-        reread(pe, &l.original(bytes), &opts);
+        reread(pe, original, &opts);
     }
     if rows {
         let after = strict_errors(pe, bytes, &strict, tls);
