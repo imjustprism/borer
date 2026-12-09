@@ -2,8 +2,7 @@
 //! writing values out.
 
 use super::*;
-use crate::analysis::decompile::floats::subnormal;
-use crate::analysis::decompile::frame::Access;
+use crate::analysis::decompile::frame::{Access, subnormal};
 
 /// Tells whether a variable is a machine register whose pending value
 /// liveness may drop.
@@ -1215,8 +1214,9 @@ impl<'a> Exec<'_, 'a> {
     /// their values forgotten ([`Exec::settle_frame_region`]). A float
     /// constant stored as an integer of its width (a dword copy of a
     /// `float` slot) is its bits, not the number converted. A subnormal
-    /// stored as a float of its width is an integer or an address copied
-    /// through a float register ([`subnormal`]), stored as the integer.
+    /// stored as a float of its width is taken for an integer or an
+    /// address copied through a float register, by the [`subnormal`]
+    /// heuristic, and stored as the integer.
     ///
     /// # Arguments
     ///
@@ -1227,7 +1227,7 @@ impl<'a> Exec<'_, 'a> {
         let (ty, v) = match v {
             Expr::FConst(bits, fty)
                 if fty.bits() == ty.bits()
-                    && (matches!(ty, Ty::U32 | Ty::U64) || subnormal(bits, ty)) =>
+                    && (matches!(ty, Ty::U32 | Ty::U64) || subnormal(bits, ty.bits())) =>
             {
                 (Ty::from_bits(ty.bits()), Expr::Const(bits))
             }

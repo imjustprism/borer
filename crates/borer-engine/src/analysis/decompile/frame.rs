@@ -27,8 +27,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::choice::{Choices, Site};
-use super::expr::{Expr, Op, Ty};
-use super::floats::subnormal;
+use super::expr::{Expr, Op, Ty, mask_bits};
+use super::floats::fields;
 
 /// Farthest a stack offset folds from the entry's, in bytes.
 ///
@@ -68,6 +68,24 @@ pub(super) fn moved(k: Option<i64>, op: Op, l: Expr, r: Expr) -> Expr {
     }
 }
 
+/// Guesses whether a constant is integer bits rather than a float.
+///
+/// A heuristic: the constant reads as a positive subnormal at the float
+/// type of its width. Every integer and address below 2^52 (2^23 at 32
+/// bits) does, which a program moves through a float register as bytes,
+/// while a program seldom computes with a real subnormal constant; one it
+/// does is taken for an integer here.
+///
+/// # Arguments
+///
+/// * `bits` - The constant.
+/// * `width` - Its width in bits; only 32 and 64 have a float type.
+pub(super) fn subnormal(bits: u64, width: u8) -> bool {
+    bits <= mask_bits(width)
+        && fields(bits, width)
+            .is_some_and(|(negative, exp, frac)| !negative && exp == 0 && frac != 0)
+}
+
 /// How one access uses a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
@@ -77,8 +95,8 @@ pub(super) enum Access {
     StoreFloat(Ty),
     /// A store of an integer constant at this type.
     StoreConst(Ty),
-    /// A store of an integer constant that reads as a subnormal float of
-    /// its width ([`subnormal`]): an integer or an address, never a float.
+    /// A store of an integer constant the [`subnormal`] heuristic takes
+    /// for integer bits at this type.
     StoreBits(Ty),
     /// A store of any other value at this type.
     StoreInt(Ty),
@@ -87,8 +105,8 @@ pub(super) enum Access {
 impl Access {
     /// Returns how a store of a value at a type uses its slot.
     ///
-    /// A constant that reads as a subnormal float of its width is an
-    /// integer or an address ([`subnormal`]), never a float.
+    /// A constant the [`subnormal`] heuristic takes for integer bits is
+    /// [`Access::StoreBits`].
     ///
     /// # Arguments
     ///
@@ -97,7 +115,7 @@ impl Access {
     pub(super) fn store(ty: Ty, v: &Expr) -> Self {
         match v {
             _ if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() => Self::StoreFloat(ty),
-            Expr::Const(bits) if subnormal(*bits, ty) => Self::StoreBits(ty),
+            Expr::Const(bits) if subnormal(*bits, ty.bits()) => Self::StoreBits(ty),
             Expr::Const(_) => Self::StoreConst(ty),
             _ => Self::StoreInt(ty),
         }
@@ -123,7 +141,7 @@ struct Votes {
     /// Some access read or wrote a float.
     float: bool,
     /// Some access read an integer, or stored one that is no constant or
-    /// reads as a subnormal float.
+    /// that the [`subnormal`] heuristic takes for integer bits.
     int: bool,
     /// Some access stored a value that is no constant.
     stored: bool,
@@ -179,8 +197,13 @@ impl Frame {
                     v.narrow_store = true;
                 }
             }
-            Access::StoreConst(_) | Access::StoreBits(_) => {
-                v.int |= matches!(access, Access::StoreBits(_));
+            Access::StoreConst(_) => {
+                if bits >= 64 {
+                    v.store64 = true;
+                }
+            }
+            Access::StoreBits(_) => {
+                v.int = true;
                 if bits >= 64 {
                     v.store64 = true;
                 }

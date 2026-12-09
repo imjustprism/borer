@@ -713,28 +713,13 @@ pub(super) fn render_fconst(bits: u64, ty: Ty) -> String {
 /// subnormal; `None` for zero, a value within reach of 1, or an integer
 /// type.
 fn wild_float(bits: u64, ty: Ty) -> Option<String> {
-    let (negative, exp, frac, digits, bias, reach) = match ty {
-        Ty::F32 => {
-            let b = u64::from(lo32(bits));
-            (
-                b >> 31 != 0,
-                (b >> 23) & 0xff,
-                (b & 0x7f_ffff) << 1,
-                6,
-                127,
-                64,
-            )
-        }
-        Ty::F64 => (
-            bits >> 63 != 0,
-            (bits >> 52) & 0x7ff,
-            bits & 0xf_ffff_ffff_ffff,
-            13,
-            1023,
-            256,
-        ),
+    let (digits, bias, reach, shift): (usize, u64, u64, u8) = match ty {
+        Ty::F32 => (6, 127, 64, 1),
+        Ty::F64 => (13, 1023, 256, 0),
         Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 => return None,
     };
+    let (negative, exp, frac) = super::floats::fields(bits, ty.bits())?;
+    let frac = frac << shift;
     if (exp == 0 && frac == 0) || (exp != 0 && exp.abs_diff(bias) <= reach) {
         return None;
     }
