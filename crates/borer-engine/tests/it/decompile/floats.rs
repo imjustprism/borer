@@ -1027,3 +1027,33 @@ fn an_address_copied_through_a_float_register_is_its_name() {
     let text = runs_agree(&double, 0x1_4000_1000);
     assert!(text.contains("\n*(double*)(a1 + 0x108) = 2.5;\n"), "{text}");
 }
+
+/// A dword copied through a float register stays an integer.
+///
+/// `sub rsp,0x38; mov dword [rsp+0x20],0x400000; movss xmm0,[rsp+0x20];
+/// movss [rcx],xmm0; lea rcx,[rsp+0x20]; call 0x140001030; add rsp,0x38;
+/// ret` copies 2^22 with `movss`: below 2^23 it reads as a subnormal
+/// single, so the copy and the slot are the integer, not
+/// `0x0.8p-126f`, and the text agrees with the emulator.
+#[test]
+fn a_dword_copied_through_a_float_register_stays_an_integer() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x40, 0x00, // ASM: mov dword [rsp+0x20],0x400000
+        0xf3, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movss xmm0,[rsp+0x20]
+        0xf3, 0x0f, 0x11, 0x01, // ASM: movss [rcx],xmm0
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x10, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc);
+    code.extend_from_slice(&[
+        0x8b, 0x01, // ASM: mov eax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("\n*(uint32_t*)a1 = 0x400000;\n"), "{text}");
+    assert!(text.contains("\nlocal_10 = 0x400000;\n"), "{text}");
+    assert!(!text.contains("p-126"), "{text}");
+}

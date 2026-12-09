@@ -354,8 +354,35 @@ impl Frame {
 
 #[cfg(test)]
 mod tests {
-    use super::{Access, Choices, Frame, Site, Ty};
+    use super::{Access, Choices, Expr, Frame, Site, Ty};
     use crate::analysis::Overlay;
+
+    /// A constant the subnormal heuristic takes for integer bits keeps its
+    /// slot an integer, though a copy loads it as a float; a double's bits
+    /// do not.
+    ///
+    /// Below 2^23 a dword constant is such bits and from 2^23 up it is not,
+    /// below 2^52 a qword constant.
+    ///
+    /// # Panics
+    ///
+    /// When the check fails.
+    #[test]
+    fn a_subnormal_constant_keeps_its_slot_an_integer() {
+        let store = |ty, bits| Access::store(ty, &Expr::Const(bits));
+        assert_eq!(store(Ty::U32, 0x40_0000), Access::StoreBits(Ty::U32));
+        assert_eq!(store(Ty::U32, 0x80_0000), Access::StoreConst(Ty::U32));
+        assert_eq!(store(Ty::U64, 12), Access::StoreBits(Ty::U64));
+        let solved = |bits| {
+            let mut f = Frame::default();
+            f.note(-8, store(Ty::U64, bits));
+            f.note(-8, Access::Load(Ty::F64));
+            f.solve(&Choices::default());
+            f.ty(-8)
+        };
+        assert_eq!(solved(12), None);
+        assert_eq!(solved(0x4004_0000_0000_0000), Some(Ty::F64));
+    }
 
     /// A slot read and written only as a float is solved as one and is a
     /// choice point; rendered literally, it keeps its first access's type.

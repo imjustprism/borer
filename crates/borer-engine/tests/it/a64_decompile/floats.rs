@@ -714,3 +714,22 @@ fn a_float_slot_first_zeroed_as_an_integer_is_a_float() {
         "{text}"
     );
 }
+
+/// An integer an arm64 function moves through a float register stays an
+/// integer.
+///
+/// `mov x9,#12; fmov d0,x9; str d0,[x0]; ret` stores the eight bytes of
+/// 12 from `d0`: they read as a subnormal double, so the store is the
+/// integer, not `0x0.000000000000cp-1022`.
+#[test]
+fn an_integer_moved_through_an_arm64_float_register_stays_an_integer() {
+    let words = [
+        0xd280_0189, // ASM: mov x9, #12
+        0x9e67_0120, // ASM: fmov d0, x9
+        0xfd00_0000, // ASM: str d0, [x0]
+        0xd65f_03c0, // ASM: ret
+    ];
+    let (_, _, text) = decompiled_words(&words);
+    assert!(text.contains("\n*(uint64_t*)a1 = 12;\n"), "{text}");
+    agrees(&words);
+}
