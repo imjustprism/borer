@@ -687,25 +687,30 @@ fn an_export_entry_over_a_rows_address_leaves_the_load_configuration_found() {
 }
 
 /// The fixture above with a debug directory over 28 zero bytes at
-/// `0x1100` and its load configuration at `0x9000`, which no row maps,
-/// keeps the strict parse's warning, which names the debug directory.
+/// `0x1100` keeps the strict parse's warning when another table the
+/// strict parse reads lies at `0x9000`, which no row maps.
 ///
-/// The warning was dropped when the debug directory, which failed through
-/// the zeroed row, read through the row given back, though the load
-/// configuration still failed: the summary said `no-safeseh` and nothing
-/// of why.
+/// That table is the load configuration, the base relocations, the CLR
+/// header or the TLS directory, its entry left for the parser. The warning
+/// was dropped when the debug directory, which failed through the zeroed
+/// row, read through the row given back, though the other table still
+/// failed: the summary said nothing of why.
 #[test]
 fn a_strict_error_a_table_still_gives_is_kept() {
     let _serial = serial();
-    let mut b = short_optional_header(".rw\0\u{10}", 0x58);
-    for (slot, rva, size) in [(6, 0x1100, 28), (10, 0x9000, 0x48)] {
-        put32(&mut b, PE_AT + 120 + slot * 8, rva);
-        put32(&mut b, PE_AT + 124 + slot * 8, size);
+    for (slot, size) in [(10, 0x48), (5, 8), (14, 72), (9, 24)] {
+        let mut b = short_optional_header(".rw\0\u{10}", 0x58);
+        for (slot, rva, size) in [(6, 0x1100, 28), (slot, 0x9000, size)] {
+            put32(&mut b, PE_AT + 120 + slot * 8, rva);
+            put32(&mut b, PE_AT + 124 + slot * 8, size);
+        }
+        b[0x500..0x500 + 28].fill(0);
+        let lenient = load(b).headers.lenient;
+        let kept = lenient
+            .iter()
+            .any(|w| w.contains("ImageDebugDirectory rva 0x1100"));
+        assert!(kept, "slot {slot}: {lenient:?}");
     }
-    b[0x500..0x500 + 28].fill(0);
-    let warning = "Cannot map ImageDebugDirectory rva 0x1100";
-    let p = load(b);
-    assert!(p.headers.lenient.iter().any(|w| w.contains(warning)));
 }
 
 /// A TLS callback list read through a section over the headers, at the
@@ -1432,20 +1437,16 @@ fn a_hidden_tls_entry_a_section_holds_reads_as_the_file_states_it() {
     reads_as_the_file_states_it(TLS_DIR, PAST_KEPT);
 }
 
-/// Returns a PE32 with an entangled TLS entry naming `callbacks` callbacks.
+/// Returns a PE32 with an entangled TLS entry naming `n` callbacks.
 ///
 /// The TLS directory starts `.rdata`, which is `rdata`, and its callbacks
 /// run from 0x20; a section over the headers has the row that covers the
 /// entry, and `dirs` are the other data directories.
-pub(super) fn entangled_tls(
-    mut rdata: Vec<u8>,
-    callbacks: usize,
-    dirs: &[(usize, u32, u32)],
-) -> Vec<u8> {
+pub(super) fn entangled_tls(mut rdata: Vec<u8>, n: usize, dirs: &[(usize, u32, u32)]) -> Vec<u8> {
     let mut code = vec![0u8; 0x200];
     code[0] = 0xc3;
     put32(&mut rdata, 12, 0x40_2020);
-    for k in 0..callbacks {
+    for k in 0..n {
         put32(&mut rdata, 0x20 + 4 * k, 0x40_1000);
     }
     let secs = [
