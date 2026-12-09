@@ -119,9 +119,11 @@ const PAGES_MAX: usize = 16;
 enum Headers {
     /// Nothing at the base reads as PE headers.
     Gone,
-    /// PE headers of another bitness or machine; what differs.
+    /// PE headers of another bitness or machine, or of another link
+    /// timestamp and a section table not the file's; what differs.
     Other(String),
-    /// The file's bitness, not its section table; what differs.
+    /// The file's bitness and link timestamp, not its section table; what
+    /// differs.
     Table(String),
     /// The file's stamp and section table.
     Same,
@@ -154,12 +156,19 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
     if stamp.magic != want.magic || stamp.machine != want.machine {
         return Headers::Other(stamp.differences(want));
     }
+    let table = |why: String| {
+        if stamp.timestamp == want.timestamp {
+            Headers::Table(why)
+        } else {
+            Headers::Other(format!("{}, and {why}", stamp.differences(want)))
+        }
+    };
     let need = section_count(&head)
         .zip(section_table(&head))
         .and_then(|(n, at)| n.checked_mul(40)?.checked_add(at));
     match need {
         Some(need) if need > HEADERS_MAX => {
-            return Headers::Table(format!(
+            return table(format!(
                 "its section table runs past the {HEADERS_MAX:#x} bytes of headers read"
             ));
         }
@@ -172,10 +181,10 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
     }
     let found = match layout(&head) {
         Ok(found) => found,
-        Err(why) => return Headers::Table(why),
+        Err(why) => return table(why),
     };
     if found.len() != sections.len() {
-        return Headers::Table(format!(
+        return table(format!(
             "it has {} sections, the file {}",
             found.len(),
             sections.len()
@@ -183,7 +192,7 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
     }
     let differs = found.iter().zip(sections).position(|(a, b)| a != b);
     match differs.and_then(|i| Some((i, found.get(i)?, sections.get(i)?))) {
-        Some((i, (rva, size), (want_rva, want_size))) => Headers::Table(format!(
+        Some((i, (rva, size), (want_rva, want_size))) => table(format!(
             "its section {i} is {size:#x} bytes at RVA {rva:#x}, the file's {want_size:#x} at {want_rva:#x}"
         )),
         None if stamp == *want => Headers::Same,
@@ -570,11 +579,13 @@ impl Rebase {
     /// imports removed, renamed, not the main module) defeats that check,
     /// so weaker ones follow, each named in [`Rebase::how`]. A stated base
     /// is taken by its headers when its bitness and section table are the
-    /// file's, else by every page of code [`Code`] compares. Without one,
+    /// file's, else, when its headers are gone or carry the file's link
+    /// timestamp, by every page of code [`Code`] compares. Without one,
     /// every module and executable region is a candidate base (at most
     /// 512, one page read each), and exactly one holding the file's first
     /// page of code is the image: its headers the file's or a prepared
-    /// copy's (same link timestamp), or gone and every other page compared
+    /// copy's (same link timestamp), or gone or of the file's link
+    /// timestamp with another section table, and every other page compared
     /// the file's.
     ///
     /// # Arguments
@@ -1036,7 +1047,7 @@ mod tests {
         );
         assert_eq!(
             Rebase::of(&title(true), &mem, Some(0x10_0000)).unwrap_err(),
-            "the image at 0x100000 is not the file: it has 0 sections, the file 3, and its code at RVA 0x1000 is not the file's"
+            "the image at 0x100000 is not the file: timestamp 0x9999, the file's 0x1234, checksum 0x0, the file's 0x1111, entry RVA 0x0, the file's 0x1010, and it has 0 sections, the file 3"
         );
         assert_eq!(
             Rebase::of(&title(false), &mem, None).unwrap_err(),
@@ -1101,10 +1112,12 @@ mod tests {
     }
 
     /// The search refuses a copy its headers deny, and maps one without
-    /// headers only when every page is the file's.
+    /// headers, or with another section table, only when every page is the
+    /// file's.
     ///
-    /// Refused: other code, another link timestamp, another section table,
-    /// or no headers with a page that differs or only one page to compare.
+    /// Refused: other code, another link timestamp with or without another
+    /// section table, another section table with a page that differs, or no
+    /// headers with a page that differs or only one page to compare.
     #[test]
     fn the_code_search_refuses_what_the_headers_deny() {
         let refused = |mem: &Fake, p: &Program| Rebase::of(p, mem, None).unwrap_err();
@@ -1141,6 +1154,15 @@ mod tests {
             refused(&tampered, &title(true)),
             format!(
                 "{BY_NAME}; {not_the_file}: 0x104000 (it has 0 sections, the file 3, and its code at RVA 0x2000 is not the file's)"
+            )
+        );
+        let mut rebuilt = host(&[0x4000], true);
+        rebuilt.data[0x4088] ^= 0xff;
+        rebuilt.data[0x4086] = 0;
+        assert_eq!(
+            refused(&rebuilt, &title(true)),
+            format!(
+                "{BY_NAME}; {not_the_file}: 0x104000 (timestamp 0x12cb, the file's 0x1234, {PREPARED}, and it has 0 sections, the file 3)"
             )
         );
         let mut gone = host(&[0x4000], true);
