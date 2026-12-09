@@ -301,7 +301,7 @@ pub(crate) struct LiveScanParams {
     pub(crate) compare: Option<ScanCompare>,
     /// Default all.
     pub(crate) scope: Option<ScanScope>,
-    /// For scope=module or compare=path.
+    /// Name or base; scope=module or compare=path.
     pub(crate) module: Option<String>,
     /// Hits to skip.
     pub(crate) offset: Option<u32>,

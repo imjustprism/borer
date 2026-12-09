@@ -53,7 +53,8 @@ pub struct PathSpec {
     pub depth: usize,
     /// Largest offset added after a read, at most [`OFFSET_MAX`].
     pub max_offset: u64,
-    /// The one module chains may start in; `None` for any base.
+    /// The one module chains may start in, by name or `0x` base; `None`
+    /// for any module.
     pub module: Option<String>,
     /// Chains to skip.
     pub offset: usize,
@@ -64,7 +65,7 @@ pub struct PathSpec {
 }
 
 impl PathSpec {
-    /// Reads `<address>[,depth=<n>][,max_offset=<n>][,module=<name>]
+    /// Reads `<address>[,depth=<n>][,max_offset=<n>][,module=<name|0xbase>]
     /// [,offset=<n>][,limit=<n>][,count_only]`; numbers are decimal or `0x`
     /// hex. Defaults: depth 4, `max_offset` 0x1000, limit 20.
     ///
@@ -77,7 +78,7 @@ impl PathSpec {
     /// When the address is missing, a word is unknown, or a number does
     /// not read or is out of its range; the message gives the form.
     pub fn parse(spec: &str) -> Result<PathSpec, String> {
-        let form = "<address>[,depth=1..6][,max_offset=0..0x10000][,module=<name>][,offset=<n>][,limit=1..200][,count_only]";
+        let form = "<address>[,depth=1..6][,max_offset=0..0x10000][,module=<name|0xbase>][,offset=<n>][,limit=1..200][,count_only]";
         let mut words = spec.split(',').map(str::trim);
         let address = words
             .next()

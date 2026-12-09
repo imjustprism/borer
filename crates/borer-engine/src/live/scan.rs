@@ -558,7 +558,7 @@ pub enum Scope {
     /// The writable regions no module maps: heaps, stacks, mappings.
     Heap,
     /// The regions of the module with this file name (case ignored; the
-    /// extension may be left off).
+    /// extension may be left off), or at this `0x` base.
     Module(String),
 }
 
@@ -575,8 +575,8 @@ pub enum Scope {
 ///
 /// # Errors
 ///
-/// When no module has the name a module scope gives; the message lists
-/// some that do exist.
+/// When no single module has the name or base a module scope gives
+/// ([`module_named`]).
 pub fn ranges(mem: &dyn Memory, scope: &Scope) -> Result<Vec<(u64, u64)>, String> {
     let regions = mem.regions();
     let span = |r: &super::Region| (r.base, r.base.saturating_add(r.size));
@@ -609,20 +609,55 @@ pub fn ranges(mem: &dyn Memory, scope: &Scope) -> Result<Vec<(u64, u64)>, String
     Ok(joined)
 }
 
-/// The one module with a file name, case ignored and the extension
-/// optional.
+/// Why no single module answers a module argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModuleMiss {
+    /// No module has the name; the message lists some that do exist.
+    Unknown(String),
+    /// Several modules have the name; the message lists them with their
+    /// bases.
+    Shared(String),
+    /// No module starts at the `0x` base given.
+    NoneAt(String),
+}
+
+impl std::fmt::Display for ModuleMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ModuleMiss::Unknown(m) | ModuleMiss::Shared(m) | ModuleMiss::NoneAt(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+impl From<ModuleMiss> for String {
+    fn from(miss: ModuleMiss) -> String {
+        miss.to_string()
+    }
+}
+
+/// The one module at a `0x` base, or with a file name, case ignored and
+/// the extension optional.
 ///
 /// # Arguments
 ///
 /// * `modules` - The process's modules.
-/// * `name` - The name asked for.
+/// * `name` - The name or `0x` base asked for.
 ///
 /// # Errors
 ///
-/// When none has it, the message listing the first few modules; or when
-/// several do (`game` for `game.exe` and `game.dll`, or the two
-/// `ntdll.dll` of a WOW64 process), the message listing them.
-pub fn module_named<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module, String> {
+/// When no module starts at the base, none has the name, or several do
+/// (`game` for `game.exe` and `game.dll`, or the two `ntdll.dll` of a
+/// WOW64 process); the message lists them or some that exist.
+pub fn module_named<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module, ModuleMiss> {
+    if crate::analysis::hex_prefixed(name) {
+        let base = crate::analysis::parse_addr(name);
+        return modules
+            .iter()
+            .find(|m| Some(m.base) == base)
+            .ok_or_else(|| ModuleMiss::NoneAt(format!("no module starts at {}", name.trim())));
+    }
     let want = name.trim().to_lowercase();
     let mut hits = modules.iter().filter(|m| {
         let n = m.name.to_lowercase();
@@ -630,11 +665,11 @@ pub fn module_named<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module,
     });
     let Some(first) = hits.next() else {
         let some: Vec<&str> = modules.iter().take(8).map(|m| m.name.as_str()).collect();
-        return Err(format!(
+        return Err(ModuleMiss::Unknown(format!(
             "no module is named {name}; the process has {} modules, among them {}",
             modules.len(),
             some.join(", ")
-        ));
+        )));
     };
     let rest: Vec<&Module> = hits.collect();
     if rest.is_empty() {
@@ -645,11 +680,11 @@ pub fn module_named<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module,
         .take(8)
         .map(|m| format!("{} at {:#x}", m.name, m.base))
         .collect();
-    Err(format!(
+    Err(ModuleMiss::Shared(format!(
         "{} modules are named {name} ({}): give its base",
         rest.len().saturating_add(1),
         all.join(", ")
-    ))
+    )))
 }
 
 /// A result set: the addresses a scan found and their values as last read.
@@ -1254,7 +1289,7 @@ pub(crate) mod tests {
     }
 
     /// A name two modules answer to, by stem or in full, is refused with
-    /// both; one only one has finds it.
+    /// both, and the base it advises finds each; one only one has finds it.
     #[test]
     fn a_module_name_two_modules_share_is_refused() {
         let module = |name: &str, base| Module {
@@ -1275,11 +1310,30 @@ pub(crate) mod tests {
         );
         assert_eq!(
             module_named(&modules, "game").unwrap_err(),
-            "2 modules are named game (game.exe at 0x1000, game.dll at 0x2000): give its base"
+            ModuleMiss::Shared(
+                "2 modules are named game (game.exe at 0x1000, game.dll at 0x2000): give its base"
+                    .to_owned()
+            )
         );
         assert_eq!(
             module_named(&modules, "ntdll.dll").unwrap_err(),
-            "2 modules are named ntdll.dll (ntdll.dll at 0x3000, NTDLL.DLL at 0x4000): give its base"
+            ModuleMiss::Shared("2 modules are named ntdll.dll (ntdll.dll at 0x3000, NTDLL.DLL at 0x4000): give its base".to_owned())
         );
+        assert_eq!(
+            module_named(&modules, "0x4000").map(|m| m.name.as_str()),
+            Ok("NTDLL.DLL")
+        );
+        assert_eq!(
+            module_named(&modules, " 0X3000").map(|m| m.name.as_str()),
+            Ok("ntdll.dll")
+        );
+        assert_eq!(
+            module_named(&modules, "0x3800").unwrap_err(),
+            ModuleMiss::NoneAt("no module starts at 0x3800".to_owned())
+        );
+        assert!(matches!(
+            module_named(&modules, "cafe"),
+            Err(ModuleMiss::Unknown(_))
+        ));
     }
 }

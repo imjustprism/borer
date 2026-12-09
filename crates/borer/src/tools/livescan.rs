@@ -333,7 +333,8 @@ impl BorerServer {
     /// # Errors
     ///
     /// Invalid params when the spec does not read, no process is attached,
-    /// the address does not resolve, or the module is unknown.
+    /// the address does not resolve, or no single module has the name or
+    /// `0x` base given.
     fn livepath_text(&self, spec: &str) -> Result<String, ErrorData> {
         let spec = PathSpec::parse(spec).map_err(err_params)?;
         let program = self.loaded();
