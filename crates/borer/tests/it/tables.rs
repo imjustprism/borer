@@ -7,14 +7,14 @@
     reason = "assertions are the point of a test"
 )]
 
-use crate::contract::{run_env, tiny_pe};
+use crate::contract::{put, run_env, tiny_pe};
 use crate::reload::Client;
 use crate::resources::read;
 use crate::without_evidence;
 
-/// The line a symbol page with an import says when no analysis checked
-/// what references the import slots.
-const UNCHECKED: &str = "# references not yet analysed: no import is marked unreferenced\n";
+/// The fixture's symbol page before the analysis: its one import, and the
+/// line saying no analysis checked what references the slot.
+const UNCHECKED: &str = "# showing 1 of 1 symbols\n# references not yet analysed: no import is marked unreferenced\n# kind addr name\n# module: KERNEL32.dll\nimport 0x140001160 Sleep\n";
 
 /// What `borer://session` says of a loaded binary whose analysis has not
 /// run.
@@ -53,15 +53,46 @@ fn the_file_s_tables_answer_before_the_analysis() {
     assert!(dump.contains("c3 cc cc cc"), "{dump}");
     assert!(value.contains("\n0x140001000 "), "{value}");
     assert!(session.contains(NOT_ANALYZED), "{session}");
+}
 
-    let exe = env!("CARGO_BIN_EXE_borer");
-    let mut client = Client::start(exe);
-    let listed = client.text("symbols", r#"{"filter":"kernel32","limit":2}"#);
+/// A [`tiny_pe`] importing `KERNEL32.dll!Sleep`, its slot at
+/// 0x140001160 and nothing referencing it.
+///
+/// The import directory, its lookup and address tables and the names sit
+/// in `.text` past the `ret`, at RVA 0x1100 (file offset 0x300).
+fn tiny_pe_importing() -> Vec<u8> {
+    /// The import directory's entry in the optional header's data
+    /// directories.
+    const IMPORT_DIR: usize = 0x80 + 24 + 120;
+    let mut b = tiny_pe();
+    b[0x300..0x3c0].fill(0);
+    put(&mut b, IMPORT_DIR, &0x1100u32.to_le_bytes());
+    put(&mut b, IMPORT_DIR + 4, &40u32.to_le_bytes());
+    put(&mut b, 0x300, &0x1140u32.to_le_bytes());
+    put(&mut b, 0x30c, &0x11a0u32.to_le_bytes());
+    put(&mut b, 0x310, &0x1160u32.to_le_bytes());
+    put(&mut b, 0x340, &0x1190u64.to_le_bytes());
+    put(&mut b, 0x360, &0x1190u64.to_le_bytes());
+    put(&mut b, 0x392, b"Sleep\0");
+    put(&mut b, 0x3a0, b"KERNEL32.dll\0");
+    b
+}
+
+/// The import table lists at once, over MCP and at the CLI, and says that
+/// what references an import is not known yet.
+#[test]
+fn an_import_table_lists_before_the_analysis() {
+    let file = std::env::temp_dir().join(format!("borer_imports_{}.exe", std::process::id()));
+    std::fs::write(&file, tiny_pe_importing()).expect("the fixture is writable");
+    let shown = file.to_string_lossy().into_owned();
+    let mut client = Client::start(&shown);
+    let listed = client.text("symbols", "{}");
     let session = read(&mut client, "borer://session").expect("answers");
     client.finish();
-    assert!(listed.contains(UNCHECKED), "{listed}");
+    let (ok, at_cli) = run_env(None, &[], &["symbols", &shown]);
+    std::fs::remove_file(&file).ok();
+    assert_eq!(without_evidence(&listed), UNCHECKED);
     assert!(session.contains(NOT_ANALYZED), "{session}");
-    let (ok, at_cli) = run_env(None, &[], &["symbols", exe, "kernel32", "0", "2"]);
     assert!(ok, "{at_cli}");
-    assert!(at_cli.contains(UNCHECKED), "{at_cli}");
+    assert_eq!(at_cli, UNCHECKED);
 }

@@ -26,7 +26,7 @@ const ENTRY: &str = "0x140001000";
 /// # Panics
 ///
 /// When the bytes run past the image.
-fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
+pub(crate) fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
     b[at..at + bytes.len()].copy_from_slice(bytes);
 }
 
