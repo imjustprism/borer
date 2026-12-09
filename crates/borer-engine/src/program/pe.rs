@@ -115,7 +115,7 @@ fn loosening(bytes: &[u8]) -> (Vec<(usize, [u8; 4])>, Vec<String>) {
 
 /// Four bytes of the file changed for the length of a parse.
 #[derive(Debug, Clone, Copy)]
-struct Patch {
+pub(super) struct Patch {
     /// File offset of the first byte.
     at: usize,
     /// What the file held there before any change.
@@ -274,11 +274,11 @@ pub(crate) const SYMBOL_BYTES: usize = 20;
 /// `<name N>` placeholder and, for a delay-load import, its slot in
 /// `PeTables::delay_slots`; an [`ImportName`] comes only once the moves are
 /// over.
-const ENTRY_HEAP: usize = 117;
+pub(super) const ENTRY_HEAP: usize = 117;
 
 /// Heap bytes one TLS callback costs: its address in the list
 /// [`read_tls`] keeps.
-const CALLBACK_HEAP: usize = 8;
+pub(super) const CALLBACK_HEAP: usize = 8;
 
 /// TLS callbacks a load reads past what the tables left of its allowance
 /// ([`read_tls`]), 256 heap bytes ([`CALLBACK_HEAP`]).
@@ -293,14 +293,13 @@ const TLS_FLOOR: usize = 32;
 
 /// Most heap bytes one section row costs a load at once beside its name.
 ///
-/// That is goblin's row, borer's [`Section`](super::Section), reserved at
-/// the row count, the patch of a row whose name [`loosen_pe`] hides, and
-/// what the section index holds while it is built
-/// ([`super::INDEX_HEAP`]).
-const ROW_HEAP: usize = size_of::<goblin::pe::section_table::SectionTable>()
-    + size_of::<super::Section>()
-    + size_of::<Patch>()
-    + super::INDEX_HEAP;
+/// That is goblin's row (64 bytes), borer's [`Section`](super::Section)
+/// (72), reserved at the row count, the patch of a row whose name
+/// [`loosen_pe`] hides (16), and what the section index holds while it is
+/// built (184). The sizes are a 64-bit host's, written out so the allowance
+/// and every refusal read the same on any host; a test checks each still
+/// covers the structs it stands for.
+pub(super) const ROW_HEAP: usize = 336;
 
 /// Most entries an export table may name before it is refused.
 ///

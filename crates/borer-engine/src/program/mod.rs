@@ -425,6 +425,7 @@ type SpanKey = (bool, usize);
 /// (a section's start and end each begin at most one), and its key in the
 /// set of open sections: a B-tree leaf keeps at least five of its eleven
 /// key slots full, so each key costs under four keys' bytes with its node.
+#[cfg(test)]
 pub(crate) const INDEX_HEAP: usize = size_of::<Span>()
     + size_of::<(u64, SpanKey)>()
     + 2 * size_of::<u64>()

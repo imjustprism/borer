@@ -650,3 +650,28 @@ fn the_panic_hook_is_put_back_after_a_parse() {
     );
     let _ = std::panic::take_hook();
 }
+
+/// Each heap cost the PE allowance charges, written out at a 64-bit host's
+/// sizes, covers the structs it stands for on this host.
+///
+/// The costs were taken from `size_of` where the load ran, so a 32-bit
+/// host refused tables a 64-bit one read.
+///
+/// # Panics
+///
+/// When a cost is below the structs it stands for.
+#[test]
+fn the_pe_heap_costs_cover_their_structs() {
+    use super::pe::{CALLBACK_HEAP, ENTRY_HEAP, ROW_HEAP};
+    let row = size_of::<goblin::pe::section_table::SectionTable>()
+        + size_of::<super::Section>()
+        + size_of::<super::pe::Patch>()
+        + super::INDEX_HEAP;
+    assert!(ROW_HEAP >= row, "{ROW_HEAP} < {row}");
+    let entry = 2 * size_of::<super::Symbol>()
+        + 2 * size_of::<usize>()
+        + size_of::<u64>()
+        + "<name 99999>".len();
+    assert!(ENTRY_HEAP >= entry, "{ENTRY_HEAP} < {entry}");
+    assert!(CALLBACK_HEAP >= size_of::<u64>());
+}
