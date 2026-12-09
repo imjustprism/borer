@@ -676,6 +676,14 @@ fn an_export_entry_over_a_rows_address_leaves_the_load_configuration_found() {
     assert!(words.contains(&"safeseh"), "{summary}");
     assert!(!words.contains(&"no-safeseh"), "{summary}");
     assert!(!p.headers.lenient.iter().any(|w| w == HIDDEN));
+    assert!(
+        !p.headers
+            .lenient
+            .iter()
+            .any(|w| w.contains("Cannot map load config")),
+        "{:?}",
+        p.headers.lenient
+    );
 }
 
 /// A TLS callback list read through a section over the headers, at the

@@ -105,17 +105,16 @@ pub(super) fn parse_object<'b>(
     use goblin::pe::options::ParseMode;
     if bytes.first_chunk::<2>() == Some(b"MZ") {
         let strict = pe_options();
-        let permissive = pe_options().with_parse_mode(ParseMode::Permissive);
-        let (mut pe, why, opts) = match caught(|| goblin::pe::PE::parse_with_opts(bytes, &strict))?
-        {
-            Ok(pe) => (pe, None, &strict),
+        let (mut pe, mut why) = match caught(|| goblin::pe::PE::parse_with_opts(bytes, &strict))? {
+            Ok(pe) => (pe, None),
             Err(strict_err) => {
+                let permissive = strict.with_parse_mode(ParseMode::Permissive);
                 let pe = caught(|| goblin::pe::PE::parse_with_opts(bytes, &permissive))?
                     .map_err(|permissive| anyhow!("{strict_err}; permissive: {permissive}"))?;
-                (pe, Some(strict_err.to_string()), &permissive)
+                (pe, Some(strict_err.to_string()))
             }
         };
-        super::pe::give_back(&mut pe, bytes, loosened, opts);
+        super::pe::give_back(&mut pe, bytes, loosened, &mut why);
         return Ok((goblin::Object::PE(pe), why));
     }
     if let Some(Ok(goblin::Hint::COFF | goblin::Hint::TE)) =

@@ -606,13 +606,22 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 /// * `pe` - The parsed image.
 /// * `bytes` - The file goblin parsed.
 /// * `l` - What [`loosen_pe`] changed.
-/// * `opts` - The options of the parse that succeeded.
+/// * `why` - What failed the strict parse, `None` when it passed: the
+///   parse that succeeded was permissive. Dropped when a table the rows
+///   given back read again failed it and now reads ([`strict_errors`]).
 pub(in crate::program) fn give_back<'b>(
     pe: &mut goblin::pe::PE<'b>,
     bytes: &'b [u8],
     l: &Loosened,
-    opts: &goblin::pe::options::ParseOptions,
+    why: &mut Option<String>,
 ) {
+    use goblin::pe::options::ParseMode;
+    let strict = crate::program::file::pe_options();
+    let opts = match why {
+        Some(_) => crate::program::file::pe_options().with_parse_mode(ParseMode::Permissive),
+        None => crate::program::file::pe_options(),
+    };
+    let before = why.is_some().then(|| strict_errors(pe, bytes, &strict));
     pe.tls_data = None;
     let table = section_table(bytes);
     let mut rows = false;
@@ -641,8 +650,72 @@ pub(in crate::program) fn give_back<'b>(
         }
     }
     if rows {
-        reread(pe, bytes, opts);
+        reread(pe, bytes, &opts);
+        let after = strict_errors(pe, bytes, &strict);
+        let resolved = before
+            .iter()
+            .flatten()
+            .zip(&after)
+            .any(|(b, a)| b == &*why && a.is_none());
+        if resolved {
+            *why = None;
+        }
     }
+}
+
+/// Returns what a strict parse of each table [`reread`] reads says through
+/// `pe`'s rows.
+///
+/// The tables are the load configuration, the debug directory and the
+/// exception table, `None` for one that parses or that the image lacks.
+///
+/// # Arguments
+///
+/// * `pe` - The parsed image.
+/// * `bytes` - The file goblin parsed.
+/// * `strict` - The strict parse's options.
+fn strict_errors(
+    pe: &goblin::pe::PE<'_>,
+    bytes: &[u8],
+    strict: &goblin::pe::options::ParseOptions,
+) -> [Option<String>; 3] {
+    use goblin::pe::{
+        debug::DebugData, exception::ExceptionData, header, load_config::LoadConfigData,
+    };
+    let Some(o) = pe.header.optional_header else {
+        return [None, None, None];
+    };
+    let (dirs, align, rows) = (
+        &o.data_directories,
+        o.windows_fields.file_alignment,
+        &pe.sections,
+    );
+    let said = |e: goblin::error::Error| e.to_string();
+    let config = dirs.get_load_config_table().and_then(|&d| {
+        caught(|| {
+            LoadConfigData::parse_with_opts(bytes, d, rows, align, strict, pe.is_64)
+                .err()
+                .map(said)
+        })
+        .ok()?
+    });
+    let debug = dirs.get_debug_table().and_then(|&d| {
+        caught(|| {
+            DebugData::parse_with_opts(bytes, d, rows, align, strict)
+                .err()
+                .map(said)
+        })
+        .ok()?
+    });
+    let parse = match pe.header.coff_header.machine {
+        header::COFF_MACHINE_X86_64 => ExceptionData::parse_with_opts,
+        header::COFF_MACHINE_ARM64 => ExceptionData::parse_arm64_with_opts,
+        _ => return [config, debug, None],
+    };
+    let exception = dirs
+        .get_exception_table()
+        .and_then(|&d| caught(|| parse(bytes, d, rows, align, strict).err().map(said)).ok()?);
+    [config, debug, exception]
 }
 
 /// Reads again the tables borer uses that the parser read through rows
