@@ -1060,17 +1060,20 @@ fn a_dword_copied_through_a_float_register_stays_an_integer() {
 
 /// A subnormal an x87 operation reads stays a float.
 ///
-/// `sub rsp,0x18; fld qword [rip+0xff6]; fstp qword [rsp+8]; fld qword
-/// [rsp+8]; fadd qword [rdx]; fstp qword [rcx]; add rsp,0x18; ret` adds
-/// the double whose bits are 1, read from 0x140002000 and stored through
-/// a slot, to `*a2`: the store keeps the integer bits, and the `fld`
-/// reads them back as the subnormal, not as the number 1.
+/// `sub rsp,0x18; fld qword [rip+0xff6]; fstp qword [rsp+8]; mov
+/// rax,[rsp+8]; fld qword [rsp+8]; fadd qword [rdx]; fstp qword [rcx];
+/// add rsp,0x18; ret` adds the double whose bits are 1, read from
+/// 0x140002000 and stored through a slot, to `*a2`. The integer read
+/// keeps the slot from being solved as a double, so the `fld` reads the
+/// bits the store forwarded, and reads them as the subnormal, not as the
+/// number 1.
 #[test]
 fn a_subnormal_an_x87_operation_reads_stays_a_float() {
     let code = [
         0x48, 0x83, 0xec, 0x18, // ASM: sub rsp,0x18
         0xdd, 0x05, 0xf6, 0x0f, 0x00, 0x00, // ASM: fld qword [rip+0xff6]
         0xdd, 0x5c, 0x24, 0x08, // ASM: fstp qword [rsp+8]
+        0x48, 0x8b, 0x44, 0x24, 0x08, // ASM: mov rax,[rsp+8]
         0xdd, 0x44, 0x24, 0x08, // ASM: fld qword [rsp+8]
         0xdc, 0x02, // ASM: fadd qword [rdx]
         0xdd, 0x19, // ASM: fstp qword [rcx]
