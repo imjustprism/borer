@@ -87,9 +87,31 @@ pub(in crate::analysis::decompile) fn library_decl(
     ctx: &Ctx<'_>,
     reached: Option<u64>,
 ) -> Option<&'static Decl> {
-    let names = import_names(ctx);
-    let name = crate::analysis::bare_name(import_raw(ctx, names, reached?)?);
-    typelib::declared(name, ctx.program.format)
+    import_decl(
+        ctx.analysis,
+        import_names(ctx),
+        ctx.program.format,
+        reached?,
+    )
+}
+
+/// Returns the type library's declaration of the import at `reached`,
+/// for a caller outside the lifter that holds the import tables itself.
+///
+/// # Arguments
+///
+/// * `analysis` - The analysis, for a thunk's name.
+/// * `names` - The import name tables ([`import_tables`]).
+/// * `format` - The calling binary's format, which picks the platform.
+/// * `reached` - The callee's entry or the import slot.
+pub(in crate::analysis::decompile) fn import_decl(
+    analysis: &crate::analysis::Analysis,
+    names: &ImportNames,
+    format: BinaryFormat,
+    reached: u64,
+) -> Option<&'static Decl> {
+    let name = crate::analysis::bare_name(import_raw(analysis, names, reached)?);
+    typelib::declared(name, format)
 }
 
 /// Reads a library declaration as the arity a call passes.

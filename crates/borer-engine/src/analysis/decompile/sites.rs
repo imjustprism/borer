@@ -10,10 +10,11 @@ use std::sync::Arc;
 
 use super::abi::{self, Conv};
 use super::expr::{Expr, Key, Names, negative_magnitude};
-use super::lift::{ArgAt, Call, Callee, EffectKind, Shown, guid_type};
+use super::lift::{ArgAt, Call, Callee, EffectKind, Shown, guid_type, import_decl, import_tables};
 use super::literal::spelled_guid;
 use super::{Analysis, Overlay, decompiled_cached, name_of};
-use crate::program::{Program, SymbolKind};
+use crate::analysis::typelib::Decl;
+use crate::program::Program;
 use crate::strings::{cstr_text_at, wstr_text_at};
 
 /// Longest string argument read whole, in characters.
@@ -148,6 +149,7 @@ pub(crate) fn call_sites(
     let d = memo.as_ref().as_ref()?;
     let conv = abi::conv(program, bitness);
     let names = standalone_names(program, analysis, overlay, caller);
+    let imports = import_tables(program, analysis);
     let mut out = Vec::new();
     for (i, b) in f.blocks.iter().enumerate() {
         for e in d.effects.block(i, b.start).unwrap_or_default() {
@@ -165,7 +167,8 @@ pub(crate) fn call_sites(
                 Callee::Builtin(..) => continue,
             };
             let mut args = positioned(&c, conv, bitness, &names);
-            spell_guids(&names, target, &mut args);
+            let decl = target.and_then(|t| import_decl(analysis, &imports, program.format, t));
+            spell_guids(program, decl, &mut args);
             out.push(CallSite {
                 at: e.at,
                 target,
@@ -256,37 +259,23 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
         .collect()
 }
 
-/// Spells the GUID beside each argument a call passes for a GUID
-/// parameter ([`guid_type`]) of the import it reaches, as the text does
+/// Spells the GUID beside each bare address a call passes for a GUID
+/// parameter ([`guid_type`]) of its declaration, as the text does
 /// ([`spelled_guid`]).
 ///
 /// # Arguments
 ///
-/// * `n` - Names, for the program and its symbols.
-/// * `target` - The callee's entry, or the slot the call reads it from.
+/// * `program` - The loaded image.
+/// * `decl` - The declaration of the import the call reaches, if any.
 /// * `args` - The arguments by position.
-fn spell_guids(n: &Names<'_>, target: Option<u64>, args: &mut [CallArg]) {
-    let Some(t) = target else {
-        return;
-    };
-    let slot = n.analysis.function(t).and_then(|f| f.thunk).unwrap_or(t);
-    let Some(decl) = n
-        .analysis
-        .symbol_at(n.program, slot)
-        .filter(|s| s.kind == SymbolKind::Import)
-        .and_then(|s| {
-            crate::analysis::typelib::declared(
-                crate::analysis::bare_name(&s.name),
-                n.program.format,
-            )
-        })
-    else {
+fn spell_guids(program: &Program, decl: Option<&Decl>, args: &mut [CallArg]) {
+    let Some(decl) = decl else {
         return;
     };
     for (arg, param) in args.iter_mut().zip(&decl.params) {
         if guid_type(param.ty)
             && arg.text.starts_with("0x")
-            && let Some(text) = arg.value.and_then(|v| spelled_guid(n.program, v))
+            && let Some(text) = arg.value.and_then(|v| spelled_guid(program, v))
         {
             arg.text = text;
         }
