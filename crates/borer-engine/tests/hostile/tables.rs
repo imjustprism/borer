@@ -686,6 +686,28 @@ fn an_export_entry_over_a_rows_address_leaves_the_load_configuration_found() {
     );
 }
 
+/// The fixture above with a debug directory over 28 zero bytes at
+/// `0x1100` and its load configuration at `0x9000`, which no row maps,
+/// keeps the strict parse's warning, which names the debug directory.
+///
+/// The warning was dropped when the debug directory, which failed through
+/// the zeroed row, read through the row given back, though the load
+/// configuration still failed: the summary said `no-safeseh` and nothing
+/// of why.
+#[test]
+fn a_strict_error_a_table_still_gives_is_kept() {
+    let _serial = serial();
+    let mut b = short_optional_header(".rw\0\u{10}", 0x58);
+    for (slot, rva, size) in [(6, 0x1100, 28), (10, 0x9000, 0x48)] {
+        put32(&mut b, PE_AT + 120 + slot * 8, rva);
+        put32(&mut b, PE_AT + 124 + slot * 8, size);
+    }
+    b[0x500..0x500 + 28].fill(0);
+    let warning = "Cannot map ImageDebugDirectory rva 0x1100";
+    let p = load(b);
+    assert!(p.headers.lenient.iter().any(|w| w.contains(warning)));
+}
+
 /// A TLS callback list read through a section over the headers, at the
 /// export entry, keeps the callback the entry's bytes name.
 ///

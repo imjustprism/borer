@@ -607,8 +607,9 @@ fn walk_cost(bytes: &[u8]) -> u64 {
 /// * `bytes` - The file goblin parsed.
 /// * `l` - What [`loosen_pe`] changed.
 /// * `why` - What failed the strict parse, `None` when it passed: the
-///   parse that succeeded was permissive. Dropped when a table the rows
-///   given back read again failed it and now reads ([`strict_errors`]).
+///   parse that succeeded was permissive. Dropped only when a table read
+///   through the rows failed it and every table the strict parse reads
+///   now parses through the rows given back ([`strict_errors`]).
 pub(in crate::program) fn give_back<'b>(
     pe: &mut goblin::pe::PE<'b>,
     bytes: &'b [u8],
@@ -621,7 +622,14 @@ pub(in crate::program) fn give_back<'b>(
         Some(_) => crate::program::file::pe_options().with_parse_mode(ParseMode::Permissive),
         None => crate::program::file::pe_options(),
     };
-    let before = why.is_some().then(|| strict_errors(pe, bytes, &strict));
+    let tls = l
+        .entries
+        .iter()
+        .flatten()
+        .any(|h| h.slot != EXPORT_SLOT && !h.fate.zeroed());
+    let before = why
+        .is_some()
+        .then(|| strict_errors(pe, bytes, &strict, tls));
     pe.tls_data = None;
     let table = section_table(bytes);
     let mut rows = false;
@@ -651,39 +659,44 @@ pub(in crate::program) fn give_back<'b>(
     }
     if rows {
         reread(pe, bytes, &opts);
-        let after = strict_errors(pe, bytes, &strict);
-        let resolved = before
-            .iter()
-            .flatten()
-            .zip(&after)
-            .any(|(b, a)| b == &*why && a.is_none());
-        if resolved {
+        let after = strict_errors(pe, bytes, &strict, tls);
+        let named = before.iter().flatten().any(|b| b == &*why);
+        if named && after.iter().all(Option::is_none) {
             *why = None;
         }
     }
 }
 
-/// Returns what a strict parse of each table [`reread`] reads says through
-/// `pe`'s rows.
+/// Returns what a strict parse of each table goblin's strict parse reads
+/// says through `pe`'s rows, in its order.
 ///
-/// The tables are the load configuration, the debug directory and the
-/// exception table, `None` for one that parses or that the image lacks.
+/// The tables are the debug directory, the TLS directory when its entry was
+/// kept for the parse, an x64 or ARM64 exception table, the base
+/// relocations, the load configuration and the CLR header: `None` for one
+/// that parses or that the image lacks, a panic counted as a failure.
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed image.
 /// * `bytes` - The file goblin parsed.
 /// * `strict` - The strict parse's options.
+/// * `tls` - Whether the TLS entry was kept for the parse.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a kept TLS entry is one whose walk disarm found cheap, as the strict parse walked it"
+)]
 fn strict_errors(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
     strict: &goblin::pe::options::ParseOptions,
-) -> [Option<String>; 3] {
+    tls: bool,
+) -> Vec<Option<String>> {
     use goblin::pe::{
-        debug::DebugData, exception::ExceptionData, header, load_config::LoadConfigData,
+        clr::ClrData, debug::DebugData, exception::ExceptionData, header,
+        load_config::LoadConfigData, relocation::RelocationData, tls::TlsData,
     };
     let Some(o) = pe.header.optional_header else {
-        return [None, None, None];
+        return Vec::new();
     };
     let (dirs, align, rows) = (
         &o.data_directories,
@@ -691,31 +704,61 @@ fn strict_errors(
         &pe.sections,
     );
     let said = |e: goblin::error::Error| e.to_string();
-    let config = dirs.get_load_config_table().and_then(|&d| {
-        caught(|| {
-            LoadConfigData::parse_with_opts(bytes, d, rows, align, strict, pe.is_64)
-                .err()
-                .map(said)
-        })
-        .ok()?
-    });
-    let debug = dirs.get_debug_table().and_then(|&d| {
-        caught(|| {
-            DebugData::parse_with_opts(bytes, d, rows, align, strict)
-                .err()
-                .map(said)
-        })
-        .ok()?
-    });
-    let parse = match pe.header.coff_header.machine {
-        header::COFF_MACHINE_X86_64 => ExceptionData::parse_with_opts,
-        header::COFF_MACHINE_ARM64 => ExceptionData::parse_arm64_with_opts,
-        _ => return [config, debug, None],
+    let check = |r: anyhow::Result<Option<String>>| r.unwrap_or_else(|e| Some(e.to_string()));
+    let arm64 = match pe.header.coff_header.machine {
+        header::COFF_MACHINE_X86_64 => Some(false),
+        header::COFF_MACHINE_ARM64 => Some(true),
+        _ => None,
     };
-    let exception = dirs
-        .get_exception_table()
-        .and_then(|&d| caught(|| parse(bytes, d, rows, align, strict).err().map(said)).ok()?);
-    [config, debug, exception]
+    vec![
+        dirs.get_debug_table().and_then(|&d| {
+            check(caught(|| {
+                DebugData::parse_with_opts(bytes, d, rows, align, strict)
+                    .err()
+                    .map(said)
+            }))
+        }),
+        dirs.get_tls_table().filter(|_| tls).and_then(|d| {
+            check(caught(|| {
+                TlsData::parse_with_opts(bytes, pe.image_base, d, rows, align, strict, pe.is_64)
+                    .err()
+                    .map(said)
+            }))
+        }),
+        arm64
+            .zip(dirs.get_exception_table())
+            .and_then(|(arm64, &d)| {
+                check(caught(|| {
+                    let parsed = if arm64 {
+                        ExceptionData::parse_arm64_with_opts(bytes, d, rows, align, strict)
+                    } else {
+                        ExceptionData::parse_with_opts(bytes, d, rows, align, strict)
+                    };
+                    parsed.err().map(said)
+                }))
+            }),
+        dirs.get_base_relocation_table().and_then(|&d| {
+            check(caught(|| {
+                RelocationData::parse_with_opts(bytes, d, rows, align, strict)
+                    .err()
+                    .map(said)
+            }))
+        }),
+        dirs.get_load_config_table().and_then(|&d| {
+            check(caught(|| {
+                LoadConfigData::parse_with_opts(bytes, d, rows, align, strict, pe.is_64)
+                    .err()
+                    .map(said)
+            }))
+        }),
+        dirs.get_clr_runtime_header().and_then(|d| {
+            check(caught(|| {
+                ClrData::parse_with_opts(bytes, d, rows, align, strict)
+                    .err()
+                    .map(said)
+            }))
+        }),
+    ]
 }
 
 /// Reads again the tables borer uses that the parser read through rows
