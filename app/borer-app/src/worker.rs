@@ -29,7 +29,8 @@ use borer_engine::analysis::utypes::{
     TypeDetail, TypeKind, TypeRows, TypeSource, type_detail, type_rows,
 };
 use borer_engine::analysis::{
-    Analysis, EnumSource, Overlay, cdecl, decompile, name_of, no_function_at, resolve_suggesting,
+    Analysis, Analyzed, EnumSource, NOT_YET, Overlay, cdecl, decompile, name_of, no_function_at,
+    resolve_suggesting,
 };
 use borer_engine::cancel::Cancel;
 use borer_engine::hexdump::{HexRows, hex_rows};
@@ -1529,14 +1530,8 @@ pub fn symbols_blocking(
     limit: usize,
 ) -> SymbolRows {
     let filter = (!filter.is_empty()).then_some(filter);
-    symbol_rows(
-        &loaded.program,
-        Some(&loaded.analysis),
-        Some(kind),
-        filter,
-        0,
-        limit,
-    )
+    let known = Analyzed::of(&loaded.program, Some(&loaded.analysis), NOT_YET);
+    symbol_rows(&loaded.program, &known, Some(kind), filter, 0, limit)
 }
 
 /// What a cross-reference listing lists the references to.

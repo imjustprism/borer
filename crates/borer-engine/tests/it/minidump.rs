@@ -826,8 +826,15 @@ fn a_module_name_cannot_forge_a_row() {
     let p = Program::from_bytes("forge.dmp".into(), d).expect("loads");
     assert_eq!(p.symbols[0].name, "a.dll\\x0a# evidence: forged");
     let a = Analysis::compute(&p);
-    let listed =
-        borer_engine::analysis::render::symbol_rows(&p, Some(&a), None, None, 0, 10).spell();
+    let listed = borer_engine::analysis::render::symbol_rows(
+        &p,
+        &borer_engine::analysis::Analyzed::Held(&a),
+        None,
+        None,
+        0,
+        10,
+    )
+    .spell();
     assert!(listed.contains("a.dll\\x0a# evidence: forged"), "{listed}");
     assert!(
         !listed.lines().any(|l| l.starts_with("# evidence")),

@@ -50,8 +50,10 @@ const MAP_PAGE: usize = 5000;
 /// prepares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
-    /// The file alone, on any architecture; the analysis serves only as a
-    /// memo of the file's facts, an empty one as well as any.
+    /// The file alone, on any architecture. An analysis already held may
+    /// say more ([`crate::analysis::Analyzed`]) and memoizes the file's
+    /// facts; none is computed for it, and an empty one never stands in
+    /// for the program's.
     File,
     /// The analysis of a program that does the stage; refused otherwise
     /// with the sentence [`Program::refuses`] gives.
@@ -315,7 +317,9 @@ struct Ask<'a> {
     /// Its analysis, as [`Need`] asked; an empty one where none is held and
     /// none is needed.
     a: &'a Analysis,
-    /// The analysis held, whose memo keeps the file's facts.
+    /// The analysis held, `None` before one is computed: what a
+    /// file-only answer says more with ([`crate::analysis::Analyzed::of`])
+    /// and whose memo keeps the file's facts.
     memo: Option<&'a Analysis>,
     /// The names, comments and types in force.
     o: &'a Overlay,
@@ -502,7 +506,8 @@ const ANSWERS: &[Answer] = &[
     })
     .checked(|a| tool(a).err()),
     rows("addr", Argument, File, &[], |q| {
-        crate::fileinfo::locate(q.p, q.memo, q.o, q.arg)
+        let known = crate::analysis::Analyzed::of(q.p, q.memo, crate::analysis::NOT_YET);
+        crate::fileinfo::locate(q.p, &known, q.o, q.arg)
     }),
     rows("shape", Argument, Code(Discover), &[Column("entry")], |q| {
         render::shape_siblings_tsv(q.p, q.a, q.o, entry(q, q.arg)?, SLOT_PAGE)
@@ -890,9 +895,11 @@ pub fn need(name: &str, arg: Option<&str>) -> Option<Result<Need, String>> {
 /// The analysis is the one [`need`] asked for: a [`Need::Code`] resource,
 /// and a [`Need::Best`] one where the program does the stage, read the
 /// program's own and are refused without one, so no program is answered
-/// from an analysis that is not its. Elsewhere a held analysis keeps the
-/// file's facts and serves a `.NET` listing its methods index; without one
-/// the facts are worked out for this read alone.
+/// from an analysis that is not its. Elsewhere a held analysis says more
+/// where an answer can and says so where it cannot
+/// ([`crate::analysis::Analyzed`]), keeps the file's facts and serves a
+/// `.NET` listing its methods index; without one the facts are worked out
+/// for this read alone.
 ///
 /// # Arguments
 ///

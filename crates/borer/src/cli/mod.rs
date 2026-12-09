@@ -354,13 +354,7 @@ fn query(cmd: Query, args: &[String], s: &Session) -> anyhow::Result<()> {
                     .context("no function at address")?
             );
         }
-        Query::Symbols => {
-            let (offset, limit) = cli_page(args, 3, 50, 1000)?;
-            let filter = args.get(2).map(String::as_str).filter(|f| !f.is_empty());
-            let a = s.built();
-            let rows = render::symbol_rows(&s.program, a.as_ref(), None, filter, offset, limit);
-            print!("{}", rows.spell());
-        }
+        Query::Symbols => print!("{}", s.symbols_text(args)?),
         Query::Hexdump => {
             let n: usize = num_arg(args, 3, 64, "hexdump length")?.min(hexfmt::HEXDUMP_MAX);
             if n == 0 {

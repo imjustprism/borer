@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use borer_engine::analysis::{Analysis, Overlay, parse_off, render, stated};
+use borer_engine::analysis::{Analysis, NOT_YET, Overlay, parse_off, render, stated};
 use borer_engine::answer::Need;
 use borer_engine::program::Feature;
 use borer_engine::search::form::{Needle, page};
@@ -376,7 +376,7 @@ pub fn symbols(h: &dyn Held, p: &SymbolsParams) -> Result<String, Failure> {
     run(h, Need::File, |s| {
         let rows = render::symbol_rows(
             s.program(),
-            s.kept(),
+            &s.analyzed(NOT_YET),
             want,
             p.filter.as_deref(),
             page.offset,

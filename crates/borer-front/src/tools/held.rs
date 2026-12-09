@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use borer_engine::analysis::edit::{self, Edit, Force, Plan};
-use borer_engine::analysis::{Analysis, EnumSource, Overlay};
+use borer_engine::analysis::{Analysis, Analyzed, EnumSource, NOT_YET, Overlay};
 use borer_engine::answer::{self, Need};
 use borer_engine::clr::managed;
 use borer_engine::program::{Feature, Program};
@@ -336,6 +336,10 @@ impl Snapshot<'_> {
     }
 
     /// Returns the analysis taken, an empty one where none was given.
+    ///
+    /// A body that reads the file alone asks [`Snapshot::analyzed`] or
+    /// [`Snapshot::code`] instead, which say when none is held, so an
+    /// empty analysis is never read as the program's.
     #[must_use]
     pub fn analysis(&self) -> &Analysis {
         &self.analysis
@@ -368,12 +372,28 @@ impl Snapshot<'_> {
     /// # Errors
     ///
     /// The sentence [`Program::refuses`] gives when the program does not do
-    /// the stage.
+    /// the stage; [`NOT_YET`] for a snapshot taken for the file alone
+    /// before the analysis is held, rather than an empty one read as the
+    /// program's.
     pub fn code(&self, stage: Feature) -> Result<&Analysis, String> {
-        match self.program.refuses(stage) {
-            Some(why) => Err(why),
-            None => Ok(&self.analysis),
+        if let Some(why) = self.program.refuses(stage) {
+            return Err(why);
         }
+        match self.need {
+            Need::File if !self.given => Err(NOT_YET.to_owned()),
+            Need::File | Need::Code(_) | Need::Best(_) => Ok(&self.analysis),
+        }
+    }
+
+    /// Returns what a body reading the file alone knows of the program's
+    /// code ([`Analyzed::of`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `not_yet` - What to say before the analysis is held.
+    #[must_use]
+    pub fn analyzed<'s>(&'s self, not_yet: &'s str) -> Analyzed<'s> {
+        Analyzed::of(&self.program, self.kept(), not_yet)
     }
 
     /// Returns the analysis names are looked up in: the one taken, or, for

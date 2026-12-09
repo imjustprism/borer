@@ -226,7 +226,7 @@ pub const RESOURCE_TEMPLATES: &[(&str, &str, &str)] = &[
     ),
     (
         "borer://addr/{place}",
-        "One place as virtual address, relative address, file offset, section and function: place is a virtual address, rva:<n>, off:<n> or <module>+<n> (the module matching the loaded file's name). It never waits for the code analysis: until a tool that reads code has run it, the function row says the functions are not yet analysed",
+        "One place as virtual address, relative address, file offset, section and function: place is a virtual address, rva:<n>, off:<n> or <module>+<n> (the module matching the loaded file's name). It never waits for the code analysis: until a tool that reads code has run it, the function row says the functions are not yet analyzed",
         "borer://addr/{entry}",
     ),
     (

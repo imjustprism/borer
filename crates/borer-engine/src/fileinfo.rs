@@ -6,9 +6,10 @@
 
 use std::fmt::Write as _;
 
+use crate::analysis::Analyzed;
 use crate::analysis::{after_prefix, hex_prefixed, image_miss, parse_addr, relative_va};
 use crate::hashing::{imphash, md5, paired, sha256, tlsh};
-use crate::program::{Feature, Program};
+use crate::program::Program;
 use crate::text::hex;
 
 /// Largest file [`hashes_line`] hashes: a summary of a bigger one stays
@@ -381,9 +382,8 @@ impl Place {
 /// # Arguments
 ///
 /// * `program` - The loaded file.
-/// * `analysis` - Its functions, when analyzed; `None` answers from the
-///   file alone, and says the functions are not yet analysed where the
-///   engine discovers the architecture's.
+/// * `analysis` - What is known of its code: the analysis held names the
+///   function holding the place; without one the function row says why.
 /// * `overlay` - User names.
 /// * `what` - A virtual address, `rva:<n>` or `<module>+<n>` for one
 ///   relative to the image base, `off:<n>` for a file offset
@@ -396,7 +396,7 @@ impl Place {
 /// loaded file is named ([`image_miss`]).
 pub fn locate(
     program: &Program,
-    analysis: Option<&crate::analysis::Analysis>,
+    analysis: &Analyzed<'_>,
     overlay: &crate::analysis::Overlay,
     what: &str,
 ) -> Result<String, String> {
@@ -440,7 +440,7 @@ pub fn locate(
         program.declared_at(va).map_or("-", |s| s.name.as_str())
     );
     match analysis {
-        Some(a) => {
+        Analyzed::Held(a) => {
             if let Some(f) = a.function_at(va) {
                 let _ = writeln!(
                     out,
@@ -451,10 +451,12 @@ pub fn locate(
                 );
             }
         }
-        None if program.refuses(Feature::Discover).is_none() => {
-            out.push_str("function: - (functions not yet analysed)\n");
+        Analyzed::NotYet(why) => {
+            let _ = writeln!(out, "function: - ({why})");
         }
-        None => {}
+        Analyzed::Never(why) => {
+            let _ = writeln!(out, "function: - ({why})");
+        }
     }
     Ok(out)
 }
@@ -462,7 +464,7 @@ pub fn locate(
 #[cfg(test)]
 mod tests {
     use super::{has_mark, locate, reversed};
-    use crate::analysis::Overlay;
+    use crate::analysis::{Analysis, Analyzed, NOT_YET, Overlay};
     use crate::program::{Arch, Program, Section};
 
     /// A reversed mark is found forward in a file, and borer's own copy of
@@ -491,21 +493,30 @@ mod tests {
         text.vsize = 0x1000;
         let p = Program::raw(vec![0xc3; 0x600], Arch::X86_64, 0, Some(0x1000), vec![text]);
         let o = Overlay::default();
-        let tail = locate(&p, None, &o, "0x1300").expect("a va past the file bytes");
+        let tail =
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "0x1300").expect("a va past the file bytes");
         assert!(tail.contains("offset:   - (in no file bytes"), "{tail}");
         assert!(tail.contains("section:  .text"), "{tail}");
-        let by_va = locate(&p, None, &o, "0x1010").expect("a va");
+        let by_va = locate(&p, &Analyzed::NotYet(NOT_YET), &o, "0x1010").expect("a va");
         assert!(by_va.contains("offset:   0x410"), "{by_va}");
         assert!(by_va.contains("section:  .text"), "{by_va}");
-        assert_eq!(locate(&p, None, &o, "off:0x410").expect("an offset"), by_va);
-        assert_eq!(locate(&p, None, &o, "rva:0x1010").expect("an rva"), by_va);
-        assert!(locate(&p, None, &o, "off:0x10").is_err());
-        assert!(locate(&p, None, &o, "nowhere").is_err());
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "off:0x410").expect("an offset"),
+            by_va
+        );
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "rva:0x1010").expect("an rva"),
+            by_va
+        );
+        assert!(locate(&p, &Analyzed::NotYet(NOT_YET), &o, "off:0x10").is_err());
+        assert!(locate(&p, &Analyzed::NotYet(NOT_YET), &o, "nowhere").is_err());
     }
 
-    /// An address read with no analysis says its function is not yet
-    /// analysed, where the architecture's functions are discovered, and
-    /// names none where they are not.
+    /// An address read with no analysis says why no function is named.
+    ///
+    /// Where the architecture's functions are discovered, it is not yet
+    /// analyzed; where they are not, it never will be, even with an empty
+    /// analysis held for the file.
     ///
     /// # Panics
     ///
@@ -518,12 +529,14 @@ mod tests {
         let none = Program::raw(bytes, Arch::Unknown, 0, None, vec![text]);
         let o = Overlay::default();
         assert_eq!(
-            locate(&code, None, &o, "0x1010").expect("a va"),
-            "va:       0x1010\nrva:      0x1010\noffset:   0x410\nsection:  .text\nfunction: - (functions not yet analysed)\n"
+            locate(&code, &Analyzed::NotYet(NOT_YET), &o, "0x1010").expect("a va"),
+            "va:       0x1010\nrva:      0x1010\noffset:   0x410\nsection:  .text\nfunction: - (not yet analyzed; a tool that reads code analyzes the binary first)\n"
         );
+        let empty = Analysis::default();
+        let never = Analyzed::of(&none, Some(&empty), NOT_YET);
         assert_eq!(
-            locate(&none, None, &o, "0x1010").expect("a va"),
-            "va:       0x1010\nrva:      0x1010\noffset:   0x410\nsection:  .text\n"
+            locate(&none, &never, &o, "0x1010").expect("a va"),
+            "va:       0x1010\nrva:      0x1010\noffset:   0x410\nsection:  .text\nfunction: - (raw file, arch 'unknown': borer decodes only x86, x86-64, arm64, 32-bit arm and risc-v code, so no code analysis applies; triage, entropy and strings read any file; if this is raw code or a memory dump, load it again with arch=x86|x64|arm64 (CLI: --arch))\n"
         );
     }
 
@@ -538,7 +551,13 @@ mod tests {
         let mut bss = Section::mapped(".bss", 0x2000, 0, 0x100, true, false);
         bss.file_size = 0;
         let p = Program::raw(vec![0xc3; 0x10], Arch::X86_64, 0, None, vec![bss]);
-        let at = locate(&p, None, &Overlay::default(), "0x2010").expect("a va");
+        let at = locate(
+            &p,
+            &Analyzed::NotYet(NOT_YET),
+            &Overlay::default(),
+            "0x2010",
+        )
+        .expect("a va");
         assert!(at.contains("section:  .bss\n"), "{at}");
         assert!(at.contains("offset:   - (in no file bytes"), "{at}");
     }
@@ -561,14 +580,29 @@ mod tests {
             vec![text],
         );
         let o = Overlay::default();
-        let by_va = locate(&p, None, &o, "0x1a00").expect("a va");
-        assert_eq!(locate(&p, None, &o, "1a00").expect("bare hex"), by_va);
-        assert_eq!(locate(&p, None, &o, "rva:1a00").expect("an rva"), by_va);
-        assert_eq!(locate(&p, None, &o, "off:10a00").ok(), None);
-        assert_eq!(locate(&p, None, &o, "off:e00").expect("an offset"), by_va);
-        assert_eq!(locate(&p, None, &o, "rva:zz"), Err("bad rva zz".to_owned()));
+        let by_va = locate(&p, &Analyzed::NotYet(NOT_YET), &o, "0x1a00").expect("a va");
         assert_eq!(
-            locate(&p, None, &o, "off:zz"),
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "1a00").expect("bare hex"),
+            by_va
+        );
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "rva:1a00").expect("an rva"),
+            by_va
+        );
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "off:10a00").ok(),
+            None
+        );
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "off:e00").expect("an offset"),
+            by_va
+        );
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "rva:zz"),
+            Err("bad rva zz".to_owned())
+        );
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "off:zz"),
             Err("bad file offset zz".to_owned())
         );
     }
@@ -597,10 +631,16 @@ mod tests {
     #[test]
     fn a_module_offset_names_its_virtual_address() {
         let (p, o) = (game(), Overlay::default());
-        let by_va = locate(&p, None, &o, "0x401040").expect("a va");
+        let by_va = locate(&p, &Analyzed::NotYet(NOT_YET), &o, "0x401040").expect("a va");
         assert!(by_va.starts_with("va:       0x401040\n"), "{by_va}");
-        assert_eq!(locate(&p, None, &o, "game.dll+0x1040"), Ok(by_va.clone()));
-        assert_eq!(locate(&p, None, &o, "GAME+4160"), Ok(by_va));
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "game.dll+0x1040"),
+            Ok(by_va.clone())
+        );
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, "GAME+4160"),
+            Ok(by_va)
+        );
     }
 
     /// A place padded with spaces reads as it does without them.
@@ -611,9 +651,15 @@ mod tests {
     #[test]
     fn a_padded_place_reads_as_its_trimmed_text() {
         let (p, o) = (game(), Overlay::default());
-        let by_va = locate(&p, None, &o, "0x401040").expect("a va");
-        assert_eq!(locate(&p, None, &o, " rva=0x1040 "), Ok(by_va.clone()));
-        assert_eq!(locate(&p, None, &o, " OFF:0x440 "), Ok(by_va));
+        let by_va = locate(&p, &Analyzed::NotYet(NOT_YET), &o, "0x401040").expect("a va");
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, " rva=0x1040 "),
+            Ok(by_va.clone())
+        );
+        assert_eq!(
+            locate(&p, &Analyzed::NotYet(NOT_YET), &o, " OFF:0x440 "),
+            Ok(by_va)
+        );
     }
 
     /// An RVA past the image is refused with the image's range.
@@ -624,7 +670,12 @@ mod tests {
     #[test]
     fn an_rva_past_the_image_is_refused_with_its_range() {
         assert_eq!(
-            locate(&game(), None, &Overlay::default(), "rva:0x2000"),
+            locate(
+                &game(),
+                &Analyzed::NotYet(NOT_YET),
+                &Overlay::default(),
+                "rva:0x2000"
+            ),
             Err(
                 "rva 0x2000 is past the image, which spans rva 0x0..0x2000 (0x400000..0x402000)"
                     .to_owned()
@@ -640,7 +691,7 @@ mod tests {
     #[test]
     fn another_modules_offset_names_the_loaded_file() {
         assert_eq!(
-            locate(&game(), None, &Overlay::default(), "kernel32.dll+0x10"),
+            locate(&game(), &Analyzed::NotYet(NOT_YET), &Overlay::default(), "kernel32.dll+0x10"),
             Err("cannot read kernel32.dll+0x10: give a virtual address, rva:<n>, <module>+<n> or off:<n>; if kernel32.dll names a module, it is not the loaded file (Game.DLL): load it to read its addresses".to_owned())
         );
     }

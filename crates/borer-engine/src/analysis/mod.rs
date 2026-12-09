@@ -17,6 +17,8 @@ pub use naming::templates::{Referenced, referenced_signatures};
 mod a64;
 pub mod about;
 mod address;
+mod analyzed;
+pub use analyzed::{Analyzed, NOT_YET};
 pub mod anchors;
 pub mod apihash;
 pub mod apply;

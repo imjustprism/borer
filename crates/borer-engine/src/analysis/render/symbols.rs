@@ -2,6 +2,7 @@
 //! forwards, with whether anything references an import's slot.
 
 use super::*;
+use crate::analysis::Analyzed;
 use crate::program::Symbol;
 use crate::search::demangled_or_raw;
 
@@ -40,7 +41,7 @@ pub enum SlotUse {
     /// Nothing does: a redirected or leftover slot, the shape a patched
     /// binary leaves behind.
     Unreferenced,
-    /// Not known: no analysis was given to find what references the slot.
+    /// Not known: no analysis is held to find what references the slot.
     Unchecked,
 }
 
@@ -56,6 +57,9 @@ pub struct SymbolRows {
     pub total: usize,
     /// The page's rows, in symbol-table order.
     pub rows: Vec<SymbolRow>,
+    /// Why no slot was checked for references, `None` where the analysis
+    /// was held ([`Analyzed::missing`]).
+    pub unchecked: Option<String>,
 }
 
 impl SymbolRows {
@@ -76,7 +80,7 @@ impl SymbolRows {
     /// symbol (`addr name` under one kind), each run of one module's
     /// imports under its `# module:` line; an unreferenced import's row
     /// ends `  unreferenced`, a forward's ` -> MODULE.name`. A page with an
-    /// import no analysis checked says so in one line under the first.
+    /// import no analysis checked says why in one line under the first.
     #[must_use]
     pub fn spell(&self) -> String {
         let (shown, total) = (self.rows.len(), self.total);
@@ -86,8 +90,10 @@ impl SymbolRows {
             let _ = write!(out, "; offset={next} for the next page");
         }
         out.push('\n');
-        if self.rows.iter().any(|r| r.slot == SlotUse::Unchecked) {
-            out.push_str("# references not yet analysed: no import is marked unreferenced\n");
+        if let Some(why) = &self.unchecked
+            && self.rows.iter().any(|r| r.slot == SlotUse::Unchecked)
+        {
+            let _ = writeln!(out, "# no import is marked unreferenced: {why}");
         }
         out.push_str(if self.kind.is_some() {
             "# addr name\n"
@@ -138,9 +144,9 @@ impl SymbolRows {
 /// # Arguments
 ///
 /// * `p` - The loaded image, for its symbol table.
-/// * `a` - The analysis, for which import slots are referenced, directly
-///   or through a thunk something calls; `None` leaves every slot
-///   [`SlotUse::Unchecked`].
+/// * `a` - What is known of the code: the analysis held says which
+///   import slots are referenced, directly or through a thunk something
+///   calls; without one every slot is [`SlotUse::Unchecked`].
 /// * `kind` - One kind of symbol, or every kind.
 /// * `filter` - Case-insensitive substring of the full name, module
 ///   included, or of the demangled name a row shows.
@@ -153,7 +159,7 @@ impl SymbolRows {
 #[must_use]
 pub fn symbol_rows(
     p: &Program,
-    a: Option<&Analysis>,
+    a: &Analyzed<'_>,
     kind: Option<SymbolKind>,
     filter: Option<&str>,
     offset: usize,
@@ -174,7 +180,8 @@ pub fn symbol_rows(
                 })
         })
         .collect();
-    let called_slots: BTreeSet<u64> = a.map_or_else(BTreeSet::new, |a| {
+    let held = a.held();
+    let called_slots: BTreeSet<u64> = held.map_or_else(BTreeSet::new, |a| {
         a.functions
             .iter()
             .filter(|f| a.xrefs.get(&f.entry).is_some_and(|v| !v.is_empty()))
@@ -188,7 +195,7 @@ pub fn symbol_rows(
         .map(|s| {
             let bare = bare_name(&s.name);
             let module = symbol_module(&s.name);
-            let slot = match a {
+            let slot = match held {
                 _ if s.kind != SymbolKind::Import || s.addr == 0 => SlotUse::NoSlot,
                 None => SlotUse::Unchecked,
                 Some(a)
@@ -220,6 +227,7 @@ pub fn symbol_rows(
         offset,
         total: matched.len(),
         rows,
+        unchecked: a.missing().map(str::to_owned),
     }
 }
 
@@ -252,6 +260,7 @@ pub fn symbol_addr(s: &Symbol) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::NOT_YET;
     use crate::analysis::render::listing::tests::bare;
 
     /// The symbol table closes a module's run of imports before the rows that
@@ -286,18 +295,26 @@ mod tests {
             symbol("_ZN3foo3barEv", 0x1080, SymbolKind::Export),
         ];
         let a = Analysis::default();
-        let all = symbol_rows(&p, Some(&a), None, None, 0, 50).spell();
+        let all = symbol_rows(&p, &Analyzed::Held(&a), None, None, 0, 50).spell();
         assert!(
             all.contains(
                 "# module: KERNEL32.dll\nimport 0x0 GetTickCount\n# module: -\nforward 0x1040 AcquireLock -> NTDLL.RtlFoo\n"
             ),
             "{all}"
         );
-        let rows = symbol_rows(&p, Some(&a), None, Some("foo::bar"), 0, 50);
+        let rows = symbol_rows(&p, &Analyzed::Held(&a), None, Some("foo::bar"), 0, 50);
         let (shown, total, found) = (rows.rows.len(), rows.total, rows.spell());
         assert_eq!((shown, total), (1, 1), "{found}");
         assert!(found.contains("export 0x1080 foo::bar()"), "{found}");
-        let forwards = symbol_rows(&p, Some(&a), Some(SymbolKind::Forwarder), None, 0, 50).total;
+        let forwards = symbol_rows(
+            &p,
+            &Analyzed::Held(&a),
+            Some(SymbolKind::Forwarder),
+            None,
+            0,
+            50,
+        )
+        .total;
         assert_eq!(forwards, 1);
         let summary = p.summary();
         assert!(summary.contains("exports: 2 (1 forwarded)"), "{summary}");
@@ -319,10 +336,13 @@ mod tests {
             kind: SymbolKind::Export,
         }];
         let a = Analysis::default();
-        assert_eq!(symbol_rows(&p, Some(&a), None, None, 0, 50).total, 1);
+        assert_eq!(
+            symbol_rows(&p, &Analyzed::Held(&a), None, None, 0, 50).total,
+            1
+        );
         let cancel = crate::cancel::Cancel::new();
         cancel.raise();
-        let stopped = cancel.within(|| symbol_rows(&p, Some(&a), None, None, 0, 50));
+        let stopped = cancel.within(|| symbol_rows(&p, &Analyzed::Held(&a), None, None, 0, 50));
         assert_eq!((stopped.total, stopped.rows.len()), (0, 0));
     }
 
@@ -354,7 +374,7 @@ mod tests {
                 kind: SymbolKind::Local,
             },
         ];
-        let rows = symbol_rows(&p, Some(&Analysis::default()), None, None, 0, 50);
+        let rows = symbol_rows(&p, &Analyzed::Held(&Analysis::default()), None, None, 0, 50);
         let facts: Vec<(Option<u64>, SlotUse)> =
             rows.rows.iter().map(|r| (r.addr, r.slot)).collect();
         assert_eq!(
@@ -368,19 +388,10 @@ mod tests {
         assert!(rows.spell().contains("import 0x0 Sleep\n"), "{rows:?}");
     }
 
-    /// Symbol rows carry each line's facts and spell the text the symbol
-    /// table printed before it had rows.
-    ///
-    /// The fixture has module runs, a slot referenced through a thunk, an
-    /// unreferenced import, a forward, a page with a next page under one
-    /// kind, a page past the end, and pages with no analysis, which say
-    /// so only where they show an import.
-    ///
-    /// # Panics
-    ///
-    /// When a fact, the total or the spelled text differs.
-    #[test]
-    fn symbol_rows_spell_the_table_the_text_printed() {
+    /// Builds the symbol table's fixture: three imports of one module, a
+    /// forward and a mangled export, over an `.rdata` holding the forward's
+    /// text.
+    fn tabled() -> Program {
         use crate::program::{Arch, Section, Symbol};
         let mut bytes = vec![0u8; 0x100];
         bytes[0x40..0x4d].copy_from_slice(b"NTDLL.RtlFoo\0");
@@ -400,6 +411,63 @@ mod tests {
             kind,
         })
         .collect();
+        p
+    }
+
+    /// Pages read with no analysis say why no import is marked
+    /// unreferenced, only where they show an import, and a page of an
+    /// architecture never analyzed marks none even with an empty analysis.
+    ///
+    /// # Panics
+    ///
+    /// When a page differs.
+    #[test]
+    fn pages_without_an_analysis_say_why_nothing_is_unreferenced() {
+        use crate::program::Arch;
+        let p = tabled();
+        assert_eq!(
+            symbol_rows(&p, &Analyzed::NotYet(NOT_YET), None, None, 1, 3).spell(),
+            "# showing 3 of 5 symbols; offset=4 for the next page
+# no import is marked unreferenced: not yet analyzed; a tool that reads code analyzes the binary first
+# kind addr name
+# module: KERNEL32.dll
+import 0x2008 Sleep
+import 0x2010 ExitProcess
+# module: -
+forward 0x1040 AcquireLock -> NTDLL.RtlFoo
+"
+        );
+        assert_eq!(
+            symbol_rows(&p, &Analyzed::NotYet(NOT_YET), None, None, 3, 2).spell(),
+            "# showing 2 of 5 symbols
+# kind addr name
+forward 0x1040 AcquireLock -> NTDLL.RtlFoo
+export 0x1080 foo::bar()
+"
+        );
+        let mut none = Program::raw(vec![0; 0x100], Arch::Unknown, 0x1000, None, Vec::new());
+        none.symbols.clone_from(&p.symbols);
+        let empty = Analysis::default();
+        let never = Analyzed::of(&none, Some(&empty), NOT_YET);
+        assert_eq!(
+            symbol_rows(&none, &never, Some(SymbolKind::Import), None, 2, 1).spell(),
+            "# showing 1 of 3 symbols\n# no import is marked unreferenced: raw file, arch 'unknown': borer decodes only x86, x86-64, arm64, 32-bit arm and risc-v code, so no code analysis applies; triage, entropy and strings read any file; if this is raw code or a memory dump, load it again with arch=x86|x64|arm64 (CLI: --arch)\n# addr name\n# module: KERNEL32.dll\n0x2010 ExitProcess\n"
+        );
+    }
+
+    /// Symbol rows carry each line's facts and spell the text the symbol
+    /// table printed before it had rows.
+    ///
+    /// The fixture has module runs, a slot referenced through a thunk, an
+    /// unreferenced import, a forward, a page with a next page under one
+    /// kind, and a page past the end.
+    ///
+    /// # Panics
+    ///
+    /// When a fact, the total or the spelled text differs.
+    #[test]
+    fn symbol_rows_spell_the_table_the_text_printed() {
+        let p = tabled();
         let site = |va: u64, kind: RefKind| RefSite {
             va,
             kind,
@@ -413,7 +481,7 @@ mod tests {
         };
         a.xrefs.insert(0x2000, vec![site(0x1050, RefKind::Data)]);
         a.xrefs.insert(0x1100, vec![site(0x1060, RefKind::Call)]);
-        let all = symbol_rows(&p, Some(&a), None, None, 0, 50);
+        let all = symbol_rows(&p, &Analyzed::Held(&a), None, None, 0, 50);
         assert_eq!(all.total, 5);
         let slots: Vec<SlotUse> = all.rows.iter().map(|r| r.slot).collect();
         assert_eq!(
@@ -445,7 +513,15 @@ export 0x1080 foo::bar()
         );
         assert_eq!(all.counted(), "# 5 symbols\n");
         assert_eq!(
-            symbol_rows(&p, Some(&a), Some(SymbolKind::Import), None, 0, 2).spell(),
+            symbol_rows(
+                &p,
+                &Analyzed::Held(&a),
+                Some(SymbolKind::Import),
+                None,
+                0,
+                2
+            )
+            .spell(),
             "# showing 2 of 3 symbols; offset=2 for the next page
 # addr name
 # module: KERNEL32.dll
@@ -453,28 +529,8 @@ export 0x1080 foo::bar()
 0x2008 Sleep
 "
         );
-        let past = symbol_rows(&p, Some(&a), None, Some("kernel32"), 9, 50);
+        let past = symbol_rows(&p, &Analyzed::Held(&a), None, Some("kernel32"), 9, 50);
         assert_eq!((past.rows.len(), past.total), (0, 3));
         assert_eq!(past.spell(), "# showing 0 of 3 symbols\n# kind addr name\n");
-        assert_eq!(
-            symbol_rows(&p, None, None, None, 1, 3).spell(),
-            "# showing 3 of 5 symbols; offset=4 for the next page
-# references not yet analysed: no import is marked unreferenced
-# kind addr name
-# module: KERNEL32.dll
-import 0x2008 Sleep
-import 0x2010 ExitProcess
-# module: -
-forward 0x1040 AcquireLock -> NTDLL.RtlFoo
-"
-        );
-        assert_eq!(
-            symbol_rows(&p, None, None, None, 3, 2).spell(),
-            "# showing 2 of 5 symbols
-# kind addr name
-forward 0x1040 AcquireLock -> NTDLL.RtlFoo
-export 0x1080 foo::bar()
-"
-        );
     }
 }

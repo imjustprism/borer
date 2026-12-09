@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, bail};
 use borer_engine::analysis::project::skipped_classes;
 use borer_engine::analysis::{
-    Analysis, Overlay, decompile, parse_addr, render, resolve_suggesting, stated,
+    Analysis, Analyzed, NOT_YET, Overlay, decompile, parse_addr, render, resolve_suggesting, stated,
 };
 use borer_engine::clr::managed;
 use borer_engine::layout::Layout;
@@ -329,13 +329,51 @@ impl Session {
 
     /// Returns the analysis the project was held to the code with
     /// ([`Session::checked`]), for a command that reads only the file and
-    /// says more where an analysis is already built.
+    /// says more where an analysis is already built; read it through
+    /// [`Analyzed::of`], since on an architecture borer does not analyze it
+    /// is an empty one.
     ///
     /// # Returns
     ///
     /// The analysis, `None` where none was computed.
     pub(super) fn built(&self) -> Option<Analysis> {
         self.ready.take()
+    }
+
+    /// Answers `addr <binary> <va|rva:<n>|off:<n>>`: one place in every
+    /// form, read from the file alone ([`borer_engine::fileinfo::locate`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The command line, the command first and the binary second.
+    ///
+    /// # Errors
+    ///
+    /// When the place is missing, does not read or lies past the image.
+    pub(super) fn addr_text(&self, args: &[String]) -> anyhow::Result<String> {
+        let what = arg(args, 2, "addr needs a virtual address, rva:<n> or off:<n>")?;
+        let built = self.built();
+        let known = Analyzed::of(&self.program, built.as_ref(), NOT_YET);
+        borer_engine::fileinfo::locate(&self.program, &known, &self.overlay, what)
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Answers `symbols <binary> [filter] [offset] [limit]`: a page of the
+    /// symbol table, read from the file alone ([`render::symbol_rows`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - The command line, the command first and the binary second.
+    ///
+    /// # Errors
+    ///
+    /// When the offset or the limit is not a number.
+    pub(super) fn symbols_text(&self, args: &[String]) -> anyhow::Result<String> {
+        let (offset, limit) = super::args::cli_page(args, 3, 50, 1000)?;
+        let filter = args.get(2).map(String::as_str).filter(|f| !f.is_empty());
+        let built = self.built();
+        let known = Analyzed::of(&self.program, built.as_ref(), NOT_YET);
+        Ok(render::symbol_rows(&self.program, &known, None, filter, offset, limit).spell())
     }
 
     /// Says why the engine cannot discover the program's functions, for a

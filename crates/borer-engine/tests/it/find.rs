@@ -520,7 +520,13 @@ fn a_blank_in_a_section_name_stays_one_column() {
 fn a_find_and_addr_read_a_place_alike() {
     let (p, o) = fixture();
     let a = Analysis::compute(&p);
-    let located = borer_engine::fileinfo::locate(&p, Some(&a), &o, "rva:1a00").expect("a place");
+    let located = borer_engine::fileinfo::locate(
+        &p,
+        &borer_engine::analysis::Analyzed::Held(&a),
+        &o,
+        "rva:1a00",
+    )
+    .expect("a place");
     assert!(located.starts_with("va:       0x401a00\n"), "{located}");
     let found = everywhere(&p, &a, &o, &Query::parse("rva:1a00"), 100);
     let first = found.hits.first().map(|h| (h.kind(), h.addr, &*h.text));

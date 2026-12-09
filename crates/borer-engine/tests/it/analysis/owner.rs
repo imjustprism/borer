@@ -289,7 +289,13 @@ fn cold_block_offsets_are_signed_from_the_entry() {
     assert_eq!(f.offset_of(0x1802), "-0x7fe");
     assert_eq!(f.offset_of(0x2008), "+0x8");
     assert_eq!(f.offset_of(0x2000), "");
-    let located = borer_engine::fileinfo::locate(&p, Some(&a), &o, "0x1802").expect("a va");
+    let located = borer_engine::fileinfo::locate(
+        &p,
+        &borer_engine::analysis::Analyzed::Held(&a),
+        &o,
+        "0x1802",
+    )
+    .expect("a va");
     assert!(
         located.contains("function: sub_2000-0x7fe (entry 0x2000)"),
         "{located}"
