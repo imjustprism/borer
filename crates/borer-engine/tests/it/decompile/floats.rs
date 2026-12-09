@@ -1084,3 +1084,52 @@ fn a_subnormal_an_x87_operation_reads_stays_a_float() {
         "{text}"
     );
 }
+
+/// A subnormal a float operation reads keeps its slot a float.
+///
+/// `sub rsp,0x38; mov qword [rsp+0x20],1; lea rcx,[rsp+0x20]; call
+/// 0x140001030; movsd xmm0,[rsp+0x20]; addsd xmm0,xmm0; add rsp,0x38;
+/// ret` doubles the double whose bits are 1: the `addsd` shows the slot
+/// holds a double, though the constant stored there reads as an integer
+/// and the `movsd` only copies it. `sub rsp,0x38; mov dword
+/// [rsp+0x20],1; lea rcx,[rsp+0x20]; call 0x140001030; fld dword
+/// [rsp+0x20]; fstp qword [rsp+0x28]; movsd xmm0,[rsp+0x28]; add
+/// rsp,0x38; ret` loads the single with `fld`, the same evidence.
+#[test]
+fn a_subnormal_a_float_operation_reads_keeps_its_slot_a_float() {
+    let mut sse = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],1
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x19, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
+        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    sse.resize(0x30, 0xcc);
+    sse.extend_from_slice(&[
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&program64(&sse), 0x1_4000_1000);
+    assert!(text.contains("\ndouble local_10;\n"), "{text}");
+    let mut x87 = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov dword [rsp+0x20],1
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x1a, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0xd9, 0x44, 0x24, 0x20, // ASM: fld dword [rsp+0x20]
+        0xdd, 0x5c, 0x24, 0x28, // ASM: fstp qword [rsp+0x28]
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x28, // ASM: movsd xmm0,[rsp+0x28]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    x87.resize(0x30, 0xcc);
+    x87.extend_from_slice(&[
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&program64(&x87), 0x1_4000_1000);
+    assert!(text.contains("\nfloat local_10;\n"), "{text}");
+}

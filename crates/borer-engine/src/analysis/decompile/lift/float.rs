@@ -196,6 +196,41 @@ impl Exec<'_, '_> {
         }
     }
 
+    /// Returns a value a scalar float operation reads, in the lane it reads
+    /// ([`scalar_lane`]).
+    ///
+    /// An operation, unlike a copy, shows that the bits are a float: a
+    /// slot whose value it reads holds one ([`crate::analysis::decompile::frame::Frame::note_float_use`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - The value.
+    /// * `ty` - The lane, [`Ty::F32`] or [`Ty::F64`].
+    pub(super) fn float_lane(&mut self, v: Expr, ty: Ty) -> Expr {
+        if let Expr::Var(Key::Slot(k)) = v {
+            self.ctx.frame.note_float_use(k);
+        }
+        if let Expr::Deref(a, _) = &v
+            && let Expr::Sp(k) = **a
+        {
+            self.ctx.frame.note_float_use(k);
+        }
+        scalar_lane(v, ty)
+    }
+
+    /// Returns operand `k` of a scalar float operation in the lane it
+    /// reads ([`Exec::float_lane`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The operation.
+    /// * `k` - The operand.
+    /// * `ty` - The lane, [`Ty::F32`] or [`Ty::F64`].
+    pub(super) fn operand_lane(&mut self, instr: &Instruction, k: u32, ty: Ty) -> Expr {
+        let v = self.val(instr, k);
+        self.float_lane(v, ty)
+    }
+
     /// The float a conversion reads from operand `k`, at width `from`.
     ///
     /// A conversion reads its source's bits as a float. A register the text
@@ -214,7 +249,7 @@ impl Exec<'_, '_> {
     /// * `k` - The operand it reads.
     /// * `from` - The float width it reads, [`Ty::F32`] or [`Ty::F64`].
     pub(super) fn float_source(&mut self, instr: &Instruction, k: u32, from: Ty) -> Expr {
-        let lane = scalar_lane(self.val(instr, k), from);
+        let lane = self.operand_lane(instr, k, from);
         if matches!(&lane, Expr::Bin(op, ..) if op.is_float()) && float_lane(&lane).is_none() {
             return FloatCast::Resize.cast(lane, from);
         }
@@ -669,7 +704,8 @@ impl Exec<'_, '_> {
     ///
     /// A float operand forwarded as integer bits (a store of the
     /// constant, then `fld` of the slot) is the float with those bits, as
-    /// an SSE operation reads it.
+    /// an SSE operation reads it, and a slot read so holds a float
+    /// ([`crate::analysis::decompile::frame::Frame::note_float_use`]).
     ///
     /// `fild` and the `fi` arithmetic read a signed integer. An unsigned
     /// cast of `0xffffffff` is not `-1.0`. A writable single is not left as
@@ -686,6 +722,9 @@ impl Exec<'_, '_> {
         if instr.op_kind(op) == OpKind::Register {
             let i = st_depth(instr.op_register(op)).unwrap_or(0);
             return self.st(i);
+        }
+        if let (false, Expr::Sp(k)) = (integer, self.addr(instr, op)) {
+            self.ctx.frame.note_float_use(k);
         }
         let v = self.mem_read(instr, op);
         if integer {

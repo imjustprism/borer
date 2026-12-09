@@ -521,8 +521,8 @@ impl Exec<'_, '_> {
             {
                 let ty = scalar_ty(mn);
                 let upper = self.val(instr, 0);
-                let l = scalar_lane(upper.clone(), ty);
-                let r = scalar_lane(self.val(instr, 1), ty);
+                let l = self.float_lane(upper.clone(), ty);
+                let r = self.operand_lane(instr, 1, ty);
                 let v = match mn {
                     Mnemonic::Addsd => self.unsigned_to_double(&l, &r),
                     _ => None,
@@ -546,21 +546,21 @@ impl Exec<'_, '_> {
             {
                 let ty = scalar_ty(mn);
                 let upper = self.val(instr, 1);
-                let l = scalar_lane(upper.clone(), ty);
-                let r = scalar_lane(self.val(instr, 2), ty);
+                let l = self.float_lane(upper.clone(), ty);
+                let r = self.operand_lane(instr, 2, ty);
                 let v = fold(float_op(mn), l, r, bits);
                 self.write_scalar_lane(instr, v, ty, &upper);
             }
             Mnemonic::Sqrtss | Mnemonic::Sqrtsd if instr.op_count() == 2 => {
                 let ty = scalar_ty(mn);
                 let upper = self.val(instr, 0);
-                let v = Expr::Un(UnOp::Sqrt, Box::new(scalar_lane(self.val(instr, 1), ty)));
+                let v = Expr::Un(UnOp::Sqrt, Box::new(self.operand_lane(instr, 1, ty)));
                 self.write_scalar_lane(instr, v, ty, &upper);
             }
             Mnemonic::Vsqrtss | Mnemonic::Vsqrtsd if instr.op_count() == 3 => {
                 let ty = scalar_ty(mn);
                 let upper = self.val(instr, 1);
-                let v = Expr::Un(UnOp::Sqrt, Box::new(scalar_lane(self.val(instr, 2), ty)));
+                let v = Expr::Un(UnOp::Sqrt, Box::new(self.operand_lane(instr, 2, ty)));
                 self.write_scalar_lane(instr, v, ty, &upper);
             }
             Mnemonic::Vfmadd132ss
@@ -578,9 +578,9 @@ impl Exec<'_, '_> {
                 if instr.op_count() == 3 =>
             {
                 let ty = scalar_ty(mn);
-                let a = scalar_lane(self.val(instr, 0), ty);
-                let b = scalar_lane(self.val(instr, 1), ty);
-                let c = scalar_lane(self.val(instr, 2), ty);
+                let a = self.operand_lane(instr, 0, ty);
+                let b = self.operand_lane(instr, 1, ty);
+                let c = self.operand_lane(instr, 2, ty);
                 let (x, y, z) = match mn {
                     Mnemonic::Vfmadd132ss
                     | Mnemonic::Vfmadd132sd
@@ -973,8 +973,8 @@ impl Exec<'_, '_> {
                     32
                 };
                 let ty = if fbits == 64 { Ty::F64 } else { Ty::F32 };
-                let l = scalar_lane(self.val(instr, 0), ty);
-                let r = scalar_lane(self.val(instr, 1), ty);
+                let l = self.operand_lane(instr, 0, ty);
+                let r = self.operand_lane(instr, 1, ty);
                 self.flags = Flags::Float(l, r, fbits);
             }
             Mnemonic::Cmpxchg if instr.op_count() == 2 && instr.op0_kind() == OpKind::Memory => {
@@ -1339,8 +1339,8 @@ impl Exec<'_, '_> {
                 let vex = matches!(mn, Mnemonic::Vcmpss | Mnemonic::Vcmpsd);
                 let left = u32::from(vex);
                 let upper = self.val(instr, left);
-                let l = scalar_lane(self.val(instr, left), ty);
-                let r = scalar_lane(self.val(instr, left + 1), ty);
+                let l = self.operand_lane(instr, left, ty);
+                let r = self.operand_lane(instr, left + 1, ty);
                 match Self::cmp_mask(l, r, instr.immediate8() & 0x1f, ty.bits()) {
                     Some(mask) => self.write_scalar_lane(instr, mask, ty, &upper),
                     None => self.vector_op(instr),

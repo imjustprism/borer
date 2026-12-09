@@ -140,9 +140,14 @@ struct Votes {
     widths: BTreeSet<u8>,
     /// Some access read or wrote a float.
     float: bool,
-    /// Some access read an integer, or stored one that is no constant or
-    /// that the [`subnormal`] heuristic takes for integer bits.
+    /// Some access read an integer, or stored one that is no constant.
     int: bool,
+    /// Some access stored a constant the [`subnormal`] heuristic takes
+    /// for integer bits.
+    bits: bool,
+    /// A float operation, not a copy, read the slot's value: a constant
+    /// stored there is a float after all.
+    float_use: bool,
     /// Some access stored a value that is no constant.
     stored: bool,
     /// Some access read an integer at 64 bits.
@@ -203,11 +208,23 @@ impl Frame {
                 }
             }
             Access::StoreBits(_) => {
-                v.int = true;
+                v.bits = true;
                 if bits >= 64 {
                     v.store64 = true;
                 }
             }
+        }
+    }
+
+    /// Records that a float operation, not a copy, read a slot's value,
+    /// until the frame is solved.
+    ///
+    /// # Arguments
+    ///
+    /// * `k` - The slot's offset.
+    pub(super) fn note_float_use(&mut self, k: i64) {
+        if self.solved.is_none() {
+            self.votes.entry(k).or_default().float_use = true;
         }
     }
 
@@ -267,7 +284,8 @@ impl Frame {
                     [64] => Ty::F64,
                     _ => return None,
                 };
-                (v.float && !v.int && alone(*k, end) && !literal.literal(Site::Slot(*k)))
+                let int = v.int || (v.bits && !v.float_use);
+                (v.float && !int && alone(*k, end) && !literal.literal(Site::Slot(*k)))
                     .then_some((*k, ty))
             })
             .collect();
