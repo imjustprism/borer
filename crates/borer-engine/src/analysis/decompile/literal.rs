@@ -30,7 +30,7 @@ pub(super) fn guid_at(program: &Program, addr: u64) -> Option<Guid> {
 ///
 /// * `program` - The loaded image.
 /// * `addr` - Address of the 16 bytes.
-pub(super) fn guid_bytes(program: &Program, addr: u64) -> Option<Guid> {
+fn guid_bytes(program: &Program, addr: u64) -> Option<Guid> {
     Guid::from_bytes(program.read_va(addr, 16)?)
 }
 
@@ -42,7 +42,18 @@ pub(super) fn guid_bytes(program: &Program, addr: u64) -> Option<Guid> {
 /// * `program` - The loaded image.
 /// * `addr` - The constant.
 pub(super) fn iid_name(program: &Program, addr: u64) -> Option<String> {
-    sdk::interface_of_iid(&guid_bytes(program, addr)?).map(|i| format!("&IID_{}", i.name))
+    iid_interface(program, addr).map(|i| format!("&IID_{}", i.name))
+}
+
+/// Returns the SDK COM interface whose IID `addr` holds, in any section
+/// ([`guid_bytes`]).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `addr` - The constant.
+pub(super) fn iid_interface(program: &Program, addr: u64) -> Option<&'static sdk::Interface> {
+    sdk::interface_of_iid(&guid_bytes(program, addr)?)
 }
 
 /// Returns a GUID argument with the GUID it points at beside it,

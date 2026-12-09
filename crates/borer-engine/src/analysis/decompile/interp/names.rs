@@ -2,13 +2,15 @@
 //! names in force.
 
 use super::*;
+use crate::analysis::decompile::literal::iid_interface;
 
 /// Every name a text may give something of the binary, with everything it
 /// is.
 ///
 /// The image base, the functions (in address order, where several share a
-/// name), the vtables, the known tables and the symbols, in that order of
-/// precedence; a data symbol under the name the text spells it
+/// name), the vtables, the known tables, the symbols and the SDK IIDs the
+/// code refers to (`IID_ID3D11Device`, as the text names one), in that
+/// order of precedence; a data symbol under the name the text spells it
 /// ([`data_name`](crate::analysis::decompile::expr_render::data_name): `f.tab` is `f_tab`), and
 /// an import's slot also under its linker name `__imp_name`, which a
 /// wrapper of the same name calls it by.
@@ -59,6 +61,13 @@ fn names(
                 } else {
                     Known::Data(s.addr)
                 });
+        }
+    }
+    for &at in analysis.xrefs.keys() {
+        if let Some(i) = iid_interface(program, at) {
+            out.entry(format!("IID_{}", i.name))
+                .or_default()
+                .push(Known::Data(at));
         }
     }
     out

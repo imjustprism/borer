@@ -284,3 +284,30 @@ fn a_guid_outside_read_only_data_is_not_spelled() {
         }
     }
 }
+
+/// certify reads `return &IID_ID3D11Device;` as the IID's address, which
+/// the code returns: `rip`-relative on x64, an immediate on x86.
+#[test]
+fn certify_reads_an_iid_by_name() {
+    use borer_engine::analysis::render::certify_tsv;
+    let mut code = Vec::new();
+    rip(&mut code, &[0x48, 0x8d, 0x05], IID); // ASM: lea rax,[rip+IID]
+    code.push(0xc3); // ASM: ret
+    let wide = pe64(&code, "ole32.dll!CoCreateInstance");
+    let code = [
+        0xb8, 0x00, 0x21, 0x40, 0x00, // ASM: mov eax,0x402100
+        0xc3, // ASM: ret
+    ];
+    let mut data = vec![0u8; 0x110];
+    data[0x100..].copy_from_slice(&D3D11_DEVICE);
+    let mut narrow = crate::raw::image(Arch::X86, &code, &data);
+    narrow.format = BinaryFormat::Pe;
+    for (p, entry) in [(wide, 0x1_4000_1000), (narrow, 0x401000)] {
+        let text = decompiled(&p, entry);
+        assert!(text.contains("return &IID_ID3D11Device;"), "{text}");
+        let a = Analysis::compute(&p);
+        let page =
+            certify_tsv(&p, &a, &Overlay::default(), &format!("{entry:#x}")).expect("a page");
+        assert!(page.contains("\ntext\t64 of 64 inputs agree"), "{page}");
+    }
+}
