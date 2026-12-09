@@ -121,6 +121,17 @@ pub(crate) fn stated_base(modules: &[live::Module], text: &str) -> Result<u64, S
     }
 }
 
+/// An image base the agent stated at attach, and the binary it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stated {
+    /// The image's base in the process.
+    pub(crate) base: u64,
+    /// The SHA-256 of the binary it was stated for ([`Program::digest`]);
+    /// `None` when nothing was loaded at attach, so the first binary mapped
+    /// takes it.
+    pub(crate) digest: Option<[u8; 32]>,
+}
+
 /// A process attached for reading, with where the loaded binary sits in it
 /// and the snapshots taken of its memory.
 #[derive(Debug)]
@@ -142,9 +153,10 @@ pub(crate) struct LiveSession {
     /// The pointer width live reads use, in bytes: the mapped image's, else
     /// the process's own.
     pub(crate) word: usize,
-    /// The image base the agent stated at attach, which every mapping
-    /// takes ([`Rebase::of`]); `None` to find the image.
-    pub(crate) stated: Option<u64>,
+    /// The image base the agent stated at attach, which mappings of the
+    /// binary it was stated for take ([`Rebase::of`]); `None` to find the
+    /// image.
+    pub(crate) stated: Option<Stated>,
 }
 
 impl LiveSession {
@@ -167,7 +179,7 @@ impl LiveSession {
 
     /// Maps a binary onto the process.
     ///
-    /// It finds the image at the stated base, else among the modules by
+    /// It finds the image at the base stated for this binary, else among the modules by
     /// its headers, else by its code ([`Rebase::of`]), the main thread's block of its thread-local
     /// storage, and the pointer width reads use. Called on attach and again
     /// on every `load_binary`, so the mapping is always the loaded binary's.
@@ -190,7 +202,15 @@ impl LiveSession {
             .path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let (r, why) = match Rebase::of(p, &self.process, self.stated) {
+        let digest = p.digest();
+        let stated = match &mut self.stated {
+            Some(s) if s.digest.is_none_or(|d| d == digest) => {
+                s.digest = Some(digest);
+                Some(s.base)
+            }
+            _ => None,
+        };
+        let (r, why) = match Rebase::of(p, &self.process, stated) {
             Ok(found) => found,
             Err(why) => {
                 let out = format!(
@@ -483,7 +503,10 @@ impl BorerServer {
             modules.len()
         );
         let mut session = LiveSession::new(proc);
-        session.stated = stated;
+        session.stated = stated.map(|base| Stated {
+            base,
+            digest: self.loaded().map(|p| p.digest()),
+        });
         out.push_str(&session.map(self.loaded().as_deref()));
         out.push_str("modules:\n");
         for m in modules.iter().take(ATTACH_MODULES) {
@@ -1527,5 +1550,46 @@ mod tests {
             refused.message
         );
         assert!(!refused.message.contains("modules"), "{}", refused.message);
+    }
+
+    /// A base stated for one binary is not taken by the next one loaded,
+    /// which maps by its own headers.
+    ///
+    /// # Panics
+    ///
+    /// When the next binary is mapped at the stated base or not mapped.
+    #[cfg(windows)]
+    #[test]
+    fn a_stated_base_stays_with_its_binary() {
+        use crate::params::LiveAttachParams;
+        use rmcp::handler::server::wrapper::Parameters;
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let server = crate::BorerServer {
+            live_any: true,
+            ..crate::BorerServer::default()
+        };
+        load_into(&server, &exe);
+        let name = exe
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .into_owned();
+        server
+            .live_attach(Parameters(LiveAttachParams {
+                process: std::process::id().to_string(),
+                image: Some(name),
+            }))
+            .expect("attach to self");
+        let next = load_into(
+            &server,
+            std::path::Path::new(r"C:\Windows\System32\kernel32.dll"),
+        );
+        assert!(
+            next.contains("image kernel32.dll at live ")
+                && next.contains(", its headers match the file: static"),
+            "{next}"
+        );
+        assert!(!next.contains("# names rest on"), "{next}");
+        server.live_detach().expect("detach");
     }
 }
