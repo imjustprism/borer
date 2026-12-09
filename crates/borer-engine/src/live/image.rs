@@ -433,8 +433,9 @@ impl<'p> Code<'p> {
     /// most [`CANDIDATES_MAX`] candidates ([`Code::candidates`]).
     ///
     /// A candidate holding the first page is the image when its headers
-    /// are the file's, or a prepared copy's, or gone and it holds every
-    /// page; one whose headers say another build is refused.
+    /// are the file's or a prepared copy's, or when they are gone or their
+    /// section table is not the file's and it holds every page compared;
+    /// one whose headers say another build or bitness is refused.
     ///
     /// # Arguments
     ///
@@ -478,7 +479,11 @@ impl<'p> Code<'p> {
                     Ok(pages) => hits.push((b, Evidence::NoHeaders { pages }, String::new())),
                     Err(why) => builds.push(format!("{b:#x} (no PE headers, and {why})")),
                 },
-                Headers::Relinked(why) | Headers::Table(why) | Headers::Other(why) => {
+                Headers::Table(why) => match self.check(mem, b) {
+                    Ok(pages) => hits.push((b, Evidence::Table { pages }, why)),
+                    Err(e) => builds.push(format!("{b:#x} ({why}, and {e})")),
+                },
+                Headers::Relinked(why) | Headers::Other(why) => {
                     builds.push(format!("{b:#x} ({why})"));
                 }
             }
@@ -1123,9 +1128,20 @@ mod tests {
         );
         let mut tampered = host(&[0x4000], true);
         tampered.data[0x4086] = 0;
+        let (r, why) = Rebase::of(&title(true), &tampered, None).unwrap();
+        assert_eq!(r.how, Match::Code(Evidence::Table { pages: 2 }));
+        assert_eq!(
+            why,
+            format!(
+                "found as module title_copy.dll, code found in the process: its section table is not the file's, the 2 pages of code compared are (it has 0 sections, the file 3), the one of 2 candidates holding it; by name, {BY_NAME}"
+            )
+        );
+        tampered.data[0x6010] ^= 0xff;
         assert_eq!(
             refused(&tampered, &title(true)),
-            format!("{BY_NAME}; {not_the_file}: 0x104000 (it has 0 sections, the file 3)")
+            format!(
+                "{BY_NAME}; {not_the_file}: 0x104000 (it has 0 sections, the file 3, and its code at RVA 0x2000 is not the file's)"
+            )
         );
         let mut gone = host(&[0x4000], true);
         gone.data[0x4000..0x4400].fill(0);
