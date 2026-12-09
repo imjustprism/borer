@@ -85,7 +85,7 @@ fn scope_of(
         (ScanScope::Heap, None) => Ok((Scope::Heap, "the heaps".to_owned())),
         (ScanScope::Main, None) => {
             let name = session.process.name().to_owned();
-            Ok((Scope::Module(name.clone()), name))
+            Ok((Scope::Main(name.clone()), name))
         }
     }
 }

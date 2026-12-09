@@ -560,6 +560,9 @@ pub enum Scope {
     /// The regions of the module with this file name (case ignored; the
     /// extension may be left off), or at this `0x` base.
     Module(String),
+    /// The regions of the process's own module, by its file name, which is
+    /// never read as a base even when it starts with `0x`.
+    Main(String),
 }
 
 /// The address ranges a scope covers, in address order.
@@ -587,17 +590,8 @@ pub fn ranges(mem: &dyn Memory, scope: &Scope) -> Result<Vec<(u64, u64)>, String
             .filter(|r| r.writable && !r.image)
             .map(span)
             .collect(),
-        Scope::Module(name) => {
-            let modules = mem.modules();
-            let m = module_named(&modules, name)?;
-            let end = m.base.saturating_add(m.size);
-            regions
-                .iter()
-                .map(span)
-                .filter(|(s, e)| *s < end && *e > m.base)
-                .map(|(s, e)| (s.max(m.base), e.min(end)))
-                .collect()
-        }
+        Scope::Module(text) => within(&regions, module_named(&mem.modules(), text)?),
+        Scope::Main(name) => within(&regions, module_by_name(&mem.modules(), name)?),
     };
     let mut joined: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
     for (s, e) in spans {
@@ -607,6 +601,22 @@ pub fn ranges(mem: &dyn Memory, scope: &Scope) -> Result<Vec<(u64, u64)>, String
         }
     }
     Ok(joined)
+}
+
+/// The parts of regions a module's span covers, in region order.
+///
+/// # Arguments
+///
+/// * `regions` - The process's regions.
+/// * `m` - The module.
+fn within(regions: &[super::Region], m: &Module) -> Vec<(u64, u64)> {
+    let end = m.base.saturating_add(m.size);
+    regions
+        .iter()
+        .map(|r| (r.base, r.base.saturating_add(r.size)))
+        .filter(|(s, e)| *s < end && *e > m.base)
+        .map(|(s, e)| (s.max(m.base), e.min(end)))
+        .collect()
 }
 
 /// The one module at a `0x` base, or with a file name, case ignored and
@@ -619,17 +629,34 @@ pub fn ranges(mem: &dyn Memory, scope: &Scope) -> Result<Vec<(u64, u64)>, String
 ///
 /// # Errors
 ///
-/// When no module starts at the base, none has the name, or several do
-/// (`game` for `game.exe` and `game.dll`, or the two `ntdll.dll` of a
-/// WOW64 process); the message lists them or some that exist.
+/// When `0x` text is no number, no module starts at the base, or the
+/// name finds no single module ([`module_by_name`]).
 pub fn module_named<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module, String> {
-    if crate::analysis::hex_prefixed(name) {
-        let base = crate::analysis::parse_addr(name);
-        return modules
-            .iter()
-            .find(|m| Some(m.base) == base)
-            .ok_or_else(|| format!("no module starts at {}", name.trim()));
+    if !crate::analysis::hex_prefixed(name) {
+        return module_by_name(modules, name);
     }
+    let base = crate::analysis::parse_addr(name)
+        .ok_or_else(|| format!("{} is not a number", name.trim()))?;
+    modules
+        .iter()
+        .find(|m| m.base == base)
+        .ok_or_else(|| format!("no module starts at {base:#x}"))
+}
+
+/// The one module with a file name, case ignored and the extension
+/// optional, whatever the name looks like.
+///
+/// # Arguments
+///
+/// * `modules` - The process's modules.
+/// * `name` - The name asked for.
+///
+/// # Errors
+///
+/// When none has the name, or several do (`game` for `game.exe` and
+/// `game.dll`, or the two `ntdll.dll` of a WOW64 process); the message
+/// lists them or some that exist.
+fn module_by_name<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module, String> {
     let want = name.trim().to_lowercase();
     let mut hits = modules.iter().filter(|m| {
         let n = m.name.to_lowercase();
@@ -1174,6 +1201,10 @@ pub(crate) mod tests {
             ranges(&mem, &Scope::Heap).expect("heap"),
             vec![(0x10000, 0x11000)]
         );
+        assert_eq!(
+            ranges(&mem, &Scope::Main("game.exe".to_owned())).expect("by name"),
+            vec![(0x40_0000, 0x40_1000)]
+        );
         let none = ranges(&mem, &Scope::Module("x.dll".to_owned())).expect_err("unknown");
         assert!(none.contains("among them game.exe"), "{none}");
     }
@@ -1300,6 +1331,16 @@ pub(crate) mod tests {
             module_named(&modules, "0x3800").unwrap_err(),
             "no module starts at 0x3800"
         );
+        assert_eq!(
+            module_named(&modules, "0xzz").unwrap_err(),
+            "0xzz is not a number"
+        );
+        let own = [module("0x7.exe", 0x7000)];
+        assert_eq!(
+            module_named(&own, "0x7.exe").unwrap_err(),
+            "0x7.exe is not a number"
+        );
+        assert_eq!(module_by_name(&own, "0x7.exe").map(|m| m.base), Ok(0x7000));
         assert!(
             module_named(&modules, "cafe")
                 .unwrap_err()
