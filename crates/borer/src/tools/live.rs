@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use borer_engine::analysis::parse_addr;
+use borer_engine::analysis::{hex_prefixed, parse_addr};
 use borer_engine::live::{self as live, Memory as _, Rebase, Snapshot};
 use borer_engine::program::{Feature, Program};
 use borer_engine::{memory, num};
@@ -89,10 +89,12 @@ pub(crate) fn runs_loaded(
     ))
 }
 
-/// Reads `live_attach`'s `image`: the name of the one module that has it
-/// ([`live::scan::module_named`]), else a base address.
+/// Reads `live_attach`'s `image`: `0x` text is a process address, any
+/// other text the name of the one module that has it
+/// ([`live::scan::module_named`]).
 ///
-/// A name comes first, so `d3d11` is the module and not `0xd3d11`.
+/// Bare text is never a number, so `d3d11` is the module and not
+/// `0xd3d11`, and `face` for `face.exe` and `face.dll` stays refused.
 ///
 /// # Arguments
 ///
@@ -101,12 +103,13 @@ pub(crate) fn runs_loaded(
 ///
 /// # Errors
 ///
-/// When no single module has the name and it is no address; the message
-/// says which modules have it, or that none does.
+/// When `0x` text is no number, or no single module has the name; the
+/// message says which modules have it, or that none does.
 pub(crate) fn stated_base(modules: &[live::Module], text: &str) -> Result<u64, String> {
-    live::scan::module_named(modules, text)
-        .map(|m| m.base)
-        .or_else(|why| parse_addr(text).ok_or(why))
+    if hex_prefixed(text) {
+        return parse_addr(text).ok_or_else(|| format!("{text} is not an address"));
+    }
+    live::scan::module_named(modules, text).map(|m| m.base)
 }
 
 /// An image base the agent stated at attach, and the binary it holds.
@@ -1370,8 +1373,9 @@ mod tests {
         server.live_detach().expect("detach");
     }
 
-    /// `image` reads as the one module with the name, else a base address,
-    /// and a name two modules share is refused with both bases.
+    /// `image` reads `0x` text as an address and any other as the one
+    /// module with the name; a name two modules share, or none has, is
+    /// refused even when it reads as hex.
     ///
     /// # Panics
     ///
@@ -1389,6 +1393,8 @@ mod tests {
             module("ntdll.dll", 0x2000),
             module("NTDLL.DLL", 0x3000),
             module("d3d11.dll", 0x4000),
+            module("face.exe", 0x5000),
+            module("face.dll", 0x6000),
         ];
         assert_eq!(super::stated_base(&modules, "0x7000"), Ok(0x7000));
         assert_eq!(super::stated_base(&modules, "host"), Ok(0x1000));
@@ -1404,6 +1410,15 @@ mod tests {
                     .to_owned()
             )
         );
+        assert_eq!(
+            super::stated_base(&modules, "face"),
+            Err(
+                "2 modules are named face (face.exe at 0x5000, face.dll at 0x6000): give its base"
+                    .to_owned()
+            )
+        );
+        let cafe = super::stated_base(&modules, "cafe").unwrap_err();
+        assert!(cafe.starts_with("no module is named cafe; "), "{cafe}");
         assert!(super::stated_base(&modules, "title.exe").is_err());
     }
 
