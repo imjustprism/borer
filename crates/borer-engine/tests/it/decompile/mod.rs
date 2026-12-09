@@ -25,6 +25,7 @@ mod calls;
 mod classes;
 mod floats;
 mod flow;
+mod guids;
 mod lanes;
 mod library;
 mod literals;

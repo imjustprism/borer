@@ -43,8 +43,9 @@ impl Exec<'_, '_> {
 
     /// Returns how a call through vtable slot `slot` of a receiver with no
     /// class of the program's renders: the method of the SDK COM interface
-    /// the receiver is shown to be, `delete` for a destructor's slot passed
-    /// only `1`, else `vtable[slot]`.
+    /// the receiver is shown to be, its IID arguments spelled
+    /// ([`spelled_guid`]), `delete` for a destructor's slot passed only
+    /// `1`, else `vtable[slot]`.
     ///
     /// # Arguments
     ///
@@ -62,7 +63,17 @@ impl Exec<'_, '_> {
         args: &mut Vec<String>,
     ) -> String {
         match self.com_method(recv, slot) {
-            Some(m) => format!("{shown}->{}", m.name),
+            Some(m) => {
+                for (_, out) in &m.outs {
+                    if let Out::ByIid(j) = *out
+                        && let Some(arg) = args.get_mut(j)
+                        && let Some(text) = spelled_guid(self.ctx.program, arg)
+                    {
+                        *arg = text;
+                    }
+                }
+                format!("{shown}->{}", m.name)
+            }
             None if self.ctx.analysis.classes.dtor_slots.contains(&slot) && *args == ["1"] => {
                 *args = vec![rendered];
                 "delete".to_owned()
@@ -218,7 +229,6 @@ impl Exec<'_, '_> {
         let Expr::Const(addr) = *arg else {
             return None;
         };
-        let bytes = self.ctx.program.read_va(addr, 16)?;
-        sdk::interface_of_iid(bytes).map(|i| i.name)
+        sdk::interface_of_iid(&guid_at(self.ctx.program, addr)?).map(|i| i.name)
     }
 }

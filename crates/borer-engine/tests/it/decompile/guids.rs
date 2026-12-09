@@ -1,0 +1,152 @@
+//! GUID arguments: an SDK interface's IID by name, any other GUID in
+//! read-only data spelled beside its address, in the text and in
+//! `borer://calls` rows alike.
+
+use super::*;
+use borer_engine::analysis::render::calls_tsv;
+use borer_engine::num::from_usize;
+use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
+
+/// The slot `CoCreateInstance` is imported through, in `.rdata`.
+const SLOT: u64 = 0x1_4000_2000;
+/// A GUID no table knows, in `.rdata`.
+const UNKNOWN: u64 = 0x1_4000_2010;
+/// `IID_ID3D11Device`, in `.rdata`.
+const IID: u64 = 0x1_4000_2020;
+/// The same 16 bytes as `IID_ID3D11Device`, in writable `.data`.
+const WRITABLE: u64 = 0x1_4000_3000;
+
+/// `{12345678-9ABC-DEF0-1122-334455667788}` as a binary holds it.
+const UNKNOWN_BYTES: [u8; 16] = [
+    0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+];
+/// `IID_ID3D11Device`, `{DB6F6DDB-AC77-4E88-8253-819DF9BBF140}`, as a
+/// binary holds it.
+const D3D11_DEVICE: [u8; 16] = [
+    0xdb, 0x6d, 0x6f, 0xdb, 0x77, 0xac, 0x88, 0x4e, 0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40,
+];
+
+/// Appends one instruction ending in a `rip`-relative displacement to
+/// `target`.
+///
+/// # Arguments
+///
+/// * `code` - The code so far, at 0x140001000.
+/// * `head` - The instruction's bytes before its displacement.
+/// * `target` - The address it reaches.
+fn rip(code: &mut Vec<u8>, head: &[u8], target: u64) {
+    code.extend_from_slice(head);
+    let end = 0x1_4000_1000 + from_usize(code.len() + 4);
+    let disp = i32::try_from(target.cast_signed() - end.cast_signed()).unwrap_or_default();
+    code.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// Builds an x64 PE whose one function creates two COM objects.
+///
+/// It calls `CoCreateInstance(&UNKNOWN, 0, 1, &IID_ID3D11Device, &p)`, asks
+/// `p->QueryInterface(&UNKNOWN, &q)`, and creates another with the IID's
+/// bytes from writable data as its class.
+fn creator() -> Program {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x48, // ASM: sub rsp,0x48
+        0x48, 0x8d, 0x44, 0x24, 0x38, // ASM: lea rax,[rsp+0x38]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+    ];
+    rip(&mut code, &[0x4c, 0x8d, 0x0d], IID); // ASM: lea r9,[rip+IID]
+    code.extend_from_slice(&[
+        0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov r8d,1
+        0x31, 0xd2, // ASM: xor edx,edx
+    ]);
+    rip(&mut code, &[0x48, 0x8d, 0x0d], UNKNOWN); // ASM: lea rcx,[rip+UNKNOWN]
+    rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+SLOT]
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x4c, 0x24, 0x38, // ASM: mov rcx,[rsp+0x38]
+        0x4c, 0x8d, 0x44, 0x24, 0x30, // ASM: lea r8,[rsp+0x30]
+    ]);
+    rip(&mut code, &[0x48, 0x8d, 0x15], UNKNOWN); // ASM: lea rdx,[rip+UNKNOWN]
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xff, 0x10, // ASM: call [rax]
+        0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+    ]);
+    rip(&mut code, &[0x4c, 0x8d, 0x0d], IID); // ASM: lea r9,[rip+IID]
+    code.extend_from_slice(&[
+        0x41, 0xb8, 0x01, 0x00, 0x00, 0x00, // ASM: mov r8d,1
+        0x31, 0xd2, // ASM: xor edx,edx
+    ]);
+    rip(&mut code, &[0x48, 0x8d, 0x0d], WRITABLE); // ASM: lea rcx,[rip+WRITABLE]
+    rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+SLOT]
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
+        0xc3, // ASM: ret
+    ]);
+    let mut bytes = vec![0u8; 0x3000];
+    bytes[..code.len()].copy_from_slice(&code);
+    bytes[0x1010..0x1020].copy_from_slice(&UNKNOWN_BYTES);
+    bytes[0x1020..0x1030].copy_from_slice(&D3D11_DEVICE);
+    bytes[0x2000..0x2010].copy_from_slice(&D3D11_DEVICE);
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86_64,
+        0x1_4000_0000,
+        Some(0x1_4000_1000),
+        vec![
+            Section::mapped(".text", 0x1_4000_1000, 0, 0x1000, false, true),
+            Section::mapped(".rdata", 0x1_4000_2000, 0x1000, 0x1000, false, false),
+            Section::mapped(".data", WRITABLE, 0x2000, 0x1000, true, false),
+        ],
+    );
+    p.format = BinaryFormat::Pe;
+    p.symbols = vec![Symbol {
+        name: "ole32.dll!CoCreateInstance".to_owned(),
+        addr: SLOT,
+        kind: SymbolKind::Import,
+    }];
+    p
+}
+
+/// The text names `IID_ID3D11Device` and spells the unknown GUID.
+///
+/// The GUID is spelled beside its address for `CoCreateInstance`'s
+/// declared `REFCLSID` and for `QueryInterface`'s IID; the IID's bytes
+/// in writable data are no IID.
+#[test]
+fn guid_arguments_name_an_iid_and_spell_any_other() {
+    let text = decompiled(&creator(), 0x1_4000_1000);
+    let spelled = "0x140002010 /* {12345678-9ABC-DEF0-1122-334455667788} */";
+    assert!(
+        text.contains(&format!(
+            "CoCreateInstance({spelled}, NULL, CLSCTX_INPROC_SERVER, &IID_ID3D11Device, &"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("->QueryInterface({spelled}, &")),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "CoCreateInstance(&g64_140003000, NULL, CLSCTX_INPROC_SERVER, &IID_ID3D11Device, &"
+        ),
+        "{text}"
+    );
+}
+
+/// A `borer://calls` row shows the same arguments as the text.
+#[test]
+fn calls_rows_name_an_iid_and_spell_any_other() {
+    let p = creator();
+    let a = Analysis::compute(&p);
+    let out = calls_tsv(&p, &a, &Overlay::default(), "CoCreateInstance").expect("calls");
+    assert!(
+        out.contains(
+            "CoCreateInstance(0x140002010 /* {12345678-9ABC-DEF0-1122-334455667788} */, 0, 1, &IID_ID3D11Device, &"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("CoCreateInstance(&g64_140003000, 0, 1, &IID_ID3D11Device, &"),
+        "{out}"
+    );
+}

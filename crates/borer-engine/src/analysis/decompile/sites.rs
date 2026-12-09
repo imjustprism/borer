@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use super::abi::{self, Conv};
 use super::expr::{Expr, Key, Names, negative_magnitude};
-use super::lift::{ArgAt, Call, Callee, EffectKind, Shown};
+use super::lift::{ArgAt, Call, Callee, EffectKind, Shown, guid_type, spelled_guid};
 use super::{Analysis, Overlay, decompiled_cached, name_of};
-use crate::program::Program;
+use crate::program::{Program, SymbolKind};
 use crate::strings::{cstr_text_at, wstr_text_at};
 
 /// Longest string argument read whole, in characters.
@@ -163,12 +163,14 @@ pub(crate) fn call_sites(
                 Callee::Through(_) => None,
                 Callee::Builtin(..) => continue,
             };
+            let mut args = positioned(&c, conv, bitness, &names);
+            spell_guids(&names, target, &mut args);
             out.push(CallSite {
                 at: e.at,
                 target,
                 tail: c.shown == Shown::Tail,
                 short: c.short,
-                args: positioned(&c, conv, bitness, &names),
+                args,
             });
         }
     }
@@ -251,6 +253,42 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
         .into_iter()
         .map(|a| a.unwrap_or_else(CallArg::unseen))
         .collect()
+}
+
+/// Spells the GUID beside each argument a call passes for a GUID
+/// parameter ([`guid_type`]) of the import it reaches, as the text does
+/// ([`spelled_guid`]).
+///
+/// # Arguments
+///
+/// * `n` - Names, for the program and its symbols.
+/// * `target` - The callee's entry, or the slot the call reads it from.
+/// * `args` - The arguments by position.
+fn spell_guids(n: &Names<'_>, target: Option<u64>, args: &mut [CallArg]) {
+    let Some(t) = target else {
+        return;
+    };
+    let slot = n.analysis.function(t).and_then(|f| f.thunk).unwrap_or(t);
+    let Some(decl) = n
+        .analysis
+        .symbol_at(n.program, slot)
+        .filter(|s| s.kind == SymbolKind::Import)
+        .and_then(|s| {
+            crate::analysis::typelib::declared(
+                crate::analysis::bare_name(&s.name),
+                n.program.format,
+            )
+        })
+    else {
+        return;
+    };
+    for (arg, param) in args.iter_mut().zip(&decl.params) {
+        if guid_type(param.ty)
+            && let Some(text) = spelled_guid(n.program, &arg.text)
+        {
+            arg.text = text;
+        }
+    }
 }
 
 /// Renders one recorded argument.

@@ -114,7 +114,8 @@ impl Names<'_> {
     /// a class's type descriptor, `&Class::Id` for a registered message
     /// class's id, the name of a
     /// known algorithm's table (`crc_32_table`), `&__ImageBase` for a PE's
-    /// own image base, a mapped overlay-named address, the quoted literal
+    /// own image base, a mapped overlay-named address, `&IID_<Name>` for
+    /// an SDK COM interface's IID in read-only data, the quoted literal
     /// for a string in non-code memory when `literal` allows it, `&gN_addr`
     /// for a zero-filled (`.bss`) address the program computes from `rip`
     /// ([`super::globals::rip_data`]), `&gN_addr` for an address in
@@ -176,6 +177,9 @@ impl Names<'_> {
         }
         if !mapped && let Some(n) = crate::winconst::name(v) {
             return Some(n.to_owned());
+        }
+        if let Some(iid) = super::lift::iid_name(self.program, v) {
+            return Some(iid);
         }
         if literal
             && let Some(text) = super::literal_at(self.program, self.analysis, v, &self.own_name)

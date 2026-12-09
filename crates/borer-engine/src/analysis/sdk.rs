@@ -413,6 +413,14 @@ pub fn interface(name: &str) -> Option<&'static Interface> {
     INTERFACES.get(name)
 }
 
+/// The COM interfaces the headers give an IID, by the IID's 16 bytes.
+static BY_IID: LazyLock<BTreeMap<[u8; 16], &'static Interface>> = LazyLock::new(|| {
+    INTERFACES
+        .values()
+        .filter_map(|i| Some((i.iid?, i)))
+        .collect()
+});
+
 /// Returns the COM interface an IID names.
 ///
 /// # Arguments
@@ -420,9 +428,27 @@ pub fn interface(name: &str) -> Option<&'static Interface> {
 /// * `iid` - The 16 bytes the binary holds.
 #[must_use]
 pub fn interface_of_iid(iid: &[u8]) -> Option<&'static Interface> {
-    INTERFACES
-        .values()
-        .find(|i| i.iid.is_some_and(|b| b.as_slice() == iid))
+    BY_IID.get(<&[u8; 16]>::try_from(iid).ok()?).copied()
+}
+
+/// Spells a GUID in registry form, as `StringFromGUID2` and the registry
+/// write it: `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`, uppercase.
+///
+/// # Arguments
+///
+/// * `b` - The 16 bytes a binary holds.
+#[must_use]
+pub fn spell_guid(b: &[u8; 16]) -> String {
+    let [a0, a1, a2, a3, b0, b1, c0, c1, d0, d1, e @ ..] = *b;
+    let hex = |s: &[u8]| s.iter().map(|x| format!("{x:02X}")).collect::<String>();
+    format!(
+        "{{{:08X}-{:04X}-{:04X}-{}-{}}}",
+        u32::from_le_bytes([a0, a1, a2, a3]),
+        u16::from_le_bytes([b0, b1]),
+        u16::from_le_bytes([c0, c1]),
+        hex(&[d0, d1]),
+        hex(&e)
+    )
 }
 
 /// Returns the COM interface a type points at through `depth` pointers.
@@ -614,8 +640,9 @@ fn declarator(ty: &str, n: &str) -> String {
 )]
 mod tests {
     use super::{
-        DECLS, INTERFACES, NAMES, Out, STRUCTS, TYPES, WORDS, decl, declared, interface,
-        interface_of_iid, outs_of, pointed_interface, pointee, spell, structure, typedef,
+        BY_IID, DECLS, INTERFACES, NAMES, Out, STRUCTS, TYPES, WORDS, decl, declared, guid,
+        interface, interface_of_iid, outs_of, pointed_interface, pointee, spell, spell_guid,
+        structure, typedef,
     };
     use crate::analysis::typelib::{Conv, Os};
 
@@ -731,6 +758,12 @@ mod tests {
         ];
         assert_eq!(d3d.iid, Some(iid));
         assert_eq!(interface_of_iid(&iid).map(|i| i.name), Some("IDirect3D9"));
+        assert_eq!(
+            BY_IID.len(),
+            INTERFACES.values().filter(|i| i.iid.is_some()).count()
+        );
+        assert_eq!(spell_guid(&iid), "{81BDCBCA-64D4-426D-AE8D-AD0147F4275C}");
+        assert_eq!(guid("81bdcbca-64d4-426d-ae8d-ad0147f4275c"), Some(iid));
         let device = interface("IDirect3DDevice9").expect("d3d9.h");
         assert_eq!(device.methods.get(41).map(|m| m.name), Some("BeginScene"));
         assert!(interface("IDirectInputDevice8A").is_some());

@@ -143,7 +143,7 @@ fn a_call_is_named_before_it_retypes_its_receiver() {
         0xff, 0x51, 0x0c, // ASM: call [ecx+0xc]
     ]);
     assert!(
-        text.contains("->CreateDevice(0x402100, &local_4, 0)"),
+        text.contains("->CreateDevice(&IID_IDirectInput8A, &local_4, 0)"),
         "{text}"
     );
     assert!(text.contains("uint32_t local_4"), "{text}");
@@ -174,7 +174,7 @@ fn an_overwritten_local_loses_its_interface() {
         let text = dinput(between);
         assert!(text.contains("vtable[2]"), "{text}");
         assert!(
-            !text.contains("Release") && !text.contains("IDirectInput8A"),
+            !text.contains("Release") && !text.contains("IDirectInput8A *"),
             "{text}"
         );
     }
