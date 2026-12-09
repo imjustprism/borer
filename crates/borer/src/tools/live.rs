@@ -89,8 +89,10 @@ pub(crate) fn runs_loaded(
     ))
 }
 
-/// Reads `live_attach`'s `image`: a base address, or the name of the one
-/// module that has it.
+/// Reads `live_attach`'s `image`: the name of the one module that has it
+/// ([`live::scan::module_named`]), else a base address.
+///
+/// A name comes first, so `d3d11` is the module and not `0xd3d11`.
 ///
 /// # Arguments
 ///
@@ -99,26 +101,12 @@ pub(crate) fn runs_loaded(
 ///
 /// # Errors
 ///
-/// When it is no address and no module has the name, or several do.
+/// When no single module has the name and it is no address; the message
+/// says which modules have it, or that none does.
 pub(crate) fn stated_base(modules: &[live::Module], text: &str) -> Result<u64, String> {
-    if let Some(base) = parse_addr(text) {
-        return Ok(base);
-    }
-    let found = live::scan::module_named(modules, text)?;
-    let twins: Vec<String> = modules
-        .iter()
-        .filter(|m| m.name.eq_ignore_ascii_case(&found.name))
-        .map(|m| format!("{:#x}", m.base))
-        .collect();
-    match twins.as_slice() {
-        [_] => Ok(found.base),
-        _ => Err(format!(
-            "{} modules are named {} (at {}): pass image=<base> to say which",
-            twins.len(),
-            found.name,
-            twins.join(", ")
-        )),
-    }
+    live::scan::module_named(modules, text)
+        .map(|m| m.base)
+        .or_else(|why| parse_addr(text).ok_or(why))
 }
 
 /// An image base the agent stated at attach, and the binary it holds.
@@ -1382,7 +1370,7 @@ mod tests {
         server.live_detach().expect("detach");
     }
 
-    /// `image` reads as a base address or the one module with the name,
+    /// `image` reads as the one module with the name, else a base address,
     /// and a name two modules share is refused with both bases.
     ///
     /// # Panics
@@ -1400,13 +1388,19 @@ mod tests {
             module("host.exe", 0x1000),
             module("ntdll.dll", 0x2000),
             module("NTDLL.DLL", 0x3000),
+            module("d3d11.dll", 0x4000),
         ];
         assert_eq!(super::stated_base(&modules, "0x7000"), Ok(0x7000));
         assert_eq!(super::stated_base(&modules, "host"), Ok(0x1000));
         assert_eq!(
+            super::stated_base(&modules, "d3d11"),
+            Ok(0x4000),
+            "a name, not 0xd3d11"
+        );
+        assert_eq!(
             super::stated_base(&modules, "ntdll.dll"),
             Err(
-                "2 modules are named ntdll.dll (at 0x2000, 0x3000): pass image=<base> to say which"
+                "2 modules are named ntdll.dll (ntdll.dll at 0x2000, NTDLL.DLL at 0x3000): give its base"
                     .to_owned()
             )
         );

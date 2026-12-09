@@ -609,7 +609,8 @@ pub fn ranges(mem: &dyn Memory, scope: &Scope) -> Result<Vec<(u64, u64)>, String
     Ok(joined)
 }
 
-/// The module with a file name, case ignored and the extension optional.
+/// The one module with a file name, case ignored and the extension
+/// optional.
 ///
 /// # Arguments
 ///
@@ -618,23 +619,37 @@ pub fn ranges(mem: &dyn Memory, scope: &Scope) -> Result<Vec<(u64, u64)>, String
 ///
 /// # Errors
 ///
-/// When none has it; the message lists the first few modules.
+/// When none has it, the message listing the first few modules; or when
+/// several do (`game` for `game.exe` and `game.dll`, or the two
+/// `ntdll.dll` of a WOW64 process), the message listing them.
 pub fn module_named<'m>(modules: &'m [Module], name: &str) -> Result<&'m Module, String> {
     let want = name.trim().to_lowercase();
-    modules
-        .iter()
-        .find(|m| {
-            let n = m.name.to_lowercase();
-            n == want || n.rsplit_once('.').is_some_and(|(stem, _)| stem == want)
-        })
-        .ok_or_else(|| {
-            let some: Vec<&str> = modules.iter().take(8).map(|m| m.name.as_str()).collect();
-            format!(
-                "no module is named {name}; the process has {} modules, among them {}",
-                modules.len(),
-                some.join(", ")
-            )
-        })
+    let mut hits = modules.iter().filter(|m| {
+        let n = m.name.to_lowercase();
+        n == want || n.rsplit_once('.').is_some_and(|(stem, _)| stem == want)
+    });
+    let Some(first) = hits.next() else {
+        let some: Vec<&str> = modules.iter().take(8).map(|m| m.name.as_str()).collect();
+        return Err(format!(
+            "no module is named {name}; the process has {} modules, among them {}",
+            modules.len(),
+            some.join(", ")
+        ));
+    };
+    let rest: Vec<&Module> = hits.collect();
+    if rest.is_empty() {
+        return Ok(first);
+    }
+    let all: Vec<String> = std::iter::once(first)
+        .chain(rest.iter().copied())
+        .take(8)
+        .map(|m| format!("{} at {:#x}", m.name, m.base))
+        .collect();
+    Err(format!(
+        "{} modules are named {name} ({}): give its base",
+        rest.len().saturating_add(1),
+        all.join(", ")
+    ))
 }
 
 /// A result set: the addresses a scan found and their values as last read.
@@ -1236,5 +1251,35 @@ pub(crate) mod tests {
         );
         let text = scan_all(&mem, Needle::aob("32 00").expect("aob"));
         assert!(narrow(&mem, &text, &Compare::Increased).is_err());
+    }
+
+    /// A name two modules answer to, by stem or in full, is refused with
+    /// both; one only one has finds it.
+    #[test]
+    fn a_module_name_two_modules_share_is_refused() {
+        let module = |name: &str, base| Module {
+            name: name.to_owned(),
+            path: String::new(),
+            base,
+            size: 0x1000,
+        };
+        let modules = [
+            module("game.exe", 0x1000),
+            module("game.dll", 0x2000),
+            module("ntdll.dll", 0x3000),
+            module("NTDLL.DLL", 0x4000),
+        ];
+        assert_eq!(
+            module_named(&modules, "GAME.DLL").map(|m| m.base),
+            Ok(0x2000)
+        );
+        assert_eq!(
+            module_named(&modules, "game").unwrap_err(),
+            "2 modules are named game (game.exe at 0x1000, game.dll at 0x2000): give its base"
+        );
+        assert_eq!(
+            module_named(&modules, "ntdll.dll").unwrap_err(),
+            "2 modules are named ntdll.dll (ntdll.dll at 0x3000, NTDLL.DLL at 0x4000): give its base"
+        );
     }
 }
