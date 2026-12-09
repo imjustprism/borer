@@ -196,25 +196,74 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Returns a value a scalar float operation reads, in the lane it reads
-    /// ([`scalar_lane`]).
-    ///
-    /// An operation, unlike a copy, shows that the bits are a float: a
-    /// slot whose value it reads holds one ([`crate::analysis::decompile::frame::Frame::note_float_use`]).
+    /// Writes what a move copies into operand 0, remembering the slot a
+    /// vector register is copied from ([`Exec::copied`]).
     ///
     /// # Arguments
     ///
-    /// * `v` - The value.
-    /// * `ty` - The lane, [`Ty::F32`] or [`Ty::F64`].
-    pub(super) fn read_float_operand(&mut self, v: Expr, ty: Ty) -> Expr {
-        if let Expr::Var(Key::Slot(k)) = v {
-            self.ctx.frame.note_float_use(k);
-        }
-        if let Expr::Deref(a, _) = &v
-            && let Expr::Sp(k) = **a
+    /// * `instr` - The move.
+    /// * `v` - The value it copies.
+    pub(super) fn copy_write(&mut self, instr: &Instruction, v: Expr) {
+        if instr.op0_kind() == OpKind::Register
+            && instr.op0_register().is_vector_register()
+            && instr.op1_kind() == OpKind::Memory
+            && let Expr::Sp(k) = self.addr(instr, 1)
         {
-            self.ctx.frame.note_float_use(k);
+            let key = self.canon(instr.op0_register());
+            self.copied.insert(key, (k, v.clone()));
         }
+        self.write_op0(instr, v);
+    }
+
+    /// Records that a float operation reads operand `k`, holding `v`.
+    ///
+    /// An operation, unlike a copy, shows that the bits are a float: a slot
+    /// it reads, directly or through a register a move copied the slot into
+    /// and that still holds the copy, holds one
+    /// ([`crate::analysis::decompile::frame::Frame::note_float_use`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The operation.
+    /// * `k` - The operand.
+    /// * `v` - Its value.
+    pub(super) fn note_float_read(&mut self, instr: &Instruction, k: u32, v: &Expr) {
+        let slot = if instr.op_kind(k) == OpKind::Register {
+            let key = self.canon(instr.op_register(k));
+            self.copied
+                .get(&key)
+                .filter(|(_, c)| c == v)
+                .map(|&(s, _)| s)
+        } else if instr.op_kind(k) == OpKind::Memory
+            && let Expr::Sp(s) = self.addr(instr, k)
+        {
+            Some(s)
+        } else {
+            None
+        };
+        if let Some(s) = slot {
+            self.ctx.frame.note_float_use(s);
+        }
+    }
+
+    /// Returns operand `k` of a scalar float operation, holding `v`, in
+    /// the lane it reads ([`scalar_lane`]), and records the read
+    /// ([`Exec::note_float_read`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The operation.
+    /// * `k` - The operand.
+    /// * `v` - Its value.
+    /// * `ty` - The lane, [`Ty::F32`] or [`Ty::F64`].
+    pub(super) fn read_float_operand(
+        &mut self,
+        instr: &Instruction,
+        k: u32,
+        v: Expr,
+        ty: Ty,
+    ) -> Expr {
+        self.note_float_read(instr, k, &v);
         scalar_lane(v, ty)
     }
 
@@ -228,7 +277,7 @@ impl Exec<'_, '_> {
     /// * `ty` - The lane, [`Ty::F32`] or [`Ty::F64`].
     pub(super) fn operand_lane(&mut self, instr: &Instruction, k: u32, ty: Ty) -> Expr {
         let v = self.val(instr, k);
-        self.read_float_operand(v, ty)
+        self.read_float_operand(instr, k, v, ty)
     }
 
     /// The float a conversion reads from operand `k`, at width `from`.

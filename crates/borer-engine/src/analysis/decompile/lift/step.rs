@@ -492,7 +492,7 @@ impl Exec<'_, '_> {
                     }
                     _ => self.vector_qword(instr, v),
                 };
-                self.write_op0(instr, v);
+                self.copy_write(instr, v);
             }
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr
                 if instr.op_count() == 1 && instr.op0_kind() == OpKind::Memory =>
@@ -521,7 +521,7 @@ impl Exec<'_, '_> {
             {
                 let ty = scalar_ty(mn);
                 let upper = self.val(instr, 0);
-                let l = self.read_float_operand(upper.clone(), ty);
+                let l = self.read_float_operand(instr, 0, upper.clone(), ty);
                 let r = self.operand_lane(instr, 1, ty);
                 let v = match mn {
                     Mnemonic::Addsd => self.unsigned_to_double(&l, &r),
@@ -546,7 +546,7 @@ impl Exec<'_, '_> {
             {
                 let ty = scalar_ty(mn);
                 let upper = self.val(instr, 1);
-                let l = self.read_float_operand(upper.clone(), ty);
+                let l = self.read_float_operand(instr, 1, upper.clone(), ty);
                 let r = self.operand_lane(instr, 2, ty);
                 let v = fold(float_op(mn), l, r, bits);
                 self.write_scalar_lane(instr, v, ty, &upper);

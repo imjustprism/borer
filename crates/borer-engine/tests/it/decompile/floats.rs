@@ -1088,11 +1088,44 @@ fn a_subnormal_an_x87_operation_reads_stays_a_float() {
     );
 }
 
+/// Builds a function that stores the integer 1 to a slot and hands the
+/// slot to a call, with `before` ahead of the call and `after` past it.
+///
+/// `sub rsp,0x38; mov qword [rsp+0x20],1`, `before`, `lea
+/// rcx,[rsp+0x20]; call 0x140001040`, `after`, `add rsp,0x38; ret`; the
+/// callee at 0x140001040 is `mov rax,[rcx]; ret`.
+///
+/// # Arguments
+///
+/// * `before` - The bytes at offset 0xd, ahead of the call.
+/// * `after` - The bytes past the call; all of them fit in 0x3b bytes.
+fn escaped_slot(before: &[u8], after: &[u8]) -> Vec<u8> {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],1
+    ];
+    code.extend_from_slice(before);
+    code.extend_from_slice(&[0x48, 0x8d, 0x4c, 0x24, 0x20, 0xe8]); // ASM: lea rcx,[rsp+0x20]; call
+    let rel = u32::try_from(0x40 - code.len() - 4).unwrap_or_default();
+    code.extend_from_slice(&rel.to_le_bytes());
+    code.extend_from_slice(after);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    code.resize(0x40, 0xcc);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    code
+}
+
 /// A subnormal a float operation reads keeps its slot a float.
 ///
-/// `sub rsp,0x38; mov qword [rsp+0x20],1; lea rcx,[rsp+0x20]; call
-/// 0x140001030; movsd xmm0,[rsp+0x20]; addsd xmm0,xmm0; add rsp,0x38;
-/// ret` doubles the double whose bits are 1: the `addsd` shows the slot
+/// `movsd xmm0,[rsp+0x20]; addsd xmm0,xmm0` after the call of
+/// [`escaped_slot`] doubles the double whose bits are 1: the `addsd`
+/// shows the slot
 /// holds a double, though the constant stored there reads as an integer
 /// and the `movsd` only copies it. `sub rsp,0x38; mov dword
 /// [rsp+0x20],1; lea rcx,[rsp+0x20]; call 0x140001030; fld dword
@@ -1100,21 +1133,13 @@ fn a_subnormal_an_x87_operation_reads_stays_a_float() {
 /// rsp,0x38; ret` loads the single with `fld`, the same evidence.
 #[test]
 fn a_subnormal_a_float_operation_reads_keeps_its_slot_a_float() {
-    let mut sse = vec![
-        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
-        0x48, 0xc7, 0x44, 0x24, 0x20, 0x01, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],1
-        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
-        0xe8, 0x19, 0x00, 0x00, 0x00, // ASM: call 0x140001030
-        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
-        0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
-        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
-        0xc3, // ASM: ret
-    ];
-    sse.resize(0x30, 0xcc);
-    sse.extend_from_slice(&[
-        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
-        0xc3, // ASM: ret
-    ]);
+    let sse = escaped_slot(
+        &[],
+        &[
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
+            0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        ],
+    );
     let text = runs_agree(&program64(&sse), 0x1_4000_1000);
     assert!(text.contains("\ndouble local_10;\n"), "{text}");
     let mut x87 = vec![
@@ -1135,4 +1160,24 @@ fn a_subnormal_a_float_operation_reads_keeps_its_slot_a_float() {
     ]);
     let text = runs_agree(&program64(&x87), 0x1_4000_1000);
     assert!(text.contains("\nfloat local_10;\n"), "{text}");
+}
+
+/// A subnormal an SSE operation reads straight from its copy keeps its
+/// slot a float.
+///
+/// `movsd xmm0,[rsp+0x20]; addsd xmm0,xmm0` ahead of the call of
+/// [`escaped_slot`] adds the copy before the slot's value is ever reloaded: the register
+/// holds the forwarded bits, not the slot, and the `addsd` still shows
+/// the slot holds a double, as `fld` of the slot would.
+#[test]
+fn a_subnormal_an_sse_operation_reads_from_its_copy_keeps_its_slot_a_float() {
+    let code = escaped_slot(
+        &[
+            0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
+            0xf2, 0x0f, 0x58, 0xc0, // ASM: addsd xmm0,xmm0
+        ],
+        &[],
+    );
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("\ndouble local_10;\n"), "{text}");
 }

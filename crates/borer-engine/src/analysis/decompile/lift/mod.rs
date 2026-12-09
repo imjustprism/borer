@@ -780,6 +780,10 @@ pub(super) struct Exec<'c, 'a> {
     /// their bits is no integer arithmetic on the number
     /// ([`Exec::slot_read`]).
     pub(super) float_def: BTreeSet<i64>,
+    /// The slot each vector register was last copied from in this block,
+    /// with the value the copy left there: a float operation reading that
+    /// value reads the slot ([`Exec::note_float_read`]).
+    pub(super) copied: BTreeMap<Key, (i64, Expr)>,
     /// Slots each call may read, with the frame bytes written before it.
     pub(super) call_uses: Vec<(SlotUse, BTreeSet<i64>)>,
     /// Is the return register read by a successor? (`None`: not known yet.)
@@ -937,6 +941,7 @@ impl<'c, 'a> Exec<'c, 'a> {
             slot_use: BTreeMap::new(),
             slot_def: BTreeMap::new(),
             float_def: BTreeSet::new(),
+            copied: BTreeMap::new(),
             call_uses: Vec::new(),
             rax_live_out: None,
             flags_needed: u32::MAX,
