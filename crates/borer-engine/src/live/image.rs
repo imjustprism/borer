@@ -120,11 +120,15 @@ enum Headers {
     /// Nothing at the base reads as PE headers.
     Gone,
     /// PE headers of another bitness or machine, or of another link
-    /// timestamp and a section table not the file's; what differs.
-    Other(String),
-    /// The file's bitness and link timestamp, not its section table; what
+    /// timestamp and a section table not the file's or not read; what
     /// differs.
+    Other(String),
+    /// The file's bitness and link timestamp, not its section RVAs and
+    /// sizes; what differs.
     Table(String),
+    /// The file's bitness and link timestamp, a section table that does
+    /// not read whole; why.
+    Unread(String),
     /// The file's stamp and section table.
     Same,
     /// The file's bitness, section table and link timestamp; the stamp
@@ -156,9 +160,9 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
     if stamp.magic != want.magic || stamp.machine != want.machine {
         return Headers::Other(stamp.differences(want));
     }
-    let table = |why: String| {
+    let table = |verdict: fn(String) -> Headers, why: String| {
         if stamp.timestamp == want.timestamp {
-            Headers::Table(why)
+            verdict(why)
         } else {
             Headers::Other(format!("{}, and {why}", stamp.differences(want)))
         }
@@ -168,9 +172,10 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
         .and_then(|(n, at)| n.checked_mul(40)?.checked_add(at));
     match need {
         Some(need) if need > HEADERS_MAX => {
-            return table(format!(
-                "its section table runs past the {HEADERS_MAX:#x} bytes of headers read"
-            ));
+            return table(
+                Headers::Unread,
+                format!("its section table runs past the {HEADERS_MAX:#x} bytes of headers read"),
+            );
         }
         Some(need) if need > head.len() => {
             if let Some(more) = mem.read(base, need) {
@@ -181,20 +186,26 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
     }
     let found = match layout(&head) {
         Ok(found) => found,
-        Err(why) => return table(why),
+        Err(why) => return table(Headers::Unread, why),
     };
     if found.len() != sections.len() {
-        return table(format!(
-            "it has {} sections, the file {}",
-            found.len(),
-            sections.len()
-        ));
+        return table(
+            Headers::Table,
+            format!(
+                "it has {} sections, the file {}",
+                found.len(),
+                sections.len()
+            ),
+        );
     }
     let differs = found.iter().zip(sections).position(|(a, b)| a != b);
     match differs.and_then(|i| Some((i, found.get(i)?, sections.get(i)?))) {
-        Some((i, (rva, size), (want_rva, want_size))) => table(format!(
-            "its section {i} is {size:#x} bytes at RVA {rva:#x}, the file's {want_size:#x} at {want_rva:#x}"
-        )),
+        Some((i, (rva, size), (want_rva, want_size))) => table(
+            Headers::Table,
+            format!(
+                "its section {i} is {size:#x} bytes at RVA {rva:#x}, the file's {want_size:#x} at {want_rva:#x}"
+            ),
+        ),
         None if stamp == *want => Headers::Same,
         None if stamp.timestamp == want.timestamp => Headers::Prepared(stamp.differences(want)),
         None => Headers::Relinked(stamp.differences(want)),
@@ -492,6 +503,10 @@ impl<'p> Code<'p> {
                     Ok(pages) => hits.push((b, Evidence::Table { pages }, why)),
                     Err(e) => builds.push(format!("{b:#x} ({why}, and {e})")),
                 },
+                Headers::Unread(why) => match self.check(mem, b) {
+                    Ok(pages) => hits.push((b, Evidence::Unread { pages }, why)),
+                    Err(e) => builds.push(format!("{b:#x} ({why}, and {e})")),
+                },
                 Headers::Relinked(why) | Headers::Other(why) => {
                     builds.push(format!("{b:#x} ({why})"));
                 }
@@ -509,7 +524,7 @@ impl<'p> Code<'p> {
                 "no module or executable region holds the file's first page of code ({among} compared{cut})"
             )),
             [] => Err(format!(
-                "the images holding the file's first page of code are not the file by their headers{shown}: {}{cut}",
+                "the images holding the file's first page of code are not the file by their headers or code{shown}: {}{cut}",
                 builds.join(", ")
             )),
             [(base, evidence, differs)] => {
@@ -521,7 +536,7 @@ impl<'p> Code<'p> {
                     String::new()
                 } else {
                     format!(
-                        "; {refused} other(s) holding its first page are not the file by their headers"
+                        "; {refused} other(s) holding its first page are not the file by their headers or code"
                     )
                 };
                 Ok((
@@ -698,13 +713,17 @@ impl Rebase {
                 format!("{}{}", how.basis().unwrap_or_default(), detail(differs)),
             )
         };
+        let by_code = |evidence: fn(usize) -> Evidence, why: &str| {
+            code()
+                .map(|pages| with(evidence(pages), why))
+                .map_err(|e| format!("the image at {base:#x} is not the file: {why}, and {e}"))
+        };
         match check_headers(mem, base, want, sections) {
             Headers::Same => Ok((Match::Stamp, "its headers match the file".to_owned())),
             Headers::Prepared(d) => Ok(with(Evidence::Fields, &d)),
             Headers::Relinked(d) => Ok(with(Evidence::Timestamp, &d)),
-            Headers::Table(why) => code()
-                .map(|pages| with(Evidence::Table { pages }, &why))
-                .map_err(|e| format!("the image at {base:#x} is not the file: {why}, and {e}")),
+            Headers::Table(why) => by_code(|pages| Evidence::Table { pages }, &why),
+            Headers::Unread(why) => by_code(|pages| Evidence::Unread { pages }, &why),
             Headers::Gone => code()
                 .map(|pages| with(Evidence::NoHeaders { pages }, ""))
                 .map_err(|e| format!("{base:#x} has no PE headers, and {e}")),
@@ -1022,7 +1041,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "found as module title_copy.dll, code found in the process: its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 2 candidates holding it; by name, {BY_NAME}"
+                "found as module title_copy.dll, code found in the process: its first page of code is the file's, its link timestamp and section RVAs and sizes are the file's, other header fields are not ({PREPARED}), the one of 2 candidates holding it; by name, {BY_NAME}"
             )
         );
         let mut named = host(&[0x4000], true);
@@ -1031,7 +1050,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "found as module title.exe, code found in the process: its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 2 candidates holding it; by name, title.exe at 0x104000 has other headers ({PREPARED})"
+                "found as module title.exe, code found in the process: its first page of code is the file's, its link timestamp and section RVAs and sizes are the file's, other header fields are not ({PREPARED}), the one of 2 candidates holding it; by name, title.exe at 0x104000 has other headers ({PREPARED})"
             )
         );
         let (r, why) = Rebase::of(&title(true), &mem, Some(0x10_4000)).unwrap();
@@ -1042,7 +1061,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "the base stated at attach: its section table rows and link timestamp are the file's, other header fields are not; no code was compared ({PREPARED})"
+                "the base stated at attach: its link timestamp and section RVAs and sizes are the file's, other header fields are not; no code was compared ({PREPARED})"
             )
         );
         assert_eq!(
@@ -1085,7 +1104,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "the base stated at attach: its section table rows are the file's, its link timestamp is not; no code was compared (timestamp 0x12cb, the file's 0x1234, {PREPARED})"
+                "the base stated at attach: its section RVAs and sizes are the file's, its link timestamp is not; no code was compared (timestamp 0x12cb, the file's 0x1234, {PREPARED})"
             )
         );
         let mut tampered = host(&[0x4000], true);
@@ -1094,7 +1113,15 @@ mod tests {
         assert_eq!(r.how, Match::Stated(Evidence::Table { pages: 2 }));
         assert_eq!(
             why,
-            "the base stated at attach: its section table is not the file's, the 2 pages of code compared are (it has 0 sections, the file 3)"
+            "the base stated at attach: its section RVAs and sizes are not the file's, the 2 pages of code compared are (it has 0 sections, the file 3)"
+        );
+        let mut unread = host(&[0x4000], true);
+        unread.data[0x4086..0x4088].copy_from_slice(&1700u16.to_le_bytes());
+        let (r, why) = at(&unread).unwrap();
+        assert_eq!(r.how, Match::Stated(Evidence::Unread { pages: 2 }));
+        assert_eq!(
+            why,
+            "the base stated at attach: its section table was not read, the 2 pages of code compared are the file's (its section table runs past the 0x10000 bytes of headers read)"
         );
         let mut gone = host(&[0x4000], true);
         gone.data[0x4000..0x4400].fill(0);
@@ -1121,8 +1148,7 @@ mod tests {
     #[test]
     fn the_code_search_refuses_what_the_headers_deny() {
         let refused = |mem: &Fake, p: &Program| Rebase::of(p, mem, None).unwrap_err();
-        let not_the_file =
-            "the images holding the file's first page of code are not the file by their headers";
+        let not_the_file = "the images holding the file's first page of code are not the file by their headers or code";
         let mut other = host(&[0x4000], true);
         other.data[0x5100] ^= 0xff;
         assert_eq!(
@@ -1146,7 +1172,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "found as module title_copy.dll, code found in the process: its section table is not the file's, the 2 pages of code compared are (it has 0 sections, the file 3), the one of 2 candidates holding it; by name, {BY_NAME}"
+                "found as module title_copy.dll, code found in the process: its section RVAs and sizes are not the file's, the 2 pages of code compared are (it has 0 sections, the file 3), the one of 2 candidates holding it; by name, {BY_NAME}"
             )
         );
         tampered.data[0x6010] ^= 0xff;
@@ -1230,7 +1256,7 @@ mod tests {
         };
         let found = |what: &str, of: &str| {
             format!(
-                "found as {what}, code found in the process: its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not ({PREPARED}), the one of {of}; by name, {BY_NAME}"
+                "found as {what}, code found in the process: its first page of code is the file's, its link timestamp and section RVAs and sizes are the file's, other header fields are not ({PREPARED}), the one of {of}; by name, {BY_NAME}"
             )
         };
         let mut mem = host(&[0x4000], false);
@@ -1247,7 +1273,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "found as an unlisted image, code found in the process: its first page of code is the file's, its headers are the file's, the one of 3 candidates holding it; by name, {BY_NAME}"
+                "found as an unlisted image, code found in the process: its first page of code is the file's, its stamp (machine, bitness, link timestamp, image size, checksum, entry point) and section RVAs and sizes are the file's, the one of 3 candidates holding it; by name, {BY_NAME}"
             )
         );
         let mut listed = host(&[0x4000], true);
@@ -1291,7 +1317,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "found as module title_copy.dll, code found in the process: its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 3 candidates holding it; 1 other(s) holding its first page are not the file by their headers; by name, {BY_NAME}"
+                "found as module title_copy.dll, code found in the process: its first page of code is the file's, its link timestamp and section RVAs and sizes are the file's, other header fields are not ({PREPARED}), the one of 3 candidates holding it; 1 other(s) holding its first page are not the file by their headers or code; by name, {BY_NAME}"
             )
         );
         let offsets = [0x4000, 0x8000, 0xc000, 0x1_0000, 0x1_4000];
@@ -1302,7 +1328,7 @@ mod tests {
         assert_eq!(
             Rebase::of(&title(true), &five, None).unwrap_err(),
             format!(
-                "{BY_NAME}; the images holding the file's first page of code are not the file by their headers (showing 4 of 5): 0x104000 {relinked}, 0x108000 {relinked}, 0x10c000 {relinked}, 0x110000 {relinked}"
+                "{BY_NAME}; the images holding the file's first page of code are not the file by their headers or code (showing 4 of 5): 0x104000 {relinked}, 0x108000 {relinked}, 0x10c000 {relinked}, 0x110000 {relinked}"
             )
         );
     }

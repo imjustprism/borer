@@ -146,9 +146,9 @@ pub(crate) struct LiveSession {
     /// The pointer width live reads use, in bytes: the mapped image's, else
     /// the process's own.
     pub(crate) word: usize,
-    /// The image base the agent stated at attach, which mappings of the
-    /// binary it was stated for take ([`Rebase::of`]); `None` to find the
-    /// image.
+    /// The image base the agent stated at attach, taken by the first
+    /// binary that maps at it and from then on by that binary alone
+    /// ([`Rebase::of`]); `None` to find the image.
     pub(crate) stated: Option<Stated>,
 }
 
@@ -1527,7 +1527,7 @@ mod tests {
         };
         load_flipped(&server, std::ffi::OsStr::new("renamed.exe"), 24 + 64);
         let by_code = attach(None);
-        let fields = "its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not";
+        let fields = "its first page of code is the file's, its link timestamp and section RVAs and sizes are the file's, other header fields are not";
         assert!(
             by_code.contains(&format!(
                 "found as module {name}, code found in the process: {fields} (checksum "

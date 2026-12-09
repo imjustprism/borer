@@ -111,8 +111,8 @@ pub struct Rebase {
 pub enum Match {
     /// A module with the file's name whose headers carry the file's stamp
     /// (machine, bitness, link timestamp, image size, checksum, entry
-    /// point), or the base the agent stated whose stamp and section table
-    /// rows are the file's.
+    /// point), or the base the agent stated whose stamp and section RVAs
+    /// and sizes are the file's.
     Stamp,
     /// The base the agent stated, and what its headers and code show.
     Stated(Evidence),
@@ -124,18 +124,24 @@ pub enum Match {
 /// What an image found by less than matching headers shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
-    /// Its headers carry the file's stamp and section table rows, though
-    /// the file's name did not find it.
+    /// Its headers carry the file's stamp and section RVAs and sizes,
+    /// though the file's name did not find it.
     Headers,
-    /// Its bitness, section table rows and link timestamp are the file's;
-    /// its entry point, checksum or image size are not.
+    /// Its bitness, section RVAs and sizes and link timestamp are the
+    /// file's; its entry point, checksum or image size are not.
     Fields,
-    /// Its bitness and section table rows are the file's; its link
+    /// Its bitness and section RVAs and sizes are the file's; its link
     /// timestamp is not.
     Timestamp,
-    /// Its bitness is the file's, its section table is not, and the pages
-    /// of code compared are the file's.
+    /// Its bitness and link timestamp are the file's, its section RVAs and
+    /// sizes are not, and the pages of code compared are the file's.
     Table {
+        /// Pages of code compared.
+        pages: usize,
+    },
+    /// Its bitness and link timestamp are the file's, its section table did
+    /// not read whole, and the pages of code compared are the file's.
+    Unread {
         /// Pages of code compared.
         pages: usize,
     },
@@ -151,13 +157,16 @@ impl Evidence {
     #[must_use]
     pub fn clause(self) -> String {
         match self {
-            Evidence::Headers => "its headers are the file's".to_owned(),
-            Evidence::Fields => "its section table rows and link timestamp are the file's, other header fields are not".to_owned(),
+            Evidence::Headers => "its stamp (machine, bitness, link timestamp, image size, checksum, entry point) and section RVAs and sizes are the file's".to_owned(),
+            Evidence::Fields => "its link timestamp and section RVAs and sizes are the file's, other header fields are not".to_owned(),
             Evidence::Timestamp => {
-                "its section table rows are the file's, its link timestamp is not".to_owned()
+                "its section RVAs and sizes are the file's, its link timestamp is not".to_owned()
             }
             Evidence::Table { pages } => format!(
-                "its section table is not the file's, the {pages} pages of code compared are"
+                "its section RVAs and sizes are not the file's, the {pages} pages of code compared are"
+            ),
+            Evidence::Unread { pages } => format!(
+                "its section table was not read, the {pages} pages of code compared are the file's"
             ),
             Evidence::NoHeaders { pages } => format!(
                 "it has no PE headers, the {pages} pages of code compared are the file's"
@@ -182,7 +191,9 @@ impl Match {
                     Evidence::Headers | Evidence::Fields | Evidence::Timestamp => {
                         "; no code was compared"
                     }
-                    Evidence::Table { .. } | Evidence::NoHeaders { .. } => "",
+                    Evidence::Table { .. }
+                    | Evidence::Unread { .. }
+                    | Evidence::NoHeaders { .. } => "",
                 };
                 Some(format!("the base stated at attach: {}{code}", e.clause()))
             }
@@ -191,7 +202,9 @@ impl Match {
                     Evidence::Headers | Evidence::Fields | Evidence::Timestamp => {
                         "its first page of code is the file's, "
                     }
-                    Evidence::Table { .. } | Evidence::NoHeaders { .. } => "",
+                    Evidence::Table { .. }
+                    | Evidence::Unread { .. }
+                    | Evidence::NoHeaders { .. } => "",
                 };
                 Some(format!("code found in the process: {first}{}", e.clause()))
             }
