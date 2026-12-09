@@ -311,6 +311,7 @@ fn cold_block_offsets_are_signed_from_the_entry() {
         static_base: 0,
         static_end: 0x3000,
         live_base: 0x7000_0000,
+        how: borer_engine::live::Match::Stamp,
     };
     assert_eq!(
         live.describe(&p, &a, &o, 0x7000_1802).as_deref(),

@@ -89,6 +89,38 @@ pub(crate) fn runs_loaded(
     ))
 }
 
+/// Reads `live_attach`'s `image`: a base address, or the name of the one
+/// module that has it.
+///
+/// # Arguments
+///
+/// * `modules` - The process's modules.
+/// * `text` - The argument as given.
+///
+/// # Errors
+///
+/// When it is no address and no module has the name, or several do.
+pub(crate) fn stated_base(modules: &[live::Module], text: &str) -> Result<u64, String> {
+    if let Some(base) = parse_addr(text) {
+        return Ok(base);
+    }
+    let found = live::scan::module_named(modules, text)?;
+    let twins: Vec<String> = modules
+        .iter()
+        .filter(|m| m.name.eq_ignore_ascii_case(&found.name))
+        .map(|m| format!("{:#x}", m.base))
+        .collect();
+    match twins.as_slice() {
+        [_] => Ok(found.base),
+        _ => Err(format!(
+            "{} modules are named {} (at {}): pass image=<base> to say which",
+            twins.len(),
+            found.name,
+            twins.join(", ")
+        )),
+    }
+}
+
 /// A process attached for reading, with where the loaded binary sits in it
 /// and the snapshots taken of its memory.
 #[derive(Debug)]
@@ -110,6 +142,9 @@ pub(crate) struct LiveSession {
     /// The pointer width live reads use, in bytes: the mapped image's, else
     /// the process's own.
     pub(crate) word: usize,
+    /// The image base the agent stated at attach, which every mapping
+    /// takes ([`Rebase::of`]); `None` to find the image.
+    pub(crate) stated: Option<u64>,
 }
 
 impl LiveSession {
@@ -126,13 +161,14 @@ impl LiveSession {
             snapshots: std::collections::BTreeMap::new(),
             scans: std::collections::BTreeMap::new(),
             tls_block: None,
+            stated: None,
         }
     }
 
     /// Maps a binary onto the process.
     ///
-    /// It finds the image among the modules by its headers
-    /// ([`Rebase::of`]), the main thread's block of its thread-local
+    /// It finds the image at the stated base, else among the modules by
+    /// its headers, else by its code ([`Rebase::of`]), the main thread's block of its thread-local
     /// storage, and the pointer width reads use. Called on attach and again
     /// on every `load_binary`, so the mapping is always the loaded binary's.
     ///
@@ -154,23 +190,26 @@ impl LiveSession {
             .path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        self.rebase = Rebase::of(p, &self.process);
-        let r = match &self.rebase {
-            Ok(r) => *r,
+        let (r, why) = match Rebase::of(p, &self.process, self.stated) {
+            Ok(found) => found,
             Err(why) => {
-                return format!(
+                let out = format!(
                     "the loaded binary {file} is not mapped onto this process: {why}; static addresses and names do not apply, numbers are taken as live addresses, and reads use the process's {}-byte pointers\n",
                     self.word
                 );
+                self.rebase = Err(why);
+                return out;
             }
         };
+        self.rebase = Ok(r);
         self.word = word_size(Some(p));
         let mut out = format!(
-            "image {file} at live {:#x} = static {:#x} ({:#x} bytes), its headers match the file: static addresses and names rebase automatically\n",
+            "image {file} at live {:#x} = static {:#x} ({:#x} bytes), {why}: static addresses and names rebase automatically\n",
             r.live_base,
             r.static_base,
             r.static_end - r.static_base
         );
+        out.push_str(r.how.caveat().unwrap_or_default());
         self.tls_block = p.headers.tls_index.and_then(|index| {
             let tid = self.process.threads().ok()?.into_iter().next()?;
             let teb = self.process.teb_of(tid).ok()?;
@@ -259,6 +298,9 @@ impl BorerServer {
     /// memory is gone, and a read, a scan or a diff would otherwise answer
     /// "not readable" or "0 instances" as if the address were the problem.
     ///
+    /// An answer over an image mapped by less than its headers ends with a
+    /// line saying what the mapping rests on ([`live::Match::caveat`]).
+    ///
     /// Every refusal is invalid params, as [`Self::with_program`]'s are: a
     /// body refuses what it was asked (an address not readable, a name or
     /// class that is not there, a process that is gone), and the agent's
@@ -284,7 +326,18 @@ impl BorerServer {
         if let Some(code) = session.process.exit_code() {
             return Err(err_params(exited(&session.process, code)));
         }
-        f(session).map_err(err_params)
+        let caveat = session.rebase.as_ref().ok().and_then(|r| r.how.caveat());
+        f(session)
+            .map(|mut out| {
+                if let Some(c) = caveat {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(c);
+                }
+                out
+            })
+            .map_err(err_params)
     }
 
     /// Resolves an address an agent gave for the process: a name or a
@@ -391,11 +444,12 @@ impl BorerServer {
     /// # Errors
     ///
     /// When no process matches, several do, the system refuses a read
-    /// handle, or the process does not run the loaded binary
+    /// handle, `image` names no module or several ([`stated_base`]), or
+    /// the process does not run the loaded binary
     /// ([`runs_loaded`]) and the server was not started with
     /// `BORER_LIVE_ANY=1`.
     #[tool(
-        description = "Attach read-only to a process (name or pid) running the loaded binary (any with BORER_LIVE_ANY=1); live tools then take static addresses. Windows only.",
+        description = "Attach read-only to a process running the loaded binary (any if BORER_LIVE_ANY=1). Windows only.",
         meta = effects(&[Effect::ReadsProcessMemory, Effect::ChangesSession]),
         annotations(
             read_only_hint = false,
@@ -406,10 +460,14 @@ impl BorerServer {
     )]
     pub(crate) fn live_attach(
         &self,
-        Parameters(LiveAttachParams { process }): Parameters<LiveAttachParams>,
+        Parameters(LiveAttachParams { process, image }): Parameters<LiveAttachParams>,
     ) -> Result<String, ErrorData> {
         let proc = borer_live::Process::attach(&process).map_err(err_params)?;
         let modules = proc.modules();
+        let stated = image
+            .map(|text| stated_base(&modules, &text))
+            .transpose()
+            .map_err(err_params)?;
         if !self.live_any {
             let image = modules
                 .iter()
@@ -425,6 +483,7 @@ impl BorerServer {
             modules.len()
         );
         let mut session = LiveSession::new(proc);
+        session.stated = stated;
         out.push_str(&session.map(self.loaded().as_deref()));
         out.push_str("modules:\n");
         for m in modules.iter().take(ATTACH_MODULES) {
@@ -912,22 +971,13 @@ mod tests {
         let attached = server
             .live_attach(Parameters(LiveAttachParams {
                 process: std::process::id().to_string(),
+                image: None,
             }))
             .expect("attach to self");
         assert!(attached.contains("no binary loaded"), "{attached}");
         let loaded = load_into(&server, &exe);
         assert!(loaded.contains("its headers match the file"), "{loaded}");
-        let entry = server
-            .loaded()
-            .and_then(|p| p.entry)
-            .expect("the test binary has an entry");
-        let read = server
-            .live_read(Parameters(LiveReadParams {
-                address: format!("{entry:#x}"),
-                kind: Some(crate::params::ReadKind::U8),
-                count: None,
-            }))
-            .expect("the entry is readable");
+        let (entry, read) = read_entry(&server);
         assert!(read.contains(&format!("(= static {entry:#x})")), "{read}");
         let unrebased = server.live_read(Parameters(LiveReadParams {
             address: format!("live:{entry:#x}"),
@@ -944,18 +994,7 @@ mod tests {
             "live: is taken as it is: {unrebased:?}"
         );
 
-        let dir = std::env::temp_dir().join(format!("borer-live-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a temp directory");
-        let impostor = dir.join(exe.file_name().expect("a file name"));
-        let mut bytes = std::fs::read(&exe).expect("read the test binary");
-        let pe = usize::try_from(u32::from_le_bytes(
-            bytes[0x3c..0x40].try_into().expect("four bytes"),
-        ))
-        .expect("fits");
-        bytes[pe + 8] ^= 0xff;
-        std::fs::write(&impostor, &bytes).expect("write the impostor");
-        let loaded = load_into(&server, &impostor);
-        std::fs::remove_dir_all(&dir).expect("remove the temp directory");
+        let loaded = load_flipped(&server, exe.file_name().expect("a file name"), 8);
         assert!(loaded.contains("is another build (timestamp"), "{loaded}");
         assert!(
             crate::state::lock(&server.live)
@@ -986,6 +1025,7 @@ mod tests {
         let attach = |server: &crate::BorerServer| {
             server.live_attach(Parameters(LiveAttachParams {
                 process: me.clone(),
+                image: None,
             }))
         };
         let empty = crate::BorerServer::default();
@@ -1075,6 +1115,7 @@ mod tests {
             static_base: 0x40_0000,
             static_end: 0x50_0000,
             live_base: 0x7ff6_0000_0000,
+            how: borer_engine::live::Match::Stamp,
         });
         let live = |text: &str| server.live_addr(None, &mapped, text);
         assert_eq!(live("add"), Ok(0x7ff6_0000_1010));
@@ -1126,6 +1167,7 @@ mod tests {
         let attach = |process: &str| {
             server.live_attach(Parameters(LiveAttachParams {
                 process: process.to_owned(),
+                image: None,
             }))
         };
         let blank = attach("").expect_err("no process named");
@@ -1165,6 +1207,7 @@ mod tests {
             server
                 .live_attach(Parameters(LiveAttachParams {
                     process: std::process::id().to_string(),
+                    image: None,
                 }))
                 .expect("attach to self")
         };
@@ -1233,6 +1276,7 @@ mod tests {
         let mut tries = 0;
         while let Err(e) = server.live_attach(Parameters(LiveAttachParams {
             process: child.id().to_string(),
+            image: None,
         })) {
             tries += 1;
             assert!(tries < 500, "{}", e.message);
@@ -1292,6 +1336,7 @@ mod tests {
         server
             .live_attach(Parameters(LiveAttachParams {
                 process: std::process::id().to_string(),
+                image: None,
             }))
             .expect("attach to self");
         let cell = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0xff));
@@ -1311,6 +1356,151 @@ mod tests {
         cell.store(0x100, std::sync::atomic::Ordering::SeqCst);
         let diff = watch(None, None).expect("the diff");
         assert!(diff.contains("(255 -> 256)"), "{diff}");
+        server.live_detach().expect("detach");
+    }
+
+    /// `image` reads as a base address or the one module with the name,
+    /// and a name two modules share is refused with both bases.
+    ///
+    /// # Panics
+    ///
+    /// When a base, a name or a shared name reads otherwise.
+    #[test]
+    fn a_stated_image_is_a_base_or_one_module() {
+        let module = |name: &str, base| borer_engine::live::Module {
+            name: name.to_owned(),
+            path: String::new(),
+            base,
+            size: 0x1000,
+        };
+        let modules = [
+            module("host.exe", 0x1000),
+            module("ntdll.dll", 0x2000),
+            module("NTDLL.DLL", 0x3000),
+        ];
+        assert_eq!(super::stated_base(&modules, "0x7000"), Ok(0x7000));
+        assert_eq!(super::stated_base(&modules, "host"), Ok(0x1000));
+        assert_eq!(
+            super::stated_base(&modules, "ntdll.dll"),
+            Err(
+                "2 modules are named ntdll.dll (at 0x2000, 0x3000): pass image=<base> to say which"
+                    .to_owned()
+            )
+        );
+        assert!(super::stated_base(&modules, "title.exe").is_err());
+    }
+
+    /// Loads a copy of the test binary into a server, its byte `past_pe`
+    /// bytes past the PE signature flipped.
+    ///
+    /// # Arguments
+    ///
+    /// * `server` - The server.
+    /// * `name` - The copy's file name, in a temp directory of its own.
+    /// * `past_pe` - Where the flipped byte sits from `PE\0\0`.
+    ///
+    /// # Returns
+    ///
+    /// The load's summary.
+    ///
+    /// # Panics
+    ///
+    /// When the copy cannot be written or does not load.
+    #[cfg(windows)]
+    fn load_flipped(server: &crate::BorerServer, name: &std::ffi::OsStr, past_pe: usize) -> String {
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let dir = std::env::temp_dir().join(format!("borer-live-{}-{past_pe}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp directory");
+        let copy = dir.join(name);
+        let mut bytes = std::fs::read(&exe).expect("read the test binary");
+        let pe = usize::try_from(u32::from_le_bytes(
+            bytes[0x3c..0x40].try_into().expect("four bytes"),
+        ))
+        .expect("fits");
+        bytes[pe + past_pe] ^= 0xff;
+        std::fs::write(&copy, &bytes).expect("write the copy");
+        let loaded = load_into(server, &copy);
+        std::fs::remove_dir_all(&dir).expect("remove the temp directory");
+        loaded
+    }
+
+    /// Reads the byte at the loaded binary's entry from the attached process.
+    ///
+    /// # Returns
+    ///
+    /// The entry's static address and the answer.
+    ///
+    /// # Panics
+    ///
+    /// When nothing with an entry is loaded or the read is refused.
+    #[cfg(windows)]
+    fn read_entry(server: &crate::BorerServer) -> (u64, String) {
+        use crate::params::LiveReadParams;
+        use rmcp::handler::server::wrapper::Parameters;
+        let entry = server
+            .loaded()
+            .and_then(|p| p.entry)
+            .expect("the test binary has an entry");
+        let read = server
+            .live_read(Parameters(LiveReadParams {
+                address: format!("{entry:#x}"),
+                kind: Some(crate::params::ReadKind::U8),
+                count: None,
+            }))
+            .expect("the entry is readable");
+        (entry, read)
+    }
+
+    /// A renamed copy of the running binary with another checksum maps by
+    /// its first page of code, and the binary itself at a stated module.
+    ///
+    /// The code compare holds though ASLR relocated the module. Every live
+    /// answer over a stated base then says the names rest on it.
+    ///
+    /// # Panics
+    ///
+    /// When the copy is not mapped by its code, the stated module is not
+    /// taken, or an answer leaves the caveat out.
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_copy_maps_by_its_code_and_the_image_at_a_stated_module() {
+        use crate::params::LiveAttachParams;
+        use rmcp::handler::server::wrapper::Parameters;
+        let exe = std::env::current_exe().expect("the test binary has a path");
+        let name = exe
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .into_owned();
+        let server = crate::BorerServer {
+            live_any: true,
+            ..crate::BorerServer::default()
+        };
+        let attach = |image: Option<&str>| {
+            server
+                .live_attach(Parameters(LiveAttachParams {
+                    process: std::process::id().to_string(),
+                    image: image.map(str::to_owned),
+                }))
+                .expect("attach to self")
+        };
+        load_flipped(&server, std::ffi::OsStr::new("renamed.exe"), 24 + 64);
+        let by_code = attach(None);
+        assert!(
+            by_code.contains(&format!(
+                "found as module {name} by its first page of code, the one of "
+            )),
+            "{by_code}"
+        );
+        load_into(&server, &exe);
+        let stated = attach(Some(&name));
+        let caveat = "# names rest on the image base stated at attach, not on matching headers\n";
+        assert!(
+            stated.contains(", its headers match the file: static"),
+            "{stated}"
+        );
+        assert!(stated.contains(caveat), "{stated}");
+        assert!(read_entry(&server).1.ends_with(caveat));
         server.live_detach().expect("detach");
     }
 }

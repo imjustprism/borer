@@ -421,6 +421,7 @@ mod tests {
         server
             .live_attach(Parameters(LiveAttachParams {
                 process: std::process::id().to_string(),
+                image: None,
             }))
             .expect("attach to self");
         server

@@ -123,8 +123,10 @@ pub(crate) struct LoadProjectParams {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LiveAttachParams {
-    /// Executable name or pid.
+    /// Name or pid.
     pub(crate) process: String,
+    /// Module or base, if renamed.
+    pub(crate) image: Option<String>,
 }
 
 /// Parameters for `live_read`.

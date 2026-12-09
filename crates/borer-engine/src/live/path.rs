@@ -635,6 +635,7 @@ mod tests {
             static_base: 0,
             static_end: 0x2100,
             live_base: 0x7000_0000,
+            how: crate::live::Match::Stamp,
         };
         let label = |live| base_label(&r, &program, &analysis, &overlay, live);
         assert_eq!(
