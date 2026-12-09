@@ -666,7 +666,8 @@ fn the_pe_heap_costs_cover_their_structs() {
     let row = size_of::<goblin::pe::section_table::SectionTable>()
         + size_of::<super::Section>()
         + size_of::<super::pe::Patch>()
-        + super::INDEX_HEAP;
+        + super::INDEX_HEAP
+        + "<name 99999>".len();
     assert!(ROW_HEAP >= row, "{ROW_HEAP} < {row}");
     let entry = 2 * size_of::<super::Symbol>()
         + 2 * size_of::<usize>()

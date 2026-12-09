@@ -30,8 +30,8 @@ use super::*;
 ///
 /// What was changed, and a note for each damaged header field.
 pub(in crate::program) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>) {
-    let (writes, notes) = loosening(bytes);
     let entries = disarm(bytes);
+    let (writes, notes) = loosening(bytes, copies(&entries));
     let mut patches = Vec::with_capacity(writes.len());
     patches.extend(writes.iter().filter_map(|&(at, _)| {
         let saved = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
@@ -53,15 +53,20 @@ pub(in crate::program) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>)
 /// Returns the four-byte writes [`loosen_pe`] makes, decided on the file as
 /// it is, and a note for each damaged header field.
 ///
+/// A section row count past what the file may hold within the heap bar
+/// ([`RowsCut`]) is cut to that for the parse.
+///
 /// # Arguments
 ///
 /// * `bytes` - The whole file.
+/// * `copy` - Whether the readers take a copy of the file
+///   ([`Loosened::original`]), which the rows share the allowance with.
 ///
 /// # Returns
 ///
 /// Each write's file offset and the bytes it puts there, in ascending
 /// offset order.
-fn loosening(bytes: &[u8]) -> (Vec<(usize, [u8; 4])>, Vec<String>) {
+fn loosening(bytes: &[u8], copy: bool) -> (Vec<(usize, [u8; 4])>, Vec<String>) {
     /// The data directories a PE optional header has room for.
     const DIRECTORIES_MAX: u32 = 16;
     /// The Rich header's end marker.
@@ -83,6 +88,20 @@ fn loosening(bytes: &[u8]) -> (Vec<(usize, [u8; 4])>, Vec<String>) {
         writes.push((at, [0; 4]));
         notes.push("the Rich header in the DOS stub is damaged; it is not read".to_owned());
     }
+    let count = usize::from(u16_le(bytes, pe + 6).unwrap_or(0));
+    let cut = RowsCut {
+        stated: count,
+        read: rows_within_the_bar(bytes.len(), copy).min(count),
+        len: bytes.len(),
+    };
+    if cut.read < count
+        && let Ok(read) = u16::try_from(cut.read)
+        && let Some(&[a, b]) = bytes.get(pe + 8..pe + 10)
+    {
+        let [lo, hi] = read.to_le_bytes();
+        writes.push((pe + 6, [lo, hi, a, b]));
+        notes.push(cut.note());
+    }
     let opt = pe + 24;
     let table = section_table(bytes).unwrap_or(opt);
     let count_at = match u16_le(bytes, opt) {
@@ -98,14 +117,67 @@ fn loosening(bytes: &[u8]) -> (Vec<(usize, [u8; 4])>, Vec<String>) {
             "the header states {count} data directories; the loader reads {DIRECTORIES_MAX}"
         ));
     }
-    let count = usize::from(u16_le(bytes, pe + 6).unwrap_or(0));
-    let rows = count.min(bytes.len().saturating_sub(table) / SECTION_ROW);
+    let rows = cut
+        .read
+        .min(bytes.len().saturating_sub(table) / SECTION_ROW);
     let named = (0..rows)
         .map(|i| table + i * SECTION_ROW)
         .filter(|&row_at| bytes.get(row_at) == Some(&b'/') && row_at + 4 <= bytes.len());
     writes.reserve_exact(named.clone().count());
     writes.extend(named.map(|row_at| (row_at, [0; 4])));
     (writes, notes)
+}
+
+/// Returns the most section rows a file of `len` bytes may hold within the
+/// heap bar: what the symbol allowance's heap ([`SYMBOL_BYTES`]) leaves
+/// beside the copy of the file, at [`ROW_HEAP`] a row.
+///
+/// # Arguments
+///
+/// * `len` - The file's length.
+/// * `copy` - Whether the readers take a copy of the file.
+fn rows_within_the_bar(len: usize, copy: bool) -> usize {
+    let heap = len.saturating_mul(ENTRY_HEAP) / SYMBOL_BYTES;
+    heap.saturating_sub(if copy { len } else { 0 }) / ROW_HEAP
+}
+
+/// A section row count cut to what the file may hold within the heap bar.
+///
+/// Each row costs the load [`ROW_HEAP`] bytes of heap beside its name, and
+/// a row takes 40 bytes of the file, so a table of rows alone passed the
+/// bar of 8 bytes per file byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowsCut {
+    /// The rows the header states.
+    stated: usize,
+    /// The rows read: the first ones, as many as the file may hold.
+    read: usize,
+    /// The file's length.
+    len: usize,
+}
+
+impl RowsCut {
+    /// Returns the summary's note on the rows left unread.
+    fn note(self) -> String {
+        format!(
+            "the header states {} section rows; the first {} are read, the most a file of {} bytes holds within the heap bar",
+            self.stated, self.read, self.len
+        )
+    }
+}
+
+/// Tells whether the readers take a copy of the file
+/// ([`Loosened::original`]): an entry hidden from the parse overlaps the
+/// headers it describes.
+///
+/// # Arguments
+///
+/// * `entries` - What [`disarm`] decided.
+fn copies(entries: &[Option<Entry>]) -> bool {
+    entries
+        .iter()
+        .flatten()
+        .any(|h| h.fate.zeroed() && h.tangle.is_tangled())
 }
 
 /// Four bytes of the file changed for the length of a parse.
@@ -198,7 +270,7 @@ impl Loosened {
     ///
     /// * `bytes` - The whole file, as the parse holds it.
     pub(super) fn original<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-        if !self.hidden().any(|h| h.tangle.is_tangled()) {
+        if !copies(&self.entries) {
             return Cow::Borrowed(bytes);
         }
         let mut own = bytes.to_vec();

@@ -70,11 +70,12 @@ const TLS_FLOOR: usize = 32;
 ///
 /// That is goblin's row (64 bytes), borer's [`Section`](super::Section)
 /// (72), reserved at the row count, the patch of a row whose name
-/// [`loosen_pe`] hides (16), and what the section index holds while it is
-/// built (184). The sizes are a 64-bit host's, written out so the allowance
+/// [`loosen_pe`] hides (16), what the section index holds while it is
+/// built (184), and a `<name N>` placeholder for a name past the budget
+/// (13). The sizes are a 64-bit host's, written out so the allowance
 /// and every refusal read the same on any host; a test checks each still
 /// covers the structs it stands for.
-pub(super) const ROW_HEAP: usize = 336;
+pub(super) const ROW_HEAP: usize = 349;
 
 /// Most entries an export table may name before it is refused.
 ///

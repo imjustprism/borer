@@ -105,9 +105,11 @@ fn rows_then_imports(vsize: u32) -> Vec<u8> {
     pe32(&secs, &[(IMPORT_DIR, RDATA, 65 * 20)])
 }
 
-/// A PE32 of 32,256 section rows, one in five of its bytes held as rows,
-/// refuses the import table its rows leave no symbols for, within the heap
-/// bar, whether the rows span no address or one.
+/// A PE32 of 32,256 section rows, 99.5% of its bytes rows, reads the
+/// 21,738 rows its file holds, within the heap bar.
+///
+/// It refuses the import table the rows leave two symbols for, whether the
+/// rows span no address or one.
 ///
 /// The allowance left the rows out, each 64 heap bytes in the parser's table
 /// and 72 in borer's, grown by doubling, and the imports were read beside
@@ -119,11 +121,11 @@ fn section_rows_spend_the_allowance() {
         let b = rows_then_imports(vsize);
         assert_eq!(b.len(), 1_296_896);
         let p = within_the_heap_bar(b);
-        assert_eq!(p.sections.len(), 32_256);
-        assert_eq!(p.headers.implausible_imports, Some(1));
+        assert_eq!(p.sections.len(), 21_738);
+        assert_eq!(p.headers.implausible_imports, Some(3));
         let note = format!(
-            "import table implausible (1+ descriptors and entries, past the limit of 0, {}): not read",
-            shared(64_844, 92_632)
+            "import table implausible (3+ descriptors and entries, past the limit of 2, {}): not read",
+            shared(64_844, 64_842)
         );
         assert!(p.summary().contains(&note), "{}", p.summary());
     }
@@ -163,11 +165,13 @@ fn tables_that_spend_the_allowance_leave_the_tls_callbacks_and_say_why() {
 }
 
 /// A PE32 of 2^14 + 1 section rows, each spanning one address and the last
-/// spanning them all, loads within the heap bar.
+/// spanning them all, loads within the heap bar, cut to the 10,993 rows its
+/// file holds.
 ///
 /// The section index grew its spans and rows by doubling and the allowance
 /// charged a row 256 bytes, a probe's number: 6,324,607 bytes held for a
-/// file of 655,872, 4,883,399 once each is reserved and charged as it is.
+/// file of 655,872, 4,227,511 once each was reserved and charged as it is,
+/// all 16,385 rows read.
 #[test]
 fn rows_past_a_power_of_two_stay_within_the_heap_bar() {
     let _serial = serial();
@@ -192,7 +196,7 @@ fn rows_past_a_power_of_two_stay_within_the_heap_bar() {
     let b = pe32(&secs, &[]);
     assert_eq!(b.len(), 655_872);
     let p = within_the_heap_bar(b);
-    assert_eq!(p.sections.len(), 16_385);
+    assert_eq!(p.sections.len(), 10_993);
 }
 
 /// A delay-load table of 65,537 entries beside one import, in a 2 MiB
@@ -297,4 +301,75 @@ fn an_export_table_one_past_what_is_left_is_refused() {
         shared(281, 5)
     );
     assert!(summary.contains(&note), "{summary}");
+}
+
+/// Returns a PE32 of 2,622,213 bytes and 65,535 section rows each named
+/// `/4`, mapping 4 KiB of no file bytes, and a string table naming them 256
+/// `A`s.
+///
+/// Nested, row `k` maps `0x10 * (131,070 - 2k)` bytes from `0x1000 +
+/// 0x10 * k`, so every row is open in the section index at once; else row
+/// `k` maps 4 KiB at `0x1000 + 0x2000 * k`. With `copy`, row 0 maps the
+/// headers' first 512 bytes and the export entry is set, so the entry is
+/// hidden although a section holds it and the readers copy the file.
+fn named_rows(nested: bool, copy: bool) -> Vec<u8> {
+    const ROWS: u32 = 65_535;
+    let secs: Vec<Sec> = (0..ROWS)
+        .map(|k| Sec {
+            name: "/4",
+            rva: if nested {
+                0x1000 + 0x10 * k
+            } else {
+                0x1000 + 0x2000 * k
+            },
+            data: Vec::new(),
+            vsize: if nested {
+                0x10 * (2 * ROWS - 2 * k)
+            } else {
+                0x1000
+            },
+            raw_size: Some(0),
+            chars: DATA,
+        })
+        .collect();
+    let mut b = pe32(&secs, &[]);
+    if copy {
+        let (opt, row) = (PE_AT + 24, PE_AT + 24 + 224);
+        put32(&mut b, opt + 96, 0x1000);
+        put32(&mut b, opt + 100, 40);
+        put32(&mut b, row + 16, 0x200);
+        put32(&mut b, row + 20, 0);
+    }
+    let at = u32::try_from(b.len()).expect("fits");
+    put32(&mut b, PE_AT + 12, at);
+    b.extend(261u32.to_le_bytes());
+    b.extend([b'A'; 256]);
+    b.push(0);
+    b
+}
+
+/// A table of 65,535 named rows, apart, nested or beside a copy of the
+/// file, loads within the heap bar, its first rows read and the cut named.
+///
+/// The rows' 40 bytes each cost the load 258 bytes of heap or more beside
+/// their names, and none was refused: 23.6 MB held for the 2,622,213-byte
+/// file apart, 25.8 MB nested. The 15,339,946 heap bytes the allowance
+/// grants hold 43,954 rows at 349 bytes; beside a copy of the file, 36,440.
+#[test]
+fn rows_past_what_the_file_holds_are_cut_within_the_heap_bar() {
+    let _serial = serial();
+    for (nested, copy, read) in [
+        (false, false, 43_954),
+        (true, false, 43_954),
+        (false, true, 36_440),
+    ] {
+        let b = named_rows(nested, copy);
+        assert_eq!(b.len(), 2_622_213);
+        let p = within_the_heap_bar(b);
+        assert_eq!(p.sections.len(), read);
+        let note = format!(
+            "the header states 65535 section rows; the first {read} are read, the most a file of 2622213 bytes holds within the heap bar"
+        );
+        assert!(p.headers.lenient.contains(&note), "{:?}", p.headers.lenient);
+    }
 }
