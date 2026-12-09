@@ -303,6 +303,26 @@ fn an_export_table_one_past_what_is_left_is_refused() {
     assert!(summary.contains(&note), "{summary}");
 }
 
+/// A debug directory only the first section row past the rows read maps
+/// is named as lying past them.
+///
+/// The parse found it nowhere, and the strict parse's warning blamed the
+/// file for it alone: `Cannot map ImageDebugDirectory rva 0x15765000`.
+#[test]
+fn a_table_past_the_rows_read_is_named() {
+    let _serial = serial();
+    let mut b = named_rows(false, false);
+    put32(&mut b, PE_AT + 24 + 96 + 6 * 8, 0x1000 + 0x2000 * 43_954);
+    put32(&mut b, PE_AT + 24 + 100 + 6 * 8, 28);
+    let p = within_the_heap_bar(b);
+    let note = "the debug directory at rva 0x15765000 lies in section row 43954, past the 43954 rows read: it is not read";
+    assert!(
+        p.headers.lenient.iter().any(|w| w == note),
+        "{:?}",
+        p.headers.lenient
+    );
+}
+
 /// An x64 exception entry read through a section over the headers, at
 /// the section count the parse read cut, reads the count the file states.
 ///

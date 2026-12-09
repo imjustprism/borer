@@ -67,6 +67,77 @@ pub(in crate::program) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>)
     )
 }
 
+/// Returns a note for each table whose address only a section row past
+/// the rows `cut` reads maps: the parse finds it nowhere.
+///
+/// A row maps `[VirtualAddress, VirtualAddress + max(VirtualSize,
+/// SizeOfRawData))`; the first row that maps the table's address is
+/// taken, as the parser takes it. The parser reads as many entries as
+/// `NumberOfRvaAndSizes` states, at most sixteen; the certificate table is
+/// skipped, its entry holding a file offset.
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file, as the file states it.
+/// * `dirs` - The file offset of the first data directory entry, just past
+///   `NumberOfRvaAndSizes`.
+/// * `cut` - The rows the header states and those read.
+fn past_the_cut(bytes: &[u8], dirs: usize, cut: RowsCut) -> Vec<String> {
+    /// The tables of the data directory slots, in slot order.
+    const TABLES: [&str; 15] = [
+        "export table",
+        "import table",
+        "resource table",
+        "exception table",
+        "certificate table",
+        "base relocation table",
+        "debug directory",
+        "architecture table",
+        "global pointer",
+        "TLS directory",
+        "load configuration",
+        "bound import table",
+        "import address table",
+        "delay-load import table",
+        "CLR header",
+    ];
+    let Some(table) = section_table(bytes) else {
+        return Vec::new();
+    };
+    let row = |k: usize| {
+        let at = table.checked_add(k.checked_mul(SECTION_ROW)?)?;
+        let field = |f: usize| u32_le(bytes, at.checked_add(f)?).map(u64::from);
+        let va = field(12)?;
+        Some(va..va.saturating_add(field(8)?.max(field(16)?)))
+    };
+    let mut notes = Vec::new();
+    let stated = dirs
+        .checked_sub(4)
+        .and_then(|at| u32_le(bytes, at))
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let slots = TABLES.iter().enumerate().take(stated);
+    for (slot, name) in slots.filter(|&(slot, _)| slot != 4) {
+        let Some(rva) = dirs
+            .checked_add(slot * DIRECTORY_ENTRY)
+            .and_then(|at| u32_le(bytes, at))
+            .filter(|&rva| rva != 0)
+        else {
+            continue;
+        };
+        let first = (0..cut.stated)
+            .map_while(row)
+            .position(|r| r.contains(&u64::from(rva)));
+        if let Some(k) = first.filter(|&k| k >= cut.read) {
+            notes.push(format!(
+                "the {name} at rva {rva:#x} lies in section row {k}, past the {} rows read: it is not read",
+                cut.read
+            ));
+        }
+    }
+    notes
+}
+
 /// Tells whether a section with file bytes maps any byte below `end`, so a
 /// reader of it may land on a patch there ([`Loosened::original`]).
 ///
@@ -143,6 +214,11 @@ fn loosening(bytes: &[u8], copy: bool) -> (Vec<(usize, [u8; 4])>, Vec<String>) {
         Some(0x20b) => Some(opt + 108),
         _ => None,
     };
+    if cut.read < count
+        && let Some(at) = count_at
+    {
+        notes.extend(past_the_cut(bytes, at.saturating_add(4), cut));
+    }
     if let Some(count_at) = count_at.filter(|&at| at + 4 <= table)
         && let Some(count) = u32_le(bytes, count_at).filter(|&c| c > DIRECTORIES_MAX)
     {
