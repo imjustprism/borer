@@ -1,7 +1,7 @@
 //! What the PE tables, sections and TLS callbacks share of a load's heap.
 
 use borer_engine::headers::{ExportsUnread, TableAllowance};
-use borer_engine::program::SymbolKind;
+use borer_engine::program::{Program, SymbolKind};
 
 use super::tables::{
     RDATA, entangled_tls, exports_then_delay, of_kind, shared, within_the_heap_bar,
@@ -230,11 +230,8 @@ fn a_delay_table_past_the_most_a_table_names_is_not_starved() {
     ));
     assert_eq!(of_kind(&p, SymbolKind::Import).len(), 1);
     let note = "delay-load table implausible (65537+ descriptors and entries, past the limit of 65536, the most a table may name): not read";
-    assert!(
-        p.headers.lenient.iter().any(|w| w == note),
-        "{:?}",
-        p.headers.lenient
-    );
+    let summary = p.summary();
+    assert!(summary.contains(note), "{summary}");
 }
 
 /// The 200 delay-load imports read leave the export table 76 of the 276
@@ -559,6 +556,10 @@ fn pdata_beside_tables(arm64: bool, hidden: bool) -> Vec<u8> {
 /// * `allowance` - What the tables were allowed.
 /// * `imports` - The imports read: 64,768, or none once the allowance
 ///   left refuses the import table.
+///
+/// # Returns
+///
+/// The program loaded.
 fn pdata_within_the_bar(
     arm64: bool,
     hidden: bool,
@@ -566,13 +567,14 @@ fn pdata_within_the_bar(
     handlers: usize,
     allowance: TableAllowance,
     imports: usize,
-) {
+) -> Program {
     let p = within_the_heap_bar(pdata_beside_tables(arm64, hidden));
     assert_eq!(p.function_ranges, [(IMAGE_BASE + 0x1000, IMAGE_BASE + end)]);
     assert_eq!(p.headers.exception_handlers.len(), handlers);
     assert_eq!(p.headers.table_allowance, allowance);
     assert_eq!(of_kind(&p, SymbolKind::Import).len(), imports);
     assert!(p.headers.delay_imports.is_empty());
+    p
 }
 
 /// An x64 exception table of 262,145 entries beside full import tables
@@ -605,13 +607,14 @@ fn an_x64_exception_table_is_charged_to_the_tables_allowance() {
 /// within the heap bar.
 ///
 /// A hidden export entry makes the readers take the copy. The copy and the
-/// table are both charged, which leaves too little for the import table.
-/// The copy was charged but the table was not: 45,375,527 bytes held for a
-/// file of 3,160,576.
+/// table are both charged, which leaves too little for the import table,
+/// named as starved by the three shares the allowance lost. The copy was
+/// charged but the table was not: 45,375,527 bytes held for a file of
+/// 3,160,576; charged, the import table was called implausible.
 #[test]
 fn an_x64_exception_table_beside_the_copy_of_the_file_is_charged() {
     let _serial = serial();
-    pdata_within_the_bar(
+    let p = pdata_within_the_bar(
         false,
         true,
         0x1006,
@@ -624,6 +627,10 @@ fn an_x64_exception_table_beside_the_copy_of_the_file_is_charged() {
         },
         0,
     );
+    assert_eq!(p.headers.implausible_imports, Some(41_383));
+    let note = "import table not read: its 41383+ descriptors and entries pass the 41382 the tables read before it left of the one symbol per 20 file bytes (158028), less 11 for the section rows and 27013 for the copy of the file the tables are read from and 89622 for the exception table, shared by the import, delay-load and export tables";
+    let summary = p.summary();
+    assert!(summary.contains(note), "{summary}");
 }
 
 /// An ARM64 exception table of 393,217 packed entries beside full import

@@ -1063,7 +1063,9 @@ impl Tls {
 /// [`TLS_FLOOR`] more.
 ///
 /// The exception directory is read first ([`pdata`]), and the heap its
-/// tables hold is taken from the allowance before any table reads.
+/// tables hold is taken from the allowance before any table reads; a table
+/// that would have fit without that share is named as starved, not
+/// implausible ([`refused`]).
 ///
 /// Each data directory entry hidden although it overlaps the headers it
 /// describes ([`disarm`](loosen::disarm)) is named in a warning, since the header parse read
@@ -1105,6 +1107,7 @@ pub(super) fn pe_symbols(
         exceptions: from_usize(unwinds.heap() / ENTRY_HEAP),
     };
     let allowance = whole.symbols();
+    let alone = whole.before_exceptions();
     let left = |symbols: &[Symbol], tables: &PeTables| {
         let spent = symbols.len().saturating_sub(first) + tables.modules.len();
         allowance.saturating_sub(from_usize(spent))
@@ -1116,28 +1119,30 @@ pub(super) fn pe_symbols(
         ..PeTables::default()
     };
     let mut damage = Damages::default();
-    tables.refused_imports = read_imports(
+    let refused = read_imports(
         &walk(Imports::Load, left(symbols, &tables)),
         names,
         symbols,
         &mut tables,
         &mut damage,
     );
+    tables.refused_imports = refused.map(|n| match walk(Imports::Load, alone).walk(&mut |_| {}) {
+        Walked::Refused(alone) => alone,
+        Walked::Read => n,
+    });
     let dll = pe.is_lib;
     if dll {
         let room = left(symbols, &tables);
-        tables.refused_exports =
-            read_exports(pe, bytes, &layout, names, symbols, (room, allowance));
+        tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, alone));
     }
-    if tables.refused_imports.is_none() {
+    if refused.is_none() {
         let room = left(symbols, &tables);
-        let delay = (walk(Imports::Delay, room), walk(Imports::Delay, allowance));
+        let delay = (walk(Imports::Delay, room), walk(Imports::Delay, alone));
         read_delay(&delay, names, symbols, &mut tables, &mut damage);
     }
     if !dll {
         let room = left(symbols, &tables);
-        tables.refused_exports =
-            read_exports(pe, bytes, &layout, names, symbols, (room, allowance));
+        tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, alone));
     }
     tables.libraries = libraries(bytes, &tables.modules, names);
     tables.notes.extend(damage.line());
@@ -1165,8 +1170,9 @@ pub(super) fn pe_symbols(
 /// # Arguments
 ///
 /// * `(walk, whole)` - The table's walk, its limit what the tables before
-///   it left, and the same walk against the whole allowance, which says
-///   whether a refusal starved the table or would have refused it alone.
+///   it left, and the same walk against the allowance before any table,
+///   the exception table included, took its share, which says whether a
+///   refusal starved the table or would have refused it alone.
 /// * `names` - The load's name budget.
 /// * `symbols` - The symbol table, appended to.
 /// * `tables` - Where the slots and the note go.
@@ -1247,11 +1253,15 @@ fn libraries(
 /// # Returns
 ///
 /// The note, saying which limit applied: [`IMPORTS_MAX`] or the
-/// allowance, whichever is less.
+/// allowance, whichever is less, or, for a limit below the allowance
+/// before the exception table's share, that the tables read before it
+/// starved the table ([`starved`]).
 pub(crate) fn refused(table: &str, reached: u64, allowance: &TableAllowance) -> String {
     let limit = reached.saturating_sub(1);
     let why = if limit == IMPORTS_MAX {
         "the most a table may name".to_owned()
+    } else if limit < allowance.before_exceptions() {
+        return starved(table, reached, allowance);
     } else {
         allowance.why()
     };
@@ -1260,8 +1270,9 @@ pub(crate) fn refused(table: &str, reached: u64, allowance: &TableAllowance) -> 
     )
 }
 
-/// Returns the summary's note on a delay-load table refused because the
-/// tables read before it took symbols it would have fit in otherwise.
+/// Returns the summary's note on an import or delay-load table refused
+/// because the tables read before it, the exception table among them, took
+/// symbols it would have fit in otherwise.
 ///
 /// # Arguments
 ///

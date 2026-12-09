@@ -119,6 +119,17 @@ impl TableAllowance {
             .saturating_sub(less.saturating_add(self.exceptions))
     }
 
+    /// Returns the symbols the tables may add before the exception table
+    /// takes its share.
+    #[must_use]
+    pub fn before_exceptions(self) -> u64 {
+        Self {
+            exceptions: 0,
+            ..self
+        }
+        .symbols()
+    }
+
     /// Returns how a refusal note names the allowance and what shrank it.
     pub(crate) fn why(&self) -> String {
         let less: Vec<String> = [
@@ -325,7 +336,8 @@ pub struct Headers {
     /// file bytes, shared with the export and delay-load tables, and at most
     /// 65,536, more than any module imports. A rewritten or shifted
     /// directory, whose every word read as an import, or a list of empty
-    /// descriptors.
+    /// descriptors. A count below the allowance before the exception
+    /// table's share says that share starved a table that would have fit.
     pub implausible_imports: Option<u64>,
     /// The PE export directory was not read, and why; `None` when it was
     /// read or the file has none.
