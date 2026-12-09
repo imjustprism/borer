@@ -322,24 +322,45 @@ fn a_strict_check_beside_a_kept_tls_list_stays_within_the_heap_bar() {
     assert_eq!(p.headers.tls_callbacks, vec![0x40_1000; CALLBACKS]);
 }
 
-/// A debug directory only the first section row past the rows read maps
-/// is named as lying past them.
+/// A table only a section row past the rows read maps, as goblin maps
+/// it, is named as lying past them; one an earlier row maps is not.
 ///
-/// The parse found it nowhere, and the strict parse's warning blamed the
-/// file for it alone: `Cannot map ImageDebugDirectory rva 0x15765000`.
+/// goblin maps an address through a row with file bytes, over a read size
+/// rounded to the file alignment and a page. A row of file bytes over the
+/// headers makes the readers copy the file, so 36,440 rows are read and
+/// row 36,440 is the first past the cut. A debug directory at `0x6100`, which row 0 spans with no file
+/// bytes and row 36,440 maps, is named; the parse found it nowhere, and the
+/// strict parse's warning blamed the file for it alone. One at `0x4300`,
+/// which row 1 maps, 512 file bytes from `0x100` read as 1 KiB though it
+/// spans 16 bytes, is not: it was named for the span of row 36,440.
 #[test]
 fn a_table_past_the_rows_read_is_named() {
     let _serial = serial();
-    let mut b = named_rows(false, false);
-    put32(&mut b, PE_AT + 24 + 96 + 6 * 8, 0x1000 + 0x2000 * 43_954);
-    put32(&mut b, PE_AT + 24 + 100 + 6 * 8, 28);
-    let p = within_the_heap_bar(b);
-    let note = "the debug directory at rva 0x15765000 lies in section row 43954, past the 43954 rows read: it is not read";
-    assert!(
-        p.headers.lenient.iter().any(|w| w == note),
-        "{:?}",
-        p.headers.lenient
-    );
+    let row = |k: usize| PE_AT + 24 + 224 + 40 * k;
+    for (rva, early, named) in [
+        (0x6100, (0, 0x6000, 0x1000, 0, 0), true),
+        (0x4300, (1, 0x4000, 0x10, 0x200, 0x100), false),
+    ] {
+        let mut b = named_rows(false, false);
+        let past = (36_440, rva & !0xFFF, 0x1000, 0x200, 0x200);
+        for (k, va, vsize, raw, off) in [early, past] {
+            for (f, v) in [(8, vsize), (12, va), (16, raw), (20, off)] {
+                put32(&mut b, row(k) + f, v);
+            }
+        }
+        put32(&mut b, PE_AT + 24 + 96 + 6 * 8, rva);
+        put32(&mut b, PE_AT + 24 + 100 + 6 * 8, 28);
+        let p = within_the_heap_bar(b);
+        let note = format!(
+            "the debug directory at rva {rva:#x} lies in section row 36440, past the 36440 rows read: it is not read"
+        );
+        assert_eq!(
+            p.headers.lenient.contains(&note),
+            named,
+            "{:?}",
+            p.headers.lenient
+        );
+    }
 }
 
 /// An x64 exception entry read through a section over the headers, at

@@ -70,9 +70,13 @@ pub(in crate::program) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>)
 /// Returns a note for each table whose address only a section row past
 /// the rows `cut` reads maps: the parse finds it nowhere.
 ///
-/// A row maps `[VirtualAddress, VirtualAddress + max(VirtualSize,
-/// SizeOfRawData))`; the first row that maps the table's address is
-/// taken, as the parser takes it. The parser reads as many entries as
+/// A row maps the table's address as goblin 0.10.7's `find_offset` maps it:
+/// a row with file bytes, from `VirtualAddress` over a read size that
+/// rounds `PointerToRawData + SizeOfRawData` up to `FileAlignment` from
+/// `PointerToRawData` rounded down to a [`SECTOR`], at most `SizeOfRawData`
+/// and a nonzero `VirtualSize` each rounded up to a [`PAGE`]; the first
+/// such row is taken, and none maps when `FileAlignment` is no power of
+/// two. The parser reads as many entries as
 /// `NumberOfRvaAndSizes` states, at most sixteen; the certificate table is
 /// skipped, its entry holding a file offset.
 ///
@@ -104,11 +108,27 @@ fn past_the_cut(bytes: &[u8], dirs: usize, cut: RowsCut) -> Vec<String> {
     let Some(table) = section_table(bytes) else {
         return Vec::new();
     };
+    let align = pe_signature(bytes)
+        .and_then(|sig| u32_le(bytes, sig.checked_add(24 + 36)?))
+        .map(u64::from)
+        .filter(|a| a.is_power_of_two());
+    let Some(align) = align else {
+        return Vec::new();
+    };
+    let page = |n: u64| n.div_ceil(PAGE) * PAGE;
     let row = |k: usize| {
         let at = table.checked_add(k.checked_mul(SECTION_ROW)?)?;
         let field = |f: usize| u32_le(bytes, at.checked_add(f)?).map(u64::from);
-        let va = field(12)?;
-        Some(va..va.saturating_add(field(8)?.max(field(16)?)))
+        let (vsize, va, raw, off) = (field(8)?, field(12)?, field(16)?, field(20)?);
+        let read = ((off + raw).div_ceil(align) * align - (off & !(SECTOR - 1))).min(page(raw));
+        let read = if raw == 0 {
+            0
+        } else if vsize == 0 {
+            read
+        } else {
+            read.min(page(vsize))
+        };
+        Some(va..va + read)
     };
     let mut notes = Vec::new();
     let stated = dirs
