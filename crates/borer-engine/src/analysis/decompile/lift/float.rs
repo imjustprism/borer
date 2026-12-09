@@ -667,6 +667,10 @@ impl Exec<'_, '_> {
     /// Reads an x87 instruction's operand: a stack register or a memory
     /// operand, an integer one sign-extended and cast to `double`.
     ///
+    /// A float operand forwarded as integer bits (a store of the
+    /// constant, then `fld` of the slot) is the float with those bits, as
+    /// an SSE operation reads it.
+    ///
     /// `fild` and the `fi` arithmetic read a signed integer. An unsigned
     /// cast of `0xffffffff` is not `-1.0`. A writable single is not left as
     /// the named global: that name carries no lane, so two of them would
@@ -694,7 +698,10 @@ impl Exec<'_, '_> {
         {
             return Expr::deref(Expr::Const(addr), Ty::F32);
         }
-        v
+        match (v, Self::mem_ty(instr)) {
+            (Expr::Const(bits), ty @ (Ty::F32 | Ty::F64)) => Expr::FConst(bits, ty),
+            (v, _) => v,
+        }
     }
 
     /// A single widened to the precision an x87 operation uses.
