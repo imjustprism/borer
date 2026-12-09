@@ -98,6 +98,9 @@ impl PeStamp {
 /// Most candidate bases the search for the image by its code reads.
 const CANDIDATES_MAX: usize = 512;
 
+/// Most refused candidates a search's answer lists.
+const BUILDS_SHOWN: usize = 4;
+
 /// Fewest bytes of a page of code, past those relocations rewrite, a
 /// compare takes.
 const CODE_MIN: usize = 0x100;
@@ -374,7 +377,12 @@ impl<'p> Code<'p> {
     ///
     /// * `modules` - The process's modules.
     /// * `regions` - Its committed regions.
-    fn candidates(&self, modules: &[Module], regions: &[super::Region]) -> Vec<u64> {
+    ///
+    /// # Returns
+    ///
+    /// The first [`CANDIDATES_MAX`] distinct bases, and how many there are
+    /// in all, at most: the count past the cap is not deduplicated.
+    fn candidates(&self, modules: &[Module], regions: &[super::Region]) -> (Vec<u64>, usize) {
         let mut spans: Vec<(u64, u64)> = modules
             .iter()
             .map(|m| (m.base, m.base.saturating_add(m.size)))
@@ -392,15 +400,20 @@ impl<'p> Code<'p> {
             .flat_map(|r| [r.base.checked_sub(self.first.rva), Some(r.base)])
             .flatten()
             .filter(|b| !inside(*b));
-        let mut seen = std::collections::BTreeSet::new();
-        let mut bases: Vec<u64> = modules
-            .iter()
-            .map(|m| m.base)
-            .chain(from_regions)
-            .filter(|b| seen.insert(*b))
-            .collect();
-        bases.truncate(CANDIDATES_MAX.saturating_add(1));
-        bases
+        let mut kept = std::collections::BTreeSet::new();
+        let mut bases = Vec::with_capacity(CANDIDATES_MAX);
+        let mut total = 0usize;
+        for b in modules.iter().map(|m| m.base).chain(from_regions) {
+            if kept.contains(&b) {
+                continue;
+            }
+            total = total.saturating_add(1);
+            if bases.len() < CANDIDATES_MAX {
+                kept.insert(b);
+                bases.push(b);
+            }
+        }
+        (bases, total)
     }
 
     /// Finds the one image in a process holding the file's code, among at
@@ -430,13 +443,18 @@ impl<'p> Code<'p> {
         sections: &[(u32, u32)],
     ) -> Result<(u64, Evidence, String), String> {
         let modules = mem.modules();
-        let mut bases = self.candidates(&modules, &mem.regions());
-        let cut = if bases.len() > CANDIDATES_MAX {
-            format!(", the search stopped at its cap of {CANDIDATES_MAX} candidates")
+        let (bases, total) = self.candidates(&modules, &mem.regions());
+        let tried = bases.len();
+        let (among, cut) = if total > tried {
+            (
+                format!("the first {tried} candidates"),
+                format!(
+                    "; the search stopped at its cap of {tried} of up to {total} candidates, so another image may hold the code too"
+                ),
+            )
         } else {
-            String::new()
+            (format!("{tried} candidates"), String::new())
         };
-        bases.truncate(CANDIDATES_MAX);
         let mut hits = Vec::new();
         let mut builds = Vec::new();
         for &b in bases.iter().filter(|b| self.first.at(mem, **b)) {
@@ -452,13 +470,19 @@ impl<'p> Code<'p> {
                 }
             }
         }
-        let tried = bases.len();
+        let shown = if builds.len() > BUILDS_SHOWN {
+            format!(" (showing {BUILDS_SHOWN} of {})", builds.len())
+        } else {
+            String::new()
+        };
+        let refused = builds.len();
+        builds.truncate(BUILDS_SHOWN);
         match hits.as_slice() {
-            [] if builds.is_empty() => Err(format!(
-                "no module or executable region holds the file's first page of code ({tried} candidates compared{cut})"
+            [] if refused == 0 => Err(format!(
+                "no module or executable region holds the file's first page of code ({among} compared{cut})"
             )),
             [] => Err(format!(
-                "the images holding the file's first page of code are not the file by their headers: {}",
+                "the images holding the file's first page of code are not the file by their headers{shown}: {}{cut}",
                 builds.join(", ")
             )),
             [(base, evidence, differs)] => {
@@ -466,11 +490,18 @@ impl<'p> Code<'p> {
                     || "an unlisted image".to_owned(),
                     |m| format!("module {}", m.name),
                 );
+                let others = if refused == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "; {refused} other(s) holding its first page are not the file by their headers"
+                    )
+                };
                 Ok((
                     *base,
                     *evidence,
                     format!(
-                        "found as {what} by its code: {}{}, the one of {tried} candidates holding it{cut}",
+                        "found as {what} by its code: {}{}, the one of {among} holding it{others}{cut}",
                         evidence.clause(),
                         detail(differs)
                     ),
@@ -899,7 +930,8 @@ mod tests {
     fn host(at: &[usize], listed: bool) -> Fake {
         let mut copy = image(0, 0, &CODE);
         copy[0x420..0x428].copy_from_slice(&0x10_5000u64.to_le_bytes());
-        let mut data = vec![0u8; 0xc000];
+        let end = at.iter().max().map_or(0, |m| m + 0x4000);
+        let mut data = vec![0u8; end.max(0xc000)];
         data[..0x200].copy_from_slice(&headers(0x8664, 0x20b, 0x9999, 0x4000));
         let module = |name: &str, base| Module {
             name: name.to_owned(),
@@ -1162,7 +1194,35 @@ mod tests {
             why,
             found(
                 "module title_copy.dll",
-                "512 candidates holding it, the search stopped at its cap of 512 candidates"
+                "the first 512 candidates holding it; the search stopped at its cap of 512 of up to 1202 candidates, so another image may hold the code too"
+            )
+        );
+    }
+
+    /// A search says how many other images hold the first page when it
+    /// maps one, and lists at most four it refused.
+    #[test]
+    fn the_code_search_counts_and_caps_what_it_refuses() {
+        let relinked = "(timestamp 0x12cb, the file's 0x1234, checksum 0x0, the file's 0x1111, entry RVA 0x0, the file's 0x1010)";
+        let mut beside = host(&[0x4000, 0x8000], true);
+        beside.data[0x8088] ^= 0xff;
+        let (r, why) = Rebase::of(&title(true), &beside, None).unwrap();
+        assert_eq!(r.live_base, 0x10_4000);
+        assert_eq!(
+            why,
+            format!(
+                "found as module title_copy.dll by its code: its sections and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 3 candidates holding it; 1 other(s) holding its first page are not the file by their headers; by name, {BY_NAME}"
+            )
+        );
+        let offsets = [0x4000, 0x8000, 0xc000, 0x1_0000, 0x1_4000];
+        let mut five = host(&offsets, true);
+        for off in offsets {
+            five.data[off + 0x88] ^= 0xff;
+        }
+        assert_eq!(
+            Rebase::of(&title(true), &five, None).unwrap_err(),
+            format!(
+                "{BY_NAME}; the images holding the file's first page of code are not the file by their headers (showing 4 of 5): 0x104000 {relinked}, 0x108000 {relinked}, 0x10c000 {relinked}, 0x110000 {relinked}"
             )
         );
     }
