@@ -109,66 +109,103 @@ pub struct Rebase {
 /// What a mapping of the analysed image onto a process rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Match {
-    /// Headers that carry the file's stamp and section table: a module with
-    /// the file's name, or the base the agent stated.
+    /// A module with the file's name whose headers carry the file's stamp
+    /// (machine, bitness, link timestamp, image size, checksum, entry
+    /// point), or the base the agent stated whose stamp and section table
+    /// rows are the file's.
     Stamp,
     /// The base the agent stated, and what its headers and code show.
     Stated(Evidence),
-    /// The one module or executable region holding the file's code, and
-    /// what its headers and code show.
+    /// The one module or executable region holding the file's first page
+    /// of code, and what its headers and code show.
     Code(Evidence),
 }
 
 /// What an image found by less than matching headers shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
-    /// Its headers carry the file's stamp and section table; only its name
-    /// differs.
-    Renamed,
-    /// Its bitness, section table and link timestamp are the file's; its
-    /// entry point, checksum or image size are not.
+    /// Its headers carry the file's stamp and section table rows, though
+    /// the file's name did not find it.
+    Headers,
+    /// Its bitness, section table rows and link timestamp are the file's;
+    /// its entry point, checksum or image size are not.
     Fields,
-    /// Its bitness and section table are the file's; its link timestamp is
-    /// not.
+    /// Its bitness and section table rows are the file's; its link
+    /// timestamp is not.
     Timestamp,
-    /// Its bitness is the file's, its section table is not, and every page
-    /// of code compared is the file's.
-    Table,
-    /// It has no PE headers, and every page of code compared is the file's.
-    NoHeaders,
+    /// Its bitness is the file's, its section table is not, and the pages
+    /// of code compared are the file's.
+    Table {
+        /// Pages of code compared.
+        pages: usize,
+    },
+    /// It has no PE headers, and the pages of code compared are the file's.
+    NoHeaders {
+        /// Pages of code compared.
+        pages: usize,
+    },
 }
 
 impl Evidence {
     /// Says what the image shows, as a clause.
     #[must_use]
-    pub fn clause(self) -> &'static str {
+    pub fn clause(self) -> String {
         match self {
-            Evidence::Renamed => "its headers are the file's under another name",
-            Evidence::Fields => {
-                "its sections and link timestamp are the file's, other header fields are not"
+            Evidence::Headers => "its headers are the file's".to_owned(),
+            Evidence::Fields => "its section table rows and link timestamp are the file's, other header fields are not".to_owned(),
+            Evidence::Timestamp => {
+                "its section table rows are the file's, its link timestamp is not".to_owned()
             }
-            Evidence::Timestamp => "its sections are the file's, its link timestamp is not",
-            Evidence::Table => "its section table is not the file's, its pages of code are",
-            Evidence::NoHeaders => "it has no PE headers, its pages of code are the file's",
+            Evidence::Table { pages } => format!(
+                "its section table is not the file's, the {pages} pages of code compared are"
+            ),
+            Evidence::NoHeaders { pages } => format!(
+                "it has no PE headers, the {pages} pages of code compared are the file's"
+            ),
         }
     }
 }
 
 impl Match {
-    /// Says what the names a live answer uses rest on, when that is less
-    /// than matching headers.
+    /// Says what a mapping rests on, when that is less than matching
+    /// headers: the stated base or the code found, and what was compared.
+    ///
+    /// # Returns
+    ///
+    /// The phrase; `None` for [`Match::Stamp`].
+    #[must_use]
+    pub fn basis(self) -> Option<String> {
+        match self {
+            Match::Stamp => None,
+            Match::Stated(e) => {
+                let code = match e {
+                    Evidence::Headers | Evidence::Fields | Evidence::Timestamp => {
+                        "; no code was compared"
+                    }
+                    Evidence::Table { .. } | Evidence::NoHeaders { .. } => "",
+                };
+                Some(format!("the base stated at attach: {}{code}", e.clause()))
+            }
+            Match::Code(e) => {
+                let first = match e {
+                    Evidence::Headers | Evidence::Fields | Evidence::Timestamp => {
+                        "its first page of code is the file's, "
+                    }
+                    Evidence::Table { .. } | Evidence::NoHeaders { .. } => "",
+                };
+                Some(format!("code found in the process: {first}{}", e.clause()))
+            }
+        }
+    }
+
+    /// Says what the names a live answer uses rest on ([`Match::basis`]).
     ///
     /// # Returns
     ///
     /// The note, a `#` line; `None` for [`Match::Stamp`].
     #[must_use]
     pub fn caveat(self) -> Option<String> {
-        let (on, evidence) = match self {
-            Match::Stamp => return None,
-            Match::Stated(e) => ("the base stated at attach", e),
-            Match::Code(e) => ("code found in the process", e),
-        };
-        Some(format!("# names rest on {on}: {}\n", evidence.clause()))
+        self.basis().map(|b| format!("# names rest on {b}\n"))
     }
 }
 

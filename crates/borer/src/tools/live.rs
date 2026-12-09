@@ -1504,10 +1504,10 @@ mod tests {
         };
         load_flipped(&server, std::ffi::OsStr::new("renamed.exe"), 24 + 64);
         let by_code = attach(None);
-        let fields = "its sections and link timestamp are the file's, other header fields are not";
+        let fields = "its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not";
         assert!(
             by_code.contains(&format!(
-                "found as module {name} by its code: {fields} (checksum "
+                "found as module {name}, code found in the process: {fields} (checksum "
             )),
             "{by_code}"
         );

@@ -360,11 +360,15 @@ impl<'p> Code<'p> {
     /// * `mem` - The process.
     /// * `base` - The candidate image base.
     ///
+    /// # Returns
+    ///
+    /// The number of pages compared.
+    ///
     /// # Errors
     ///
     /// When the file has only one page to compare, or a page differs; the
     /// message says which.
-    fn check(&self, mem: &dyn Memory, base: u64) -> Result<(), String> {
+    fn check(&self, mem: &dyn Memory, base: u64) -> Result<usize, String> {
         if self.rest.is_empty() {
             return Err("the file has only one page of code to compare".to_owned());
         }
@@ -373,7 +377,7 @@ impl<'p> Code<'p> {
             .find(|p| !p.at(mem, base))
         {
             Some(p) => Err(format!("its code at RVA {:#x} is not the file's", p.rva)),
-            None => Ok(()),
+            None => Ok(self.rest.len().saturating_add(1)),
         }
     }
 
@@ -468,10 +472,10 @@ impl<'p> Code<'p> {
         let mut builds = Vec::new();
         for &b in bases.iter().filter(|b| self.first.at(mem, **b)) {
             match check_headers(mem, b, want, sections) {
-                Headers::Same => hits.push((b, Evidence::Renamed, String::new())),
+                Headers::Same => hits.push((b, Evidence::Headers, String::new())),
                 Headers::Prepared(d) => hits.push((b, Evidence::Fields, d)),
                 Headers::Gone => match self.check(mem, b) {
-                    Ok(()) => hits.push((b, Evidence::NoHeaders, String::new())),
+                    Ok(pages) => hits.push((b, Evidence::NoHeaders { pages }, String::new())),
                     Err(why) => builds.push(format!("{b:#x} (no PE headers, and {why})")),
                 },
                 Headers::Relinked(why) | Headers::Table(why) | Headers::Other(why) => {
@@ -510,8 +514,8 @@ impl<'p> Code<'p> {
                     *base,
                     *evidence,
                     format!(
-                        "found as {what} by its code: {}{}, the one of {among} holding it{others}{cut}",
-                        evidence.clause(),
+                        "found as {what}, {}{}, the one of {among} holding it{others}{cut}",
+                        Match::Code(*evidence).basis().unwrap_or_default(),
                         detail(differs)
                     ),
                 ))
@@ -672,9 +676,10 @@ impl Rebase {
                 .check(mem, base)
         };
         let with = |e: Evidence, differs: &str| {
+            let how = Match::Stated(e);
             (
-                Match::Stated(e),
-                format!("stated at attach: {}{}", e.clause(), detail(differs)),
+                how,
+                format!("{}{}", how.basis().unwrap_or_default(), detail(differs)),
             )
         };
         match check_headers(mem, base, want, sections) {
@@ -682,10 +687,10 @@ impl Rebase {
             Headers::Prepared(d) => Ok(with(Evidence::Fields, &d)),
             Headers::Relinked(d) => Ok(with(Evidence::Timestamp, &d)),
             Headers::Table(why) => code()
-                .map(|()| with(Evidence::Table, &why))
+                .map(|pages| with(Evidence::Table { pages }, &why))
                 .map_err(|e| format!("the image at {base:#x} is not the file: {why}, and {e}")),
             Headers::Gone => code()
-                .map(|()| with(Evidence::NoHeaders, ""))
+                .map(|pages| with(Evidence::NoHeaders { pages }, ""))
                 .map_err(|e| format!("{base:#x} has no PE headers, and {e}")),
             Headers::Other(why) => Err(format!("the image at {base:#x} is not the file: {why}")),
         }
@@ -723,12 +728,22 @@ impl Rebase {
                 .and_then(|b| PeStamp::of(&b));
             match found {
                 Some(stamp) if stamp == *want => return Ok(module.base),
-                Some(stamp) => differs.push(format!(
-                    "{} at {:#x} is another build ({})",
-                    module.name,
-                    module.base,
-                    stamp.differences(want)
-                )),
+                Some(stamp) => {
+                    let what = if stamp.timestamp == want.timestamp
+                        && stamp.magic == want.magic
+                        && stamp.machine == want.machine
+                    {
+                        "has other headers"
+                    } else {
+                        "is another build"
+                    };
+                    differs.push(format!(
+                        "{} at {:#x} {what} ({})",
+                        module.name,
+                        module.base,
+                        stamp.differences(want)
+                    ));
+                }
                 None => differs.push(format!(
                     "{} at {:#x} has no readable PE headers",
                     module.name, module.base
@@ -991,7 +1006,16 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "found as module title_copy.dll by its code: its sections and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 2 candidates holding it; by name, {BY_NAME}"
+                "found as module title_copy.dll, code found in the process: its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 2 candidates holding it; by name, {BY_NAME}"
+            )
+        );
+        let mut named = host(&[0x4000], true);
+        named.modules[1].name = "title.exe".to_owned();
+        let (_, why) = Rebase::of(&title(true), &named, None).unwrap();
+        assert_eq!(
+            why,
+            format!(
+                "found as module title.exe, code found in the process: its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 2 candidates holding it; by name, title.exe at 0x104000 has other headers ({PREPARED})"
             )
         );
         let (r, why) = Rebase::of(&title(true), &mem, Some(0x10_4000)).unwrap();
@@ -1002,7 +1026,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "stated at attach: its sections and link timestamp are the file's, other header fields are not ({PREPARED})"
+                "the base stated at attach: its section table rows and link timestamp are the file's, other header fields are not; no code was compared ({PREPARED})"
             )
         );
         assert_eq!(
@@ -1045,24 +1069,24 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "stated at attach: its sections are the file's, its link timestamp is not (timestamp 0x12cb, the file's 0x1234, {PREPARED})"
+                "the base stated at attach: its section table rows are the file's, its link timestamp is not; no code was compared (timestamp 0x12cb, the file's 0x1234, {PREPARED})"
             )
         );
         let mut tampered = host(&[0x4000], true);
         tampered.data[0x4086] = 0;
         let (r, why) = at(&tampered).unwrap();
-        assert_eq!(r.how, Match::Stated(Evidence::Table));
+        assert_eq!(r.how, Match::Stated(Evidence::Table { pages: 2 }));
         assert_eq!(
             why,
-            "stated at attach: its section table is not the file's, its pages of code are (it has 0 sections, the file 3)"
+            "the base stated at attach: its section table is not the file's, the 2 pages of code compared are (it has 0 sections, the file 3)"
         );
         let mut gone = host(&[0x4000], true);
         gone.data[0x4000..0x4400].fill(0);
         let (r, why) = at(&gone).unwrap();
-        assert_eq!(r.how, Match::Stated(Evidence::NoHeaders));
+        assert_eq!(r.how, Match::Stated(Evidence::NoHeaders { pages: 2 }));
         assert_eq!(
             why,
-            "stated at attach: it has no PE headers, its pages of code are the file's"
+            "the base stated at attach: it has no PE headers, the 2 pages of code compared are the file's"
         );
         gone.data[0x6010] ^= 0xff;
         assert_eq!(
@@ -1108,12 +1132,12 @@ mod tests {
         let (r, why) = Rebase::of(&title(true), &gone, None).unwrap();
         assert_eq!(
             (r.live_base, r.how),
-            (0x10_4000, Match::Code(Evidence::NoHeaders))
+            (0x10_4000, Match::Code(Evidence::NoHeaders { pages: 2 }))
         );
         assert_eq!(
             why,
             format!(
-                "found as module title_copy.dll by its code: it has no PE headers, its pages of code are the file's, the one of 2 candidates holding it; by name, {BY_NAME}"
+                "found as module title_copy.dll, code found in the process: it has no PE headers, the 2 pages of code compared are the file's, the one of 2 candidates holding it; by name, {BY_NAME}"
             )
         );
         assert_eq!(
@@ -1168,7 +1192,7 @@ mod tests {
         };
         let found = |what: &str, of: &str| {
             format!(
-                "found as {what} by its code: its sections and link timestamp are the file's, other header fields are not ({PREPARED}), the one of {of}; by name, {BY_NAME}"
+                "found as {what}, code found in the process: its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not ({PREPARED}), the one of {of}; by name, {BY_NAME}"
             )
         };
         let mut mem = host(&[0x4000], false);
@@ -1179,6 +1203,15 @@ mod tests {
             (0x10_4000, Match::Code(Evidence::Fields))
         );
         assert_eq!(why, found("an unlisted image", "3 candidates holding it"));
+        mem.data[0x4000..0x4400].copy_from_slice(&image(0x1010, 0x1111, &CODE)[..0x400]);
+        let (r, why) = Rebase::of(&title(true), &mem, None).unwrap();
+        assert_eq!(r.how, Match::Code(Evidence::Headers));
+        assert_eq!(
+            why,
+            format!(
+                "found as an unlisted image, code found in the process: its first page of code is the file's, its headers are the file's, the one of 3 candidates holding it; by name, {BY_NAME}"
+            )
+        );
         let mut listed = host(&[0x4000], true);
         listed.exec = vec![code(0x10_5000)];
         let (_, why) = Rebase::of(&title(true), &listed, None).unwrap();
@@ -1220,7 +1253,7 @@ mod tests {
         assert_eq!(
             why,
             format!(
-                "found as module title_copy.dll by its code: its sections and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 3 candidates holding it; 1 other(s) holding its first page are not the file by their headers; by name, {BY_NAME}"
+                "found as module title_copy.dll, code found in the process: its first page of code is the file's, its section table rows and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 3 candidates holding it; 1 other(s) holding its first page are not the file by their headers; by name, {BY_NAME}"
             )
         );
         let offsets = [0x4000, 0x8000, 0xc000, 0x1_0000, 0x1_4000];
