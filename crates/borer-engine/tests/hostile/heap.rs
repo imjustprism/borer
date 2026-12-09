@@ -8,34 +8,52 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use borer_engine::program::read_regular;
 
-/// Live heap bytes, kept by [`Counting`].
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-/// Highest [`LIVE`] since the last [`measured`] began.
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The live heap bytes [`Counting`] keeps for the whole process.
+static HEAP: Counter = Counter::new();
 /// One test at a time, since the counters are process-wide: every test in
 /// this binary holds it, or what it allocates on its own thread is charged
 /// to a load measured on another.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The system allocator with a live-bytes counter and a high-water mark.
+/// The system allocator, counting into [`HEAP`].
 struct Counting;
 
-/// Adds `n` live bytes and raises the peak.
-fn bump(n: usize) {
-    let now = LIVE.fetch_add(n, Ordering::Relaxed) + n;
-    PEAK.fetch_max(now, Ordering::Relaxed);
+/// Live heap bytes and their high-water mark.
+struct Counter {
+    /// Live bytes.
+    live: AtomicUsize,
+    /// Highest `live` since the peak was last reset.
+    peak: AtomicUsize,
 }
 
-/// Charges a `realloc` of a block from `old` to `new` bytes.
-///
-/// One that moved held both blocks at once, so it is charged the new block
-/// before the old one is let go; one in place only the difference.
-fn charge_realloc(moved: bool, old: usize, new: usize) {
-    bump(if moved { new } else { new.saturating_sub(old) });
-    LIVE.fetch_sub(
-        if moved { old } else { old.saturating_sub(new) },
-        Ordering::Relaxed,
-    );
+impl Counter {
+    /// Returns a counter at zero.
+    const fn new() -> Counter {
+        Counter {
+            live: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
+    /// Adds `n` live bytes and raises the peak.
+    fn bump(&self, n: usize) {
+        let now = self.live.fetch_add(n, Ordering::Relaxed) + n;
+        self.peak.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Lets `n` live bytes go.
+    fn free(&self, n: usize) {
+        self.live.fetch_sub(n, Ordering::Relaxed);
+    }
+
+    /// Charges a `realloc` of a block from `old` to `new` bytes.
+    ///
+    /// One that moved held both blocks at once, so it is charged the new
+    /// block before the old one is let go; one in place only the difference.
+    fn charge_realloc(&self, moved: bool, old: usize, new: usize) {
+        self.bump(if moved { new } else { new.saturating_sub(old) });
+        self.free(if moved { old } else { old.saturating_sub(new) });
+    }
 }
 
 #[expect(
@@ -48,7 +66,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller's `alloc` contract is passed on unchanged.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
-            bump(layout.size());
+            HEAP.bump(layout.size());
         }
         p
     }
@@ -57,7 +75,7 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: the caller's `alloc_zeroed` contract is passed on unchanged.
         let p = unsafe { System.alloc_zeroed(layout) };
         if !p.is_null() {
-            bump(layout.size());
+            HEAP.bump(layout.size());
         }
         p
     }
@@ -65,14 +83,14 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: `ptr` came from `System` through this allocator with `layout`.
         unsafe { System.dealloc(ptr, layout) };
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        HEAP.free(layout.size());
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: `ptr` came from `System` through this allocator with `layout`.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
-            charge_realloc(p != ptr, layout.size(), new_size);
+            HEAP.charge_realloc(p != ptr, layout.size(), new_size);
         }
         p
     }
@@ -91,10 +109,13 @@ static GLOBAL: Counting = Counting;
 ///
 /// The result and the extra bytes at the peak.
 pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let before = LIVE.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
+    let before = HEAP.live.load(Ordering::Relaxed);
+    HEAP.peak.store(before, Ordering::Relaxed);
     let out = f();
-    (out, PEAK.load(Ordering::Relaxed).saturating_sub(before))
+    (
+        out,
+        HEAP.peak.load(Ordering::Relaxed).saturating_sub(before),
+    )
 }
 
 /// Runs `f` and reports the heap it left held.
@@ -107,9 +128,12 @@ pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> (T, usize) {
 ///
 /// The result and the live bytes after `f` beyond those before.
 pub(crate) fn kept<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let before = LIVE.load(Ordering::Relaxed);
+    let before = HEAP.live.load(Ordering::Relaxed);
     let out = f();
-    (out, LIVE.load(Ordering::Relaxed).saturating_sub(before))
+    (
+        out,
+        HEAP.live.load(Ordering::Relaxed).saturating_sub(before),
+    )
 }
 
 /// Takes the serial lock, poisoned or not.
@@ -158,24 +182,23 @@ fn every_test_here_holds_the_serial_lock() {
 }
 
 /// A `realloc` from 1 `MiB` to 2 `MiB` peaks at both blocks when it moves
-/// and at the new one when it grows in place.
+/// and at the new one when it grows in place, and leaves the new block live.
 ///
 /// The counter charged every `realloc` as the new size minus the old, so a
-/// move that held both blocks read as 2 `MiB`.
+/// move that held both blocks read as 2 `MiB`. The test counts into a
+/// counter of its own: on the process-wide one, the harness freeing 48 bytes
+/// meanwhile read as a peak of 3,145,680.
 #[test]
 fn a_moving_realloc_is_charged_both_blocks_and_one_in_place_the_new() {
     let _serial = serial();
     let mib = 1 << 20;
     for (moved, peak) in [(true, 3 * mib), (false, 2 * mib)] {
-        let ((), extra) = measured(|| {
-            bump(mib);
-            charge_realloc(moved, mib, 2 * mib);
-            LIVE.fetch_sub(2 * mib, Ordering::Relaxed);
-        });
-        assert!(
-            (peak..peak + mib).contains(&extra),
-            "moved {moved}: peak {extra}, not {peak}"
-        );
+        let counter = Counter::new();
+        counter.bump(mib);
+        counter.charge_realloc(moved, mib, 2 * mib);
+        let read = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+        assert_eq!(read(&counter.peak), peak, "moved {moved}");
+        assert_eq!(read(&counter.live), 2 * mib, "moved {moved}");
     }
 }
 
