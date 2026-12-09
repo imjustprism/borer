@@ -14,7 +14,7 @@ pub(crate) use loosen::{raw_rows, section_count, section_table};
 
 use super::{Symbol, SymbolKind, caught};
 use crate::headers::{ExportsUnread, ImportName, ImportOrigins, OrdinalName, TableAllowance};
-use crate::num::{from_usize, saturating_usize, u16_le, u32_le, word_le};
+use crate::num::{from_usize, u16_le, u32_le, word_le};
 
 /// Most descriptors and entries an import or delay-load table may name
 /// before it is refused.
@@ -209,20 +209,23 @@ pub(crate) fn rva_to_va(image_base: u64, rva: u32) -> Option<u64> {
 /// Splits a PE base relocation table into its blocks: each block's page
 /// RVA and its two-byte entries.
 ///
-/// The walk ends at a block whose stated size is under its 8-byte header
-/// or would carry the offset past the address space; a block the table
-/// ends inside keeps the entries the table holds.
+/// The walk ends at a block whose stated size is under its 8-byte header;
+/// a block the table ends inside keeps the entries the table holds and
+/// ends the walk. Offsets are 64-bit, so a 32-bit host reads the same
+/// blocks as a 64-bit one.
 ///
 /// # Arguments
 ///
 /// * `table` - The table's bytes.
 pub(super) fn base_reloc_blocks(table: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
-    let mut at = 0usize;
+    let mut at = 0u64;
     std::iter::from_fn(move || {
-        let page = u32_le(table, at)?;
-        let block = saturating_usize(u64::from(u32_le(table, at.checked_add(4)?)?));
-        let next = at.checked_add(block).filter(|_| block >= 8)?;
-        let entries = table.get(at.checked_add(8)?..next.min(table.len()))?;
+        let start = usize::try_from(at).ok()?;
+        let page = u32_le(table, start)?;
+        let block = u32_le(table, start.checked_add(4)?)?;
+        let next = at.checked_add(u64::from(block)).filter(|_| block >= 8)?;
+        let end = usize::try_from(next).map_or(table.len(), |n| n.min(table.len()));
+        let entries = table.get(start.checked_add(8)?..end)?;
         at = next;
         Some((page, entries))
     })

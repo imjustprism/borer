@@ -16,9 +16,9 @@
 //! not per walker thread, not by a section's stated memory size, and not
 //! once per section that maps the same file bytes. A base relocation table
 //! of more than a million entries is read to its last word, a block whose
-//! stated size runs past the address space ends the table there, and a
-//! table of millions of distinct words costs discovery no more than one
-//! word of heap per word of file it names.
+//! stated size runs past the table keeps what the table holds on any host,
+//! and a table of millions of distinct words costs discovery less than four
+//! bytes of heap per byte of file.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -533,14 +533,16 @@ fn a_base_relocation_table_past_a_million_words_is_read_whole() {
     );
 }
 
-/// A base relocation block whose stated size would wrap a 32-bit `usize`
-/// ends the table and keeps the words of the blocks before it.
+/// A base relocation block whose stated size runs four gigabytes past the
+/// table keeps the entries the table holds and ends the walk, on a 32-bit
+/// host as on a 64-bit one.
 ///
-/// The reader added the size to its offset unchecked: on a 32-bit build
-/// (wasm) `12 + 0xffff_fffc` wrapped to 8 and the slice from 20 to 8
-/// panicked.
+/// The reader added the size to a `usize` offset: a 32-bit build (wasm)
+/// wrapped `12 + 0xffff_fffc` to 8 and panicked, and with the sum checked
+/// it dropped the block a 64-bit build kept, so the words named depended
+/// on the host.
 #[test]
-fn a_base_relocation_block_past_the_address_space_ends_the_table() {
+fn a_base_relocation_block_past_the_table_keeps_its_entries_on_any_host() {
     let _serial = serial();
     const RELOC: u32 = 0x2000;
     let mut reloc = vec![0u8; 0x40];
