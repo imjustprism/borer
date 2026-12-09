@@ -1313,4 +1313,53 @@ mod tests {
         let code = Code::of(&program).unwrap();
         assert_eq!((code.first.rva, code.rest.len()), (0x1000, 15));
     }
+
+    /// A section table past the first page of headers is read whole, so 90
+    /// sections after `e_lfanew = 0x200` match as a stamp.
+    #[test]
+    fn a_table_past_the_first_page_is_read_whole() {
+        let headers = many(0x200, 90);
+        assert!(headers.len() > 0x1000);
+        let (r, _) = stated_headers(headers.clone(), headers).unwrap();
+        assert_eq!(r.how, Match::Stamp);
+    }
+
+    /// A section table whose second page does not read is cut short, and
+    /// says so.
+    #[test]
+    fn a_table_that_does_not_read_whole_is_cut_short() {
+        let headers = many(0x200, 90);
+        assert_eq!(
+            stated_headers(headers.clone(), headers[..0x1000].to_vec()).unwrap_err(),
+            "the image at 0x100000 is not the file: its section table is cut short after 83 of 90 rows, and the file has no page of code to compare"
+        );
+    }
+
+    /// A section table past `HEADERS_MAX` bytes of headers is not read.
+    #[test]
+    fn a_table_past_the_header_limit_is_refused() {
+        let headers = many(0x80, 1700);
+        assert_eq!(
+            stated_headers(headers.clone(), headers).unwrap_err(),
+            "the image at 0x100000 is not the file: its section table runs past the 0x10000 bytes of headers read, and the file has no page of code to compare"
+        );
+    }
+
+    /// A first section of code longer than a page is compared by its last
+    /// page too.
+    #[test]
+    fn a_long_first_section_adds_its_last_page() {
+        use crate::program::{Arch, Section};
+        let bytes: Vec<u8> = (0..0x1100)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let text = Section::mapped(".text", 0x1000, 0, 0x1100, false, true);
+        let program = Program::raw(bytes, Arch::X86_64, 0, None, vec![text]);
+        let code = Code::of(&program).unwrap();
+        let pages: Vec<(u64, usize)> = std::iter::once(&code.first)
+            .chain(&code.rest)
+            .map(|p| (p.rva, p.bytes.len()))
+            .collect();
+        assert_eq!(pages, vec![(0x1000, 0x1000), (0x2000, 0x100)]);
+    }
 }
