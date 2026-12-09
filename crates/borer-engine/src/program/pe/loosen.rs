@@ -721,7 +721,8 @@ fn strict_errors(
 /// Reads again the tables borer uses that the parser read through rows
 /// [`give_back`] changed.
 ///
-/// They are the load configuration and the exception table; the debug
+/// They are the load configuration and an ARM64 image's exception table,
+/// the one borer reads of the parser's ([`arm64_pdata`]); the debug
 /// directory is read from the file's own bytes once they are back
 /// ([`Late`]). Each is read as the parse read it, at the same bounded cost; one that
 /// fails to read now is dropped, as a permissive parse drops it.
@@ -750,14 +751,14 @@ fn reread<'b>(
             .ok()?
             .ok()
     });
-    let parse = match pe.header.coff_header.machine {
-        header::COFF_MACHINE_X86_64 => ExceptionData::parse_with_opts,
-        header::COFF_MACHINE_ARM64 => ExceptionData::parse_arm64_with_opts,
-        _ => return,
-    };
-    pe.exception_data = dirs
-        .get_exception_table()
-        .and_then(|&d| caught(|| parse(bytes, d, rows, align, opts)).ok()?.ok());
+    if pe.header.coff_header.machine != header::COFF_MACHINE_ARM64 {
+        return;
+    }
+    pe.exception_data = dirs.get_exception_table().and_then(|&d| {
+        caught(|| ExceptionData::parse_arm64_with_opts(bytes, d, rows, align, opts))
+            .ok()?
+            .ok()
+    });
 }
 
 /// Sets the byte `at` bytes into the section table row `row` was parsed from.

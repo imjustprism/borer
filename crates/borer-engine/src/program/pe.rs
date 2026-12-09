@@ -1027,8 +1027,9 @@ impl Tls {
 /// directory last ([`read_tls`]). The import, export and delay-load tables of
 /// a DLL, read in that order, the exports before the delay-load imports as
 /// every module that imports from it reads them, and the import, delay-load
-/// and export tables of an executable, its exports last as no loader reads
-/// them, share one allowance of symbols ([`SYMBOL_BYTES`]), and
+/// and export tables of any other image, its exports last (an executable's
+/// are imported by no module, and a driver exports without the DLL flag),
+/// share one allowance of symbols ([`SYMBOL_BYTES`]), and
 /// each is refused whole past what it leaves, a table the ones before it
 /// starved saying so; the TLS callbacks take what is left and
 /// [`TLS_FLOOR`] more.
@@ -1093,7 +1094,7 @@ pub(super) fn pe_symbols(
         &mut tables,
         &mut damage,
     );
-    let dll = pe.header.coff_header.characteristics & IMAGE_FILE_DLL != 0;
+    let dll = pe.is_lib;
     if dll {
         let room = left(symbols, &tables);
         tables.refused_exports =
@@ -1128,9 +1129,6 @@ pub(super) fn pe_symbols(
     );
     tables
 }
-
-/// `IMAGE_FILE_DLL`: the image is a DLL, whose exports other modules import.
-const IMAGE_FILE_DLL: u16 = 0x2000;
 
 /// Reads a PE's delay-load table into `symbols` and its slots into
 /// `tables` ([`read_imports`]), noting a refusal.
