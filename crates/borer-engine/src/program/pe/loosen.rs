@@ -31,7 +31,17 @@ use super::*;
 /// What was changed, and a note for each damaged header field.
 pub(in crate::program) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>) {
     let entries = disarm(bytes);
-    let (writes, notes) = loosening(bytes, copies(&entries));
+    let mut copy = copies(&entries);
+    let (mut writes, mut notes) = loosening(bytes, copy);
+    if !copy
+        && mapped_below(
+            bytes,
+            writes.iter().map(|&(at, _)| at.saturating_add(4)).max(),
+        )
+    {
+        copy = true;
+        (writes, notes) = loosening(bytes, copy);
+    }
     let mut patches = Vec::with_capacity(writes.len());
     patches.extend(writes.iter().filter_map(|&(at, _)| {
         let saved = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
@@ -47,7 +57,31 @@ pub(in crate::program) fn loosen_pe(bytes: &mut [u8]) -> (Loosened, Vec<String>)
             slot.fill(0);
         }
     }
-    (Loosened { patches, entries }, notes)
+    (
+        Loosened {
+            patches,
+            entries,
+            copy,
+        },
+        notes,
+    )
+}
+
+/// Tells whether a section with file bytes maps any byte below `end`, so a
+/// reader of it may land on a patch there ([`Loosened::original`]).
+///
+/// Every patch lies in the headers, which a linker puts before every
+/// section's bytes; a row maps from its `PointerToRawData` rounded down to a
+/// [`SECTOR`] ([`entangled`]).
+///
+/// # Arguments
+///
+/// * `bytes` - The whole file, as the file states it.
+/// * `end` - The file offset just past the last patch, `None` for none.
+fn mapped_below(bytes: &[u8], end: Option<usize>) -> bool {
+    end.is_some_and(|end| {
+        raw_rows(bytes).any(|r| r.raw > 0 && u64::from(r.off) & !(SECTOR - 1) < from_usize(end))
+    })
 }
 
 /// Returns the four-byte writes [`loosen_pe`] makes, decided on the file as
@@ -200,6 +234,8 @@ pub(in crate::program) struct Loosened {
     /// One per slot of [`HIDDEN`], in its order; `None` for a slot whose
     /// entry the file leaves zero or does not reach.
     entries: [Option<Entry>; HIDDEN.len()],
+    /// Whether the readers take a copy of the file ([`Loosened::original`]).
+    pub(super) copy: bool,
 }
 
 impl Loosened {
@@ -257,20 +293,21 @@ impl Loosened {
 
     /// Returns the file as it was before [`loosen_pe`] changed it.
     ///
-    /// borer's own table readers ([`pe_symbols`]) read it while the parse
-    /// still holds the changed bytes.
+    /// borer's own table readers ([`pe_symbols`], [`x64_pdata`],
+    /// [`arm64_pdata`], the load configuration [`give_back`] reads) read it
+    /// while the parse still holds the changed bytes.
     ///
-    /// Only an entry hidden although it overlaps the headers it describes
-    /// ([`Entry::tangle`]) lies in bytes a section maps or the section
-    /// table, where those readers can land; then the file is copied once and given its own
-    /// bytes back. Otherwise every byte they read is the file's own, and
-    /// `bytes` is borrowed.
+    /// When an entry hidden although it overlaps the headers it describes
+    /// ([`Entry::tangle`]) or a patch lies where those readers can land
+    /// ([`mapped_below`]), the file is copied and given its own bytes back.
+    /// Else no changed byte lies in a section's bytes, and `bytes` is
+    /// borrowed.
     ///
     /// # Arguments
     ///
     /// * `bytes` - The whole file, as the parse holds it.
-    pub(super) fn original<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-        if !copies(&self.entries) {
+    pub(in crate::program) fn original<'a>(&self, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+        if !self.copy {
             return Cow::Borrowed(bytes);
         }
         let mut own = bytes.to_vec();
@@ -657,8 +694,10 @@ pub(in crate::program) fn give_back<'b>(
             ));
         }
     }
+    if rows || l.copy {
+        reread(pe, &l.original(bytes), &opts);
+    }
     if rows {
-        reread(pe, bytes, &opts);
         let after = strict_errors(pe, bytes, &strict, tls);
         let named = before.iter().flatten().any(|b| b == &*why);
         if named && after.iter().all(Option::is_none) {
@@ -761,26 +800,22 @@ fn strict_errors(
     ]
 }
 
-/// Reads again the tables borer uses that the parser read through rows
-/// [`give_back`] changed.
+/// Reads again the load configuration, the one table borer uses of the
+/// parser's, through the rows [`give_back`] changed from the file's own
+/// bytes.
 ///
-/// They are the load configuration and an ARM64 image's exception table,
-/// the one borer reads of the parser's ([`arm64_pdata`]); the debug
-/// directory is read from the file's own bytes once they are back
-/// ([`Late`]). Each is read as the parse read it, at the same bounded cost; one that
-/// fails to read now is dropped, as a permissive parse drops it.
+/// The exception table is read by [`x64_pdata`] and [`arm64_pdata`], the
+/// debug directory once the file's bytes are back ([`Late`]). It is read
+/// as the parse read it, at the same bounded cost; one that fails to read
+/// now is dropped, as a permissive parse drops it.
 ///
 /// # Arguments
 ///
 /// * `pe` - The parsed image, its rows given back.
-/// * `bytes` - The file goblin parsed.
+/// * `bytes` - The file as it was before [`loosen_pe`] changed it.
 /// * `opts` - The options of the parse that succeeded.
-fn reread<'b>(
-    pe: &mut goblin::pe::PE<'b>,
-    bytes: &'b [u8],
-    opts: &goblin::pe::options::ParseOptions,
-) {
-    use goblin::pe::{exception::ExceptionData, header, load_config::LoadConfigData};
+fn reread(pe: &mut goblin::pe::PE<'_>, bytes: &[u8], opts: &goblin::pe::options::ParseOptions) {
+    use goblin::pe::load_config::LoadConfigData;
     let Some(o) = pe.header.optional_header else {
         return;
     };
@@ -791,14 +826,6 @@ fn reread<'b>(
     );
     pe.load_config_data = dirs.get_load_config_table().and_then(|&d| {
         caught(|| LoadConfigData::parse_with_opts(bytes, d, rows, align, opts, pe.is_64))
-            .ok()?
-            .ok()
-    });
-    if pe.header.coff_header.machine != header::COFF_MACHINE_ARM64 {
-        return;
-    }
-    pe.exception_data = dirs.get_exception_table().and_then(|&d| {
-        caught(|| ExceptionData::parse_arm64_with_opts(bytes, d, rows, align, opts))
             .ok()?
             .ok()
     });

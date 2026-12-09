@@ -1241,18 +1241,18 @@ impl Program {
                     flat_fallback = true;
                 }
 
-                let tables = pe_symbols(pe, &bytes, &loosened, &sections, &mut names, &mut symbols);
+                let own = loosened.original(&bytes);
+                let tables = pe_symbols(pe, &own, &loosened, &sections, &mut names, &mut symbols);
                 if arch == Arch::X86_64 {
                     let (found, registered, chunks) =
-                        caught(|| x64_pdata(pe, &bytes, image_base, &sections)).unwrap_or_default();
+                        caught(|| x64_pdata(pe, &own, image_base, &sections)).unwrap_or_default();
                     function_ranges.extend(found);
                     exception_handlers = registered;
                     chained_chunks = chunks;
                 }
                 if arch == Arch::Arm64 {
                     let (found, fragments) =
-                        caught(|| arm64_pdata(pe, &bytes, image_base, &sections))
-                            .unwrap_or_default();
+                        caught(|| arm64_pdata(pe, &own, image_base, &sections)).unwrap_or_default();
                     function_ranges.extend(found);
                     chained_chunks = fragments;
                 }

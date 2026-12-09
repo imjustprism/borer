@@ -6,8 +6,6 @@
 
 mod loosen;
 
-use std::borrow::Cow;
-
 #[cfg(test)]
 pub(super) use loosen::Patch;
 use loosen::Tangle;
@@ -1044,7 +1042,8 @@ impl Tls {
 /// # Arguments
 ///
 /// * `pe` - The parsed PE image.
-/// * `bytes` - The file goblin parsed.
+/// * `bytes` - The file as it was before [`loosen_pe`] changed it
+///   ([`Loosened::original`]).
 /// * `hidden` - What [`loosen_pe`] changed.
 /// * `sections` - borer's sections of the image, in declaration order.
 /// * `names` - Per-load name budget.
@@ -1061,14 +1060,8 @@ pub(super) fn pe_symbols(
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
 ) -> PeTables {
-    let original = hidden.original(bytes);
-    let bytes = &*original;
     let layout = Layout::new(pe, bytes, pe.image_base, sections);
-    let copied = if matches!(original, Cow::Owned(_)) {
-        bytes.len()
-    } else {
-        0
-    };
+    let copied = if hidden.copy { bytes.len() } else { 0 };
     let rows = pe.sections.len().saturating_mul(ROW_HEAP);
     let first = symbols.len();
     let whole = TableAllowance {
@@ -1537,7 +1530,8 @@ pub(super) type Extents = Vec<(u64, u64)>;
 /// # Arguments
 ///
 /// * `pe` - The parsed image; no exception directory states nothing.
-/// * `bytes` - The file goblin parsed.
+/// * `bytes` - The file as it was before [`loosen_pe`] changed it
+///   ([`Loosened::original`]).
 /// * `base` - The image base the addresses are relative to.
 /// * `sections` - borer's sections of the image, in declaration order.
 ///
@@ -1558,7 +1552,21 @@ pub(super) fn arm64_pdata(
     };
     let mut functions = Vec::new();
     let mut fragments = Vec::new();
-    let Some(ex) = &pe.exception_data else {
+    let Some(o) = pe.header.optional_header else {
+        return (functions, fragments);
+    };
+    let (dirs, align) = (&o.data_directories, o.windows_fields.file_alignment);
+    let permissive = crate::program::file::pe_options()
+        .with_parse_mode(goblin::pe::options::ParseMode::Permissive);
+    let Some(Ok(ex)) = dirs.get_exception_table().map(|&d| {
+        goblin::pe::exception::ExceptionData::parse_arm64_with_opts(
+            bytes,
+            d,
+            &pe.sections,
+            align,
+            &permissive,
+        )
+    }) else {
         return (functions, fragments);
     };
     let layout = Layout::new(pe, bytes, base, sections);
@@ -1603,7 +1611,8 @@ pub(super) fn arm64_pdata(
 /// # Arguments
 ///
 /// * `pe` - The parsed image; no exception directory states nothing.
-/// * `bytes` - The file goblin parsed.
+/// * `bytes` - The file as it was before [`loosen_pe`] changed it
+///   ([`Loosened::original`]).
 /// * `base` - The image base the addresses are relative to.
 /// * `sections` - borer's sections of the image, in declaration order.
 ///

@@ -4,7 +4,7 @@ use borer_engine::headers::ExportsUnread;
 use borer_engine::program::SymbolKind;
 
 use super::tables::{RDATA, exports_then_delay, of_kind, shared, within_the_heap_bar};
-use super::{DATA, IMPORT_DIR, PE_AT, Sec, descriptor, load, pe32, put16, put32, serial};
+use super::{DATA, IMPORT_DIR, PE_AT, Sec, descriptor, load, pe, pe32, put16, put32, serial};
 
 /// The delay-load directory's slot.
 const DELAY_DIR: usize = 13;
@@ -301,6 +301,40 @@ fn an_export_table_one_past_what_is_left_is_refused() {
         shared(281, 5)
     );
     assert!(summary.contains(&note), "{summary}");
+}
+
+/// An x64 exception entry read through a section over the headers, at
+/// the section count the parse read cut, reads the count the file states.
+///
+/// Of 65,535 rows, row 0 maps the headers' first 512 bytes at `0x1000`, and
+/// the exception directory's one entry sits at the file header's machine
+/// word: it begins at `0x8664` and the file's count `0xFFFF`, and ends at
+/// the time stamp, `0xFFFF_FFFF`. It began at the cut count, `0xABAD`, as
+/// the readers took the patched file.
+#[test]
+fn a_reader_over_the_cut_row_count_reads_the_files_count() {
+    let _serial = serial();
+    let secs: Vec<Sec> = (0..65_535)
+        .map(|k| Sec {
+            name: ".d",
+            rva: 0x1000 + 0x2000 * k,
+            data: Vec::new(),
+            vsize: 0x1000,
+            raw_size: Some(0),
+            chars: DATA,
+        })
+        .collect();
+    let entry = 0x1000 + u32::try_from(PE_AT + 4).expect("fits");
+    let mut b = pe(&secs, &[(3, entry, 12)]);
+    let row = PE_AT + 24 + 240;
+    put32(&mut b, row + 16, 0x200);
+    put32(&mut b, row + 20, 0);
+    put32(&mut b, PE_AT + 8, 0xFFFF_FFFF);
+    let p = within_the_heap_bar(b);
+    assert_eq!(
+        p.function_ranges,
+        [(0x1_4000_0000 + 0xFFFF_8664, 0x1_4000_0000 + 0xFFFF_FFFF)]
+    );
 }
 
 /// Returns a PE32 of 2,622,213 bytes and 65,535 section rows each named
