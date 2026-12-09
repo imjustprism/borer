@@ -1222,3 +1222,29 @@ fn a_subnormal_a_mask_or_a_blend_reads_keeps_its_slot_a_float() {
     let text = decompiled(&program64(&blend), 0x1_4000_1000);
     assert!(text.contains("\ndouble local_10;\n"), "{text}");
 }
+
+/// A subnormal each other float operation reads keeps its slot a float.
+///
+/// After the call of [`escaped_slot`] and `movsd xmm0,[rsp+0x20]`, a
+/// compare, a compare mask, a square root, a fused multiply-add and a
+/// conversion each read the copy as a double: each shows the slot holds
+/// one.
+#[test]
+fn a_subnormal_each_float_operation_reads_keeps_its_slot_a_float() {
+    let cases: &[(&str, &[u8])] = &[
+        ("comisd", &[0x66, 0x0f, 0x2f, 0xc4, 0x0f, 0x97, 0xc0]), // ASM: comisd xmm0,xmm4; seta al
+        ("cmpsd", &[0xf2, 0x0f, 0xc2, 0xc4, 0x01]),              // ASM: cmpltsd xmm0,xmm4
+        ("sqrtsd", &[0xf2, 0x0f, 0x51, 0xc0]),                   // ASM: sqrtsd xmm0,xmm0
+        ("vfmadd213sd", &[0xc4, 0xe2, 0xf9, 0xa9, 0xc4]),        // ASM: vfmadd213sd xmm0,xmm0,xmm4
+        ("cvttsd2si", &[0xf2, 0x0f, 0x2c, 0xc0]),                // ASM: cvttsd2si eax,xmm0
+    ];
+    let failed: Vec<String> = cases
+        .iter()
+        .filter_map(|(name, op)| {
+            let after = [&[0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20], *op].concat(); // ASM: movsd xmm0,[rsp+0x20]
+            let text = decompiled(&program64(&escaped_slot(&[], &after)), 0x1_4000_1000);
+            (!text.contains("\ndouble local_10;\n")).then(|| format!("{name}:\n{text}"))
+        })
+        .collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
