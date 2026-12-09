@@ -592,7 +592,7 @@ const WALK_MAX: u64 = 1 << 26;
 /// # Returns
 ///
 /// `None` when the file has no PE signature or ends inside the COFF header.
-pub(in crate::program) fn section_table(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn section_table(bytes: &[u8]) -> Option<usize> {
     let sig = pe_signature(bytes)?;
     let optional = usize::from(u16_le(bytes, sig.checked_add(20)?)?);
     sig.checked_add(24)?.checked_add(optional)

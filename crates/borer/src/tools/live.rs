@@ -229,7 +229,7 @@ impl LiveSession {
             r.static_base,
             r.static_end - r.static_base
         );
-        out.push_str(r.how.caveat().unwrap_or_default());
+        out.push_str(&r.how.caveat().unwrap_or_default());
         self.tls_block = p.headers.tls_index.and_then(|index| {
             let tid = self.process.threads().ok()?.into_iter().next()?;
             let teb = self.process.teb_of(tid).ok()?;
@@ -353,7 +353,7 @@ impl BorerServer {
                     if !out.is_empty() && !out.ends_with('\n') {
                         out.push('\n');
                     }
-                    out.push_str(c);
+                    out.push_str(&c);
                 }
                 out
             })
@@ -1475,15 +1475,16 @@ mod tests {
     }
 
     /// A renamed copy of the running binary with another checksum maps by
-    /// its first page of code, and the binary itself at a stated module.
+    /// its code, and the binary itself at a stated module as by its stamp.
     ///
     /// The code compare holds though ASLR relocated the module. Every live
-    /// answer over a stated base then says the names rest on it.
+    /// answer over the copy says what its names rest on; one over the
+    /// stated module, whose headers match, needs no such line.
     ///
     /// # Panics
     ///
-    /// When the copy is not mapped by its code, the stated module is not
-    /// taken, or an answer leaves the caveat out.
+    /// When the copy is not mapped by its code, an answer over it leaves the
+    /// caveat out, or the stated module is not taken as matching.
     #[cfg(windows)]
     #[test]
     fn a_changed_copy_maps_by_its_code_and_the_image_at_a_stated_module() {
@@ -1509,21 +1510,22 @@ mod tests {
         };
         load_flipped(&server, std::ffi::OsStr::new("renamed.exe"), 24 + 64);
         let by_code = attach(None);
+        let fields = "its sections and link timestamp are the file's, other header fields are not";
         assert!(
             by_code.contains(&format!(
-                "found as module {name} by its first page of code, the one of "
+                "found as module {name} by its code: {fields} (checksum "
             )),
             "{by_code}"
         );
+        let caveat = format!("# names rest on code found in the process: {fields}\n");
+        assert!(read_entry(&server).1.ends_with(&caveat));
         load_into(&server, &exe);
         let stated = attach(Some(&name));
-        let caveat = "# names rest on the image base stated at attach, not on matching headers\n";
         assert!(
             stated.contains(", its headers match the file: static"),
             "{stated}"
         );
-        assert!(stated.contains(caveat), "{stated}");
-        assert!(read_entry(&server).1.ends_with(caveat));
+        assert!(!read_entry(&server).1.contains("# names rest on"));
         server.live_detach().expect("detach");
     }
 

@@ -1,14 +1,14 @@
 //! Finding the analysed image in a process.
 //!
 //! The image is the module with the file's name whose headers carry the
-//! file's stamp; failing that, a base the agent stated whose section table
-//! is the file's, or the one module or executable region holding the
-//! file's first page of code ([`Rebase::of`]).
+//! file's stamp; failing that, a base the agent stated whose headers or code
+//! are the file's, or the one module or executable region holding the
+//! file's code ([`Rebase::of`]).
 
-use super::{Match, Memory, Module, PAGE, Rebase};
-use crate::num::{u16_le, u32_le};
+use super::{Evidence, Match, Memory, Module, PAGE, Rebase};
+use crate::num::{from_usize, u16_le, u32_le};
 use crate::program::Program;
-use crate::program::pe::{pe_signature, raw_rows, section_count};
+use crate::program::pe::{pe_signature, raw_rows, section_count, section_table};
 
 /// The header fields that tell one build of a PE image from another.
 ///
@@ -98,34 +98,40 @@ impl PeStamp {
 /// Most candidate bases the search for the image by its code reads.
 const CANDIDATES_MAX: usize = 512;
 
-/// Fewest bytes of code the search for the image by its code compares.
+/// Fewest bytes of a page of code, past those relocations rewrite, a
+/// compare takes.
 const CODE_MIN: usize = 0x100;
 
-/// Most sections a section table is read for, as the Windows loader
-/// allows.
+/// Most sections a section table may state, as the Windows loader allows.
 const SECTIONS_MAX: usize = 96;
 
+/// Most header bytes read for a section table that runs past the first
+/// page.
+const HEADERS_MAX: usize = 0x1_0000;
+
 /// What the headers at a candidate base say about it.
-///
-/// A loader that maps a prepared copy clears its entry point, checksum and
-/// imports but keeps its link timestamp; a relinked build changes the
-/// timestamp and may keep its first page of code, so only a stated base
-/// takes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Headers {
-    /// No PE headers read there: cleared, unmapped or never written.
+    /// Nothing at the base reads as PE headers.
     Gone,
-    /// Its bitness, section table and link timestamp are the file's; the
-    /// stamp fields that differ, comma separated, empty when none do.
-    Agree(String),
-    /// Its bitness and section table are the file's, its link timestamp is
-    /// not; the stamp fields that differ.
+    /// PE headers of another bitness or machine; what differs.
+    Other(String),
+    /// The file's bitness, not its section table; what differs.
+    Table(String),
+    /// The file's stamp and section table.
+    Same,
+    /// The file's bitness, section table and link timestamp; the stamp
+    /// fields that differ, as a loader that prepared a copy leaves them.
+    Prepared(String),
+    /// The file's bitness and section table, another link timestamp; the
+    /// stamp fields that differ.
     Relinked(String),
-    /// Its headers are another image's; what differs.
-    Differ(String),
 }
 
 /// Reads the headers at a process base and checks them against the file's.
+///
+/// A section table that runs past the first page is read whole, up to
+/// [`HEADERS_MAX`] bytes.
 ///
 /// # Arguments
 ///
@@ -134,17 +140,29 @@ enum Headers {
 /// * `want` - The file's stamp.
 /// * `sections` - The file's section table ([`layout`]).
 fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, u32)]) -> Headers {
-    let Some(head) = mem.read(base, HEADER_READ) else {
+    let Some(mut head) = mem.read(base, HEADER_READ) else {
         return Headers::Gone;
     };
-    let (Some(stamp), Some(found)) = (PeStamp::of(&head), layout(&head)) else {
+    let Some(stamp) = PeStamp::of(&head) else {
         return Headers::Gone;
     };
     if stamp.magic != want.magic || stamp.machine != want.machine {
-        return Headers::Differ(stamp.differences(want));
+        return Headers::Other(stamp.differences(want));
     }
+    let need = section_count(&head)
+        .zip(section_table(&head))
+        .and_then(|(n, at)| n.min(SECTIONS_MAX).checked_mul(40)?.checked_add(at));
+    if let Some(need) = need.filter(|n| *n > head.len() && *n <= HEADERS_MAX)
+        && let Some(more) = mem.read(base, need)
+    {
+        head = more;
+    }
+    let found = match layout(&head) {
+        Ok(found) => found,
+        Err(why) => return Headers::Table(why),
+    };
     if found.len() != sections.len() {
-        return Headers::Differ(format!(
+        return Headers::Table(format!(
             "it has {} sections, the file {}",
             found.len(),
             sections.len()
@@ -152,10 +170,11 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
     }
     let differs = found.iter().zip(sections).position(|(a, b)| a != b);
     match differs.and_then(|i| Some((i, found.get(i)?, sections.get(i)?))) {
-        Some((i, (rva, size), (want_rva, want_size))) => Headers::Differ(format!(
+        Some((i, (rva, size), (want_rva, want_size))) => Headers::Table(format!(
             "its section {i} is {size:#x} bytes at RVA {rva:#x}, the file's {want_size:#x} at {want_rva:#x}"
         )),
-        None if stamp.timestamp == want.timestamp => Headers::Agree(stamp.differences(want)),
+        None if stamp == *want => Headers::Same,
+        None if stamp.timestamp == want.timestamp => Headers::Prepared(stamp.differences(want)),
         None => Headers::Relinked(stamp.differences(want)),
     }
 }
@@ -166,22 +185,30 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
 ///
 /// * `bytes` - The image from its first byte.
 ///
-/// # Returns
+/// # Errors
 ///
-/// The sections in table order, at most [`SECTIONS_MAX`]; `None` when
-/// the bytes do not start with PE headers or cut the table short.
-fn layout(bytes: &[u8]) -> Option<Vec<(u32, u32)>> {
-    let count = section_count(bytes)?.min(SECTIONS_MAX);
-    let rows: Vec<(u32, u32)> = raw_rows(bytes)
-        .take(count)
-        .map(|r| (r.rva, r.vsize))
-        .collect();
-    (rows.len() == count).then_some(rows)
+/// When the bytes are not PE headers, state more than [`SECTIONS_MAX`]
+/// sections, or end inside the table; the message says which.
+fn layout(bytes: &[u8]) -> Result<Vec<(u32, u32)>, String> {
+    let count = section_count(bytes).ok_or_else(|| "it has no PE headers".to_owned())?;
+    if count > SECTIONS_MAX {
+        return Err(format!(
+            "it states {count} sections, more than the loader's {SECTIONS_MAX}"
+        ));
+    }
+    let rows: Vec<(u32, u32)> = raw_rows(bytes).map(|r| (r.rva, r.vsize)).collect();
+    if rows.len() < count {
+        return Err(format!(
+            "its section table is cut short after {} of {count} rows",
+            rows.len()
+        ));
+    }
+    Ok(rows)
 }
 
-/// The file's first page of code as a loader maps it.
+/// A page of the file's code as a loader maps it.
 #[derive(Debug)]
-struct CodePage<'p> {
+struct Page<'p> {
     /// Where it sits from the image's base.
     rva: u64,
     /// Its bytes in the file.
@@ -191,45 +218,50 @@ struct CodePage<'p> {
     fixed: Vec<bool>,
 }
 
-impl<'p> CodePage<'p> {
-    /// Takes the first page of the file's first executable section that
-    /// the file backs.
+impl<'p> Page<'p> {
+    /// Takes a page of the file's code, marking the bytes relocations
+    /// rewrite.
     ///
     /// # Arguments
     ///
     /// * `program` - The analysed image.
+    /// * `va` - The page's first address.
+    /// * `len` - Its length in bytes.
+    /// * `sites` - The relocated words' addresses, in address order.
+    /// * `word` - Their width in bytes.
     ///
     /// # Returns
     ///
-    /// The page, or `None` when no executable section holds [`CODE_MIN`]
-    /// bytes of the file that no relocation rewrites, or they are all one
+    /// The page, or `None` when the file does not hold it, or fewer than
+    /// [`CODE_MIN`] of its bytes are left to compare or they are all one
     /// byte.
-    fn of(program: &'p Program) -> Option<CodePage<'p>> {
-        let s = program
-            .sections
-            .iter()
-            .find(|s| s.executable && s.file_size > 0)?;
-        let len = usize::try_from(s.file_size.min(s.vsize).min(PAGE)).ok()?;
-        let bytes = program.read_va(s.va.0, len)?;
-        let word = if program.is_64 { 8 } else { 4 };
+    fn of(program: &'p Program, va: u64, len: usize, sites: &[u64], word: u64) -> Option<Page<'p>> {
+        let bytes = program.read_va(va, len)?;
+        let end = va.checked_add(from_usize(len))?;
+        let from = sites.partition_point(|s| s.saturating_add(word) <= va);
         let mut fixed = vec![false; len];
-        for site in program.relocated_words() {
-            let Some(from) = site.checked_add(word).and_then(|e| e.checked_sub(s.va.0)) else {
-                continue;
-            };
-            let start = from.saturating_sub(word);
-            for i in start..from {
-                if let Some(f) = usize::try_from(i).ok().and_then(|i| fixed.get_mut(i)) {
+        for site in sites
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|s| **s < end)
+        {
+            for at in *site..site.saturating_add(word) {
+                let i = at.checked_sub(va).and_then(|i| usize::try_from(i).ok());
+                if let Some(f) = i.and_then(|i| fixed.get_mut(i)) {
                     *f = true;
                 }
             }
         }
-        let compared = fixed.iter().filter(|f| !**f).count();
-        if compared < CODE_MIN || bytes.iter().all(|b| Some(b) == bytes.first()) {
-            return None;
-        }
-        Some(CodePage {
-            rva: s.va.0.checked_sub(program.image_base)?,
+        let mut kept = bytes
+            .iter()
+            .zip(&fixed)
+            .filter(|(_, f)| !**f)
+            .map(|(b, _)| *b);
+        let first = kept.next()?;
+        let (count, varied) = kept.fold((1usize, false), |(n, v), b| (n + 1, v || b != first));
+        (count >= CODE_MIN && varied).then_some(Page {
+            rva: va.checked_sub(program.image_base)?,
             bytes,
             fixed,
         })
@@ -255,10 +287,128 @@ impl<'p> CodePage<'p> {
                 .zip(&self.fixed)
                 .all(|((a, b), fixed)| *fixed || a == b)
     }
+}
 
-    /// Finds the one image in a process holding the page: among the
-    /// modules' bases, then each executable region's base and that base
-    /// less the page's RVA, at most [`CANDIDATES_MAX`] of them.
+/// The pages of the file's code a search compares.
+#[derive(Debug)]
+struct Code<'p> {
+    /// The page every candidate is screened by.
+    first: Page<'p>,
+    /// The other pages: each executable section's first, and the first
+    /// section's last; an image without headers must hold them too.
+    rest: Vec<Page<'p>>,
+}
+
+impl<'p> Code<'p> {
+    /// Takes the first page of each executable section the file backs, and
+    /// the last page of the first.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The analysed image.
+    ///
+    /// # Returns
+    ///
+    /// The pages, or `None` when no page qualifies ([`Page::of`]).
+    fn of(program: &'p Program) -> Option<Code<'p>> {
+        let mut sites = program.relocated_words();
+        sites.sort_unstable();
+        let word = if program.is_64 { 8 } else { 4 };
+        let mut pages = Vec::new();
+        let code = program
+            .sections
+            .iter()
+            .filter(|s| s.executable && s.file_size > 0);
+        for (k, s) in code.enumerate() {
+            let size = s.file_size.min(s.vsize);
+            let mut spans = vec![(s.va.0, size.min(PAGE))];
+            if k == 0 && size > PAGE {
+                let off = (size - 1) / PAGE * PAGE;
+                spans.push((s.va.0.saturating_add(off), size - off));
+            }
+            for (va, len) in spans {
+                let page = usize::try_from(len)
+                    .ok()
+                    .and_then(|len| Page::of(program, va, len, &sites, word));
+                pages.extend(page);
+            }
+        }
+        let mut pages = pages.into_iter();
+        Some(Code {
+            first: pages.next()?,
+            rest: pages.collect(),
+        })
+    }
+
+    /// Checks that an image at a process base holds every page, as one
+    /// without headers must.
+    ///
+    /// # Arguments
+    ///
+    /// * `mem` - The process.
+    /// * `base` - The candidate image base.
+    ///
+    /// # Errors
+    ///
+    /// When the file has only one page to compare, or a page differs; the
+    /// message says which.
+    fn check(&self, mem: &dyn Memory, base: u64) -> Result<(), String> {
+        if self.rest.is_empty() {
+            return Err("the file has only one page of code to compare".to_owned());
+        }
+        match std::iter::once(&self.first)
+            .chain(&self.rest)
+            .find(|p| !p.at(mem, base))
+        {
+            Some(p) => Err(format!("its code at RVA {:#x} is not the file's", p.rva)),
+            None => Ok(()),
+        }
+    }
+
+    /// Lists the candidate bases: the modules', then each executable
+    /// region's base and that base less the first page's RVA, leaving out
+    /// a region's that falls inside a listed module, whose own base is a
+    /// candidate.
+    ///
+    /// # Arguments
+    ///
+    /// * `modules` - The process's modules.
+    /// * `regions` - Its committed regions.
+    fn candidates(&self, modules: &[Module], regions: &[super::Region]) -> Vec<u64> {
+        let mut spans: Vec<(u64, u64)> = modules
+            .iter()
+            .map(|m| (m.base, m.base.saturating_add(m.size)))
+            .collect();
+        spans.sort_unstable();
+        let inside = |b: u64| {
+            let k = spans.partition_point(|(start, _)| *start <= b);
+            k.checked_sub(1)
+                .and_then(|k| spans.get(k))
+                .is_some_and(|(_, end)| b < *end)
+        };
+        let from_regions = regions
+            .iter()
+            .filter(|r| r.executable)
+            .flat_map(|r| [r.base.checked_sub(self.first.rva), Some(r.base)])
+            .flatten()
+            .filter(|b| !inside(*b));
+        let mut seen = std::collections::BTreeSet::new();
+        let mut bases: Vec<u64> = modules
+            .iter()
+            .map(|m| m.base)
+            .chain(from_regions)
+            .filter(|b| seen.insert(*b))
+            .collect();
+        bases.truncate(CANDIDATES_MAX.saturating_add(1));
+        bases
+    }
+
+    /// Finds the one image in a process holding the file's code, among at
+    /// most [`CANDIDATES_MAX`] candidates ([`Code::candidates`]).
+    ///
+    /// A candidate holding the first page is the image when its headers
+    /// are the file's, or a prepared copy's, or gone and it holds every
+    /// page; one whose headers say another build is refused.
     ///
     /// # Arguments
     ///
@@ -268,82 +418,71 @@ impl<'p> CodePage<'p> {
     ///
     /// # Returns
     ///
-    /// The base, and a clause saying where it was found among how many
-    /// candidates and whether the search stopped at its cap.
+    /// The base, what it shows, and a clause saying where it was found.
     ///
     /// # Errors
     ///
-    /// When no candidate holds the page, or several do.
+    /// When no candidate is the image, or several are.
     fn find(
         &self,
         mem: &dyn Memory,
         want: &PeStamp,
         sections: &[(u32, u32)],
-    ) -> Result<(u64, String), String> {
+    ) -> Result<(u64, Evidence, String), String> {
         let modules = mem.modules();
-        let regions = mem.regions();
-        let from_regions = regions
-            .iter()
-            .filter(|r| r.executable)
-            .flat_map(|r| [r.base.checked_sub(self.rva), Some(r.base)])
-            .flatten();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut bases: Vec<u64> = modules
-            .iter()
-            .map(|m| m.base)
-            .chain(from_regions)
-            .filter(|b| seen.insert(*b))
-            .collect();
+        let mut bases = self.candidates(&modules, &mem.regions());
         let cut = if bases.len() > CANDIDATES_MAX {
-            format!(
-                ", the search stopped at its cap of {CANDIDATES_MAX} of {} candidates",
-                bases.len()
-            )
+            format!(", the search stopped at its cap of {CANDIDATES_MAX} candidates")
         } else {
             String::new()
         };
         bases.truncate(CANDIDATES_MAX);
+        let mut hits = Vec::new();
         let mut builds = Vec::new();
-        let hits: Vec<u64> = bases
-            .iter()
-            .copied()
-            .filter(|b| self.at(mem, *b))
-            .filter(|b| match check_headers(mem, *b, want, sections) {
-                Headers::Gone | Headers::Agree(_) => true,
-                Headers::Relinked(why) | Headers::Differ(why) => {
+        for &b in bases.iter().filter(|b| self.first.at(mem, **b)) {
+            match check_headers(mem, b, want, sections) {
+                Headers::Same => hits.push((b, Evidence::Renamed, String::new())),
+                Headers::Prepared(d) => hits.push((b, Evidence::Fields, d)),
+                Headers::Gone => match self.check(mem, b) {
+                    Ok(()) => hits.push((b, Evidence::NoHeaders, String::new())),
+                    Err(why) => builds.push(format!("{b:#x} (no PE headers, and {why})")),
+                },
+                Headers::Relinked(why) | Headers::Table(why) | Headers::Other(why) => {
                     builds.push(format!("{b:#x} ({why})"));
-                    false
                 }
-            })
-            .collect();
+            }
+        }
         let tried = bases.len();
         match hits.as_slice() {
             [] if builds.is_empty() => Err(format!(
                 "no module or executable region holds the file's first page of code ({tried} candidates compared{cut})"
             )),
             [] => Err(format!(
-                "the images holding the file's first page of code are other builds by their headers: {}",
+                "the images holding the file's first page of code are not the file by their headers: {}",
                 builds.join(", ")
             )),
-            [base] => {
+            [(base, evidence, differs)] => {
                 let what = modules.iter().find(|m| m.base == *base).map_or_else(
                     || "an unlisted image".to_owned(),
                     |m| format!("module {}", m.name),
                 );
                 Ok((
                     *base,
+                    *evidence,
                     format!(
-                        "found as {what} by its first page of code, the one of {tried} candidates holding it{cut}"
+                        "found as {what} by its code: {}{}, the one of {tried} candidates holding it{cut}",
+                        evidence.clause(),
+                        detail(differs)
                     ),
                 ))
             }
             several => Err(format!(
-                "{} candidates hold the file's first page of code (at {}); pass image=<base> to say which",
+                "{} candidates hold the file's code (at {}); pass image=<base> to say which",
                 several.len(),
                 several
                     .iter()
                     .take(8)
-                    .map(|b| format!("{b:#x}"))
+                    .map(|(b, _, _)| format!("{b:#x}"))
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -351,11 +490,24 @@ impl<'p> CodePage<'p> {
     }
 }
 
+/// Spells the stamp fields that differ as a parenthesis after a clause.
+///
+/// # Arguments
+///
+/// * `differs` - The fields, comma separated; empty when none differ.
+fn detail(differs: &str) -> String {
+    if differs.is_empty() {
+        String::new()
+    } else {
+        format!(" ({differs})")
+    }
+}
+
 impl Rebase {
     /// Finds the analysed image in a process: at the base the agent stated,
     /// else as the module with the file's name whose headers are the
     /// file's, else as the one module or executable region holding the
-    /// file's first page of code.
+    /// file's code.
     ///
     /// A file name alone does not identify the image. A WOW64 process
     /// holds a 64-bit and a 32-bit `ntdll.dll`, and another build or an
@@ -367,13 +519,14 @@ impl Rebase {
     ///
     /// A host that maps a prepared copy of the image (entry point cleared,
     /// imports removed, renamed, not the main module) defeats that check,
-    /// so two weaker ones follow, each named in [`Rebase::how`]: a stated
-    /// base is taken when its section table is the file's, or, its headers
-    /// gone, when its first page of code is; without one, every module and
-    /// executable region is a candidate base (at most 512,
-    /// one page read each), and exactly one holding the file's first page
-    /// of code, with no headers that say another build (bitness, section
-    /// table or link timestamp), is the image.
+    /// so weaker ones follow, each named in [`Rebase::how`]. A stated base
+    /// is taken by its headers when its bitness and section table are the
+    /// file's, else by every page of code [`Code`] compares. Without one,
+    /// every module and executable region is a candidate base (at most
+    /// 512, one page read each), and exactly one holding the file's first
+    /// page of code is the image: its headers the file's or a prepared
+    /// copy's (same link timestamp), or gone and every other page compared
+    /// the file's.
     ///
     /// # Arguments
     ///
@@ -383,15 +536,15 @@ impl Rebase {
     ///
     /// # Returns
     ///
-    /// The mapping, and a clause saying what it rests on: that the headers
-    /// match, which header fields differ at a stated base, or where the
-    /// code was found and among how many candidates.
+    /// The mapping, and a clause saying what it rests on and, when the
+    /// image was found by its code, why the name did not find it.
     ///
     /// # Errors
     ///
-    /// When the file is not a PE image, the stated base holds another
-    /// image, or no module agrees by its headers and no single candidate by
-    /// its code; the message says what differs in each.
+    /// When the file is not a PE image or its section table does not read,
+    /// the stated base holds another image, or no module agrees by its
+    /// headers and no single candidate by its code; the message says what
+    /// differs in each.
     pub fn of(
         program: &Program,
         mem: &dyn Memory,
@@ -405,38 +558,16 @@ impl Rebase {
         let want = PeStamp::of(&program.bytes).ok_or_else(|| {
             format!("{file} is not a PE image, so no module can be checked to be it")
         })?;
-        let sections = layout(&program.bytes).unwrap_or_default();
         let found =
             |base: u64, how: Match, why: String| (Rebase::at(program, &want, base, how), why);
+        let table = || {
+            layout(&program.bytes).map_err(|why| {
+                format!("{file}'s own section table does not read ({why}), so no other image can be checked against it")
+            })
+        };
         if let Some(base) = stated {
-            return match check_headers(mem, base, &want, &sections) {
-                Headers::Agree(differs) if differs.is_empty() => Ok(found(
-                    base,
-                    Match::Stated,
-                    "its headers match the file".to_owned(),
-                )),
-                Headers::Agree(differs) | Headers::Relinked(differs) => Ok(found(
-                    base,
-                    Match::Stated,
-                    format!("its sections match the file's, its headers differ ({differs})"),
-                )),
-                Headers::Differ(why) => {
-                    Err(format!("the image at {base:#x} is not the file: {why}"))
-                }
-                Headers::Gone => match CodePage::of(program) {
-                    Some(page) if page.at(mem, base) => Ok(found(
-                        base,
-                        Match::Stated,
-                        "it has no PE headers, and its first page of code is the file's".to_owned(),
-                    )),
-                    Some(_) => Err(format!(
-                        "{base:#x} has no PE headers, and its first page of code is not the file's"
-                    )),
-                    None => Err(format!(
-                        "{base:#x} has no PE headers, and the file has no page of code to compare"
-                    )),
-                },
-            };
+            let (how, why) = Rebase::stated(program, mem, &want, &table()?, base)?;
+            return Ok(found(base, how, why));
         }
         let by_name = match Rebase::by_stamp(mem, &file, &want) {
             Ok(base) => {
@@ -448,15 +579,76 @@ impl Rebase {
             }
             Err(why) => why,
         };
-        let Some(page) = CodePage::of(program) else {
+        let sections = table().map_err(|e| format!("{by_name}; {e}"))?;
+        let Some(code) = Code::of(program) else {
             return Err(format!(
                 "{by_name}; the file has no page of code to look for elsewhere"
             ));
         };
-        let (base, why) = page
+        let (base, evidence, why) = code
             .find(mem, &want, &sections)
             .map_err(|e| format!("{by_name}; {e}"))?;
-        Ok(found(base, Match::Code, why))
+        Ok(found(
+            base,
+            Match::Code(evidence),
+            format!("{why}; by name, {by_name}"),
+        ))
+    }
+
+    /// Checks the image at a base the agent stated.
+    ///
+    /// Headers with the file's stamp and section table are a match as good
+    /// as the module's name; the file's bitness and section table with
+    /// other fields map as stated, saying which differ; a section table not
+    /// the file's, or no headers at all, map only when every page of code
+    /// [`Code`] compares is the file's.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The analysed image.
+    /// * `mem` - The process.
+    /// * `want` - The file's stamp.
+    /// * `sections` - The file's section table.
+    /// * `base` - The stated base.
+    ///
+    /// # Returns
+    ///
+    /// What the mapping rests on, and the clause saying so.
+    ///
+    /// # Errors
+    ///
+    /// When the base holds another bitness, or neither headers nor code
+    /// that are the file's; the message says what differs.
+    fn stated(
+        program: &Program,
+        mem: &dyn Memory,
+        want: &PeStamp,
+        sections: &[(u32, u32)],
+        base: u64,
+    ) -> Result<(Match, String), String> {
+        let code = || {
+            Code::of(program)
+                .ok_or_else(|| "the file has no page of code to compare".to_owned())?
+                .check(mem, base)
+        };
+        let with = |e: Evidence, differs: &str| {
+            (
+                Match::Stated(e),
+                format!("stated at attach: {}{}", e.clause(), detail(differs)),
+            )
+        };
+        match check_headers(mem, base, want, sections) {
+            Headers::Same => Ok((Match::Stamp, "its headers match the file".to_owned())),
+            Headers::Prepared(d) => Ok(with(Evidence::Fields, &d)),
+            Headers::Relinked(d) => Ok(with(Evidence::Timestamp, &d)),
+            Headers::Table(why) => code()
+                .map(|()| with(Evidence::Table, &why))
+                .map_err(|e| format!("the image at {base:#x} is not the file: {why}, and {e}")),
+            Headers::Gone => code()
+                .map(|()| with(Evidence::NoHeaders, ""))
+                .map_err(|e| format!("{base:#x} has no PE headers, and {e}")),
+            Headers::Other(why) => Err(format!("the image at {base:#x} is not the file: {why}")),
+        }
     }
 
     /// Finds the module with a file name whose headers carry a stamp.
@@ -616,53 +808,72 @@ mod tests {
         );
     }
 
-    /// A PE32+ test image: a `.text` page of code at RVA `0x1000` and a
-    /// `.reloc` section fixing up the word at RVA `0x1020`, with the entry
-    /// point and checksum given.
-    fn image(entry: u32, checksum: u32) -> Vec<u8> {
-        let mut b = headers(0x8664, 0x20b, 0x1234, 0x3000);
+    /// The test title's code: `0x200` bytes, no two neighbours alike.
+    const CODE: [u8; 0x200] = {
+        let mut c = [0u8; 0x200];
+        let (mut i, mut v) = (0, 0u8);
+        while i < 0x200 {
+            c[i] = v;
+            v = if v == 250 { 0 } else { v + 1 };
+            i += 1;
+        }
+        c
+    };
+
+    /// A PE32+ test image: `.text` holding `code` at RVA `0x1000`, `.init`
+    /// at `0x2000` and a `.reloc` section at `0x3000` fixing up the word at
+    /// RVA `0x1020`, with the entry point and checksum given.
+    fn image(entry: u32, checksum: u32, code: &[u8]) -> Vec<u8> {
+        let mut b = headers(0x8664, 0x20b, 0x1234, 0x4000);
         b.resize(0x800, 0);
         let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
-        put(0x86, &2u16.to_le_bytes());
+        put(0x86, &3u16.to_le_bytes());
         put(0x94, &0xf0u16.to_le_bytes());
         put(0xa8, &entry.to_le_bytes());
         put(0xd8, &checksum.to_le_bytes());
         put(0x104, &16u32.to_le_bytes());
-        put(0x130, &[0x00, 0x20, 0, 0, 0x0c, 0, 0, 0]);
+        put(0x130, &[0x00, 0x30, 0, 0, 0x0c, 0, 0, 0]);
+        let len = u32::try_from(code.len()).unwrap();
         for (row, rva, size, raw) in [
-            (0x188, 0x1000u32, 0x200u32, 0x400u32),
-            (0x1b0, 0x2000, 0x0c, 0x600),
+            (0x188, 0x1000u32, len, 0x400u32),
+            (0x1b0, 0x2000, 0x100, 0x600),
+            (0x1d8, 0x3000, 0x0c, 0x700),
         ] {
             put(row + 8, &size.to_le_bytes());
             put(row + 12, &rva.to_le_bytes());
             put(row + 16, &size.to_le_bytes());
             put(row + 20, &raw.to_le_bytes());
         }
-        put(0x600, &[0, 0x10, 0, 0, 0x0c, 0, 0, 0, 0x20, 0xa0, 0, 0]);
-        for (i, byte) in b[0x400..0x600].iter_mut().enumerate() {
-            *byte = u8::try_from(i % 251).unwrap();
+        put(0x400, code);
+        put(0x700, &[0, 0x10, 0, 0, 0x0c, 0, 0, 0, 0x20, 0xa0, 0, 0]);
+        for (i, byte) in b[0x600..0x700].iter_mut().enumerate() {
+            *byte = u8::try_from(i * 7 % 253).unwrap();
         }
         b
     }
 
-    /// The analysed title: [`image`] with entry `0x1010` and checksum
-    /// `0x1111`, at its preferred base `0x1_4000_0000`.
+    /// An analysed image at preferred base `0x1_4000_0000`: [`image`] with
+    /// entry `0x1010`, checksum `0x1111` and the code given.
     ///
     /// # Arguments
     ///
     /// * `pe` - Read its relocations, as a loaded PE's are; a raw image
     ///   has none.
-    fn title(pe: bool) -> Program {
+    /// * `init` - Map `.init` executable, a second section of code.
+    /// * `code` - The bytes of `.text`.
+    fn program(pe: bool, init: bool, code: &[u8]) -> Program {
         use crate::program::{Arch, BinaryFormat, Section};
         let base = 0x1_4000_0000;
+        let len = code.len() as u64;
         let mut p = Program::raw(
-            image(0x1010, 0x1111),
+            image(0x1010, 0x1111, code),
             Arch::X86_64,
             base,
             None,
             vec![
-                Section::mapped(".text", base + 0x1000, 0x400, 0x200, false, true),
-                Section::mapped(".reloc", base + 0x2000, 0x600, 0x0c, false, false),
+                Section::mapped(".text", base + 0x1000, 0x400, len, false, true),
+                Section::mapped(".init", base + 0x2000, 0x600, 0x100, false, init),
+                Section::mapped(".reloc", base + 0x3000, 0x700, 0x0c, false, false),
             ],
         );
         if pe {
@@ -672,29 +883,36 @@ mod tests {
         p
     }
 
+    /// The analysed title: [`program`] with both sections of code and
+    /// [`CODE`].
+    fn title(pe: bool) -> Program {
+        program(pe, true, &CODE)
+    }
+
     /// Builds a host process holding a prepared copy of the title at each
     /// offset given.
     ///
-    /// The host is `host.exe` at `0x10_0000`, with other headers and no
-    /// code. Each copy has its entry point and checksum cleared and its
-    /// fixed-up word rebased, and is listed as `title_copy.dll` when
-    /// `listed`.
+    /// The host is `host.exe` at `0x10_0000`, `0x4000` bytes with other
+    /// headers and no code. Each copy has its entry point and checksum
+    /// cleared and its fixed-up word rebased, and is listed as
+    /// `title_copy.dll` when `listed`.
     fn host(at: &[usize], listed: bool) -> Fake {
-        let mut copy = image(0, 0);
+        let mut copy = image(0, 0, &CODE);
         copy[0x420..0x428].copy_from_slice(&0x10_5000u64.to_le_bytes());
-        let mut data = vec![0u8; 0xa000];
-        data[..0x200].copy_from_slice(&headers(0x8664, 0x20b, 0x9999, 0x3000));
+        let mut data = vec![0u8; 0xc000];
+        data[..0x200].copy_from_slice(&headers(0x8664, 0x20b, 0x9999, 0x4000));
         let module = |name: &str, base| Module {
             name: name.to_owned(),
             path: String::new(),
             base,
-            size: 0x3000,
+            size: 0x4000,
         };
         let mut modules = vec![module("host.exe", 0x10_0000)];
         for &off in at {
             data[off..off + 0x400].copy_from_slice(&copy[..0x400]);
             data[off + 0x1000..off + 0x1200].copy_from_slice(&copy[0x400..0x600]);
-            data[off + 0x2000..off + 0x200c].copy_from_slice(&copy[0x600..0x60c]);
+            data[off + 0x2000..off + 0x2100].copy_from_slice(&copy[0x600..0x700]);
+            data[off + 0x3000..off + 0x300c].copy_from_slice(&copy[0x700..0x70c]);
             if listed {
                 modules.push(module("title_copy.dll", 0x10_0000 + off as u64));
             }
@@ -707,36 +925,54 @@ mod tests {
         }
     }
 
+    /// The stamp fields a prepared copy in [`host`] differs in.
+    const PREPARED: &str = "checksum 0x0, the file's 0x1111, entry RVA 0x0, the file's 0x1010";
+
+    /// Why the name found no image in [`host`].
+    const BY_NAME: &str = "no module of the process is named title.exe";
+
     /// A prepared copy, renamed and its entry point cleared, maps by its code
     /// or at a stated base.
     ///
-    /// The code compare skips the rebased word, and a stated base is taken
-    /// by its section table, saying what header fields differ. A stated base
-    /// whose sections are another image's is refused, and so is the copy
-    /// when the relocations are not known to skip.
+    /// The code compare skips the rebased word, and the stated base says
+    /// what header fields differ. A stated base whose sections and code are
+    /// another image's is refused, and so is the copy when the relocations
+    /// are not known to skip.
     #[test]
     fn a_prepared_copy_maps_by_its_code_or_a_stated_base() {
         let mem = host(&[0x4000], true);
         let (r, why) = Rebase::of(&title(true), &mem, None).unwrap();
-        assert_eq!((r.live_base, r.how), (0x10_4000, Match::Code));
+        assert_eq!(
+            (r.live_base, r.how),
+            (0x10_4000, Match::Code(Evidence::Fields))
+        );
         assert_eq!(r.to_live(0x1_4000_1010), Some(0x10_5010));
         assert_eq!(
             why,
-            "found as module title_copy.dll by its first page of code, the one of 2 candidates holding it"
+            format!(
+                "found as module title_copy.dll by its code: its sections and link timestamp are the file's, other header fields are not ({PREPARED}), the one of 2 candidates holding it; by name, {BY_NAME}"
+            )
         );
         let (r, why) = Rebase::of(&title(true), &mem, Some(0x10_4000)).unwrap();
-        assert_eq!((r.live_base, r.how), (0x10_4000, Match::Stated));
+        assert_eq!(
+            (r.live_base, r.how),
+            (0x10_4000, Match::Stated(Evidence::Fields))
+        );
         assert_eq!(
             why,
-            "its sections match the file's, its headers differ (checksum 0x0, the file's 0x1111, entry RVA 0x0, the file's 0x1010)"
+            format!(
+                "stated at attach: its sections and link timestamp are the file's, other header fields are not ({PREPARED})"
+            )
         );
         assert_eq!(
             Rebase::of(&title(true), &mem, Some(0x10_0000)).unwrap_err(),
-            "the image at 0x100000 is not the file: it has 0 sections, the file 2"
+            "the image at 0x100000 is not the file: it has 0 sections, the file 3, and its code at RVA 0x1000 is not the file's"
         );
         assert_eq!(
             Rebase::of(&title(false), &mem, None).unwrap_err(),
-            "no module of the process is named title.exe; no module or executable region holds the file's first page of code (2 candidates compared)"
+            format!(
+                "{BY_NAME}; no module or executable region holds the file's first page of code (2 candidates compared)"
+            )
         );
         let top = Rebase {
             live_base: u64::MAX - 0xfff,
@@ -746,46 +982,140 @@ mod tests {
         assert_eq!(top.to_static(u64::MAX - 1), Some(0x1_4000_0ffe));
     }
 
-    /// A copy whose code differs stays unmapped, and a relinked one maps
-    /// only at a stated base.
+    /// A stated base says what it rests on.
     ///
-    /// Code that differs is not mapped by the search, nor at a stated base
-    /// whose headers are gone; a relinked copy (another link timestamp) is
-    /// refused by the search. With its headers gone and its code the
-    /// file's, a stated base maps.
+    /// Headers that match map as a stamp; another link timestamp, a
+    /// tampered section table or no headers at all each say so; headers
+    /// gone with code that differs are refused.
     #[test]
-    fn a_copy_whose_code_differs_stays_unmapped() {
-        let mut mem = host(&[0x4000], true);
-        mem.data[0x5100] ^= 0xff;
+    fn a_stated_base_says_what_it_rests_on() {
+        let at = |mem: &Fake| Rebase::of(&title(true), mem, Some(0x10_4000));
+        let mut same = host(&[0x4000], true);
+        same.data[0x4000..0x4400].copy_from_slice(&image(0x1010, 0x1111, &CODE)[..0x400]);
+        let (r, why) = at(&same).unwrap();
         assert_eq!(
-            Rebase::of(&title(true), &mem, None).unwrap_err(),
-            "no module of the process is named title.exe; no module or executable region holds the file's first page of code (2 candidates compared)"
+            (r.how, why.as_str()),
+            (Match::Stamp, "its headers match the file")
         );
-        mem.data[0x4000..0x4200].fill(0);
-        assert_eq!(
-            Rebase::of(&title(true), &mem, Some(0x10_4000)).unwrap_err(),
-            "0x104000 has no PE headers, and its first page of code is not the file's"
-        );
-        mem.data[0x5100] ^= 0xff;
         let mut relinked = host(&[0x4000], true);
         relinked.data[0x4088] ^= 0xff;
-        assert_eq!(
-            Rebase::of(&title(true), &relinked, None).unwrap_err(),
-            "no module of the process is named title.exe; the images holding the file's first page of code are other builds by their headers: 0x104000 (timestamp 0x12cb, the file's 0x1234, checksum 0x0, the file's 0x1111, entry RVA 0x0, the file's 0x1010)"
-        );
-        let (r, _) = Rebase::of(&title(true), &relinked, Some(0x10_4000)).unwrap();
-        assert_eq!(r.how, Match::Stated);
-        let (r, why) = Rebase::of(&title(true), &mem, Some(0x10_4000)).unwrap();
-        assert_eq!((r.live_base, r.how), (0x10_4000, Match::Stated));
+        let (r, why) = at(&relinked).unwrap();
+        assert_eq!(r.how, Match::Stated(Evidence::Timestamp));
         assert_eq!(
             why,
-            "it has no PE headers, and its first page of code is the file's"
+            format!(
+                "stated at attach: its sections are the file's, its link timestamp is not (timestamp 0x12cb, the file's 0x1234, {PREPARED})"
+            )
+        );
+        let mut tampered = host(&[0x4000], true);
+        tampered.data[0x4086] = 0;
+        let (r, why) = at(&tampered).unwrap();
+        assert_eq!(r.how, Match::Stated(Evidence::Table));
+        assert_eq!(
+            why,
+            "stated at attach: its section table is not the file's, its pages of code are (it has 0 sections, the file 3)"
+        );
+        let mut gone = host(&[0x4000], true);
+        gone.data[0x4000..0x4400].fill(0);
+        let (r, why) = at(&gone).unwrap();
+        assert_eq!(r.how, Match::Stated(Evidence::NoHeaders));
+        assert_eq!(
+            why,
+            "stated at attach: it has no PE headers, its pages of code are the file's"
+        );
+        gone.data[0x6010] ^= 0xff;
+        assert_eq!(
+            at(&gone).unwrap_err(),
+            "0x104000 has no PE headers, and its code at RVA 0x2000 is not the file's"
         );
     }
 
-    /// An image no module lists is found by its executable region; two
-    /// copies are refused as ambiguous; a search past its cap of candidates
-    /// says it stopped.
+    /// The search refuses a copy its headers deny, and maps one without
+    /// headers only when every page is the file's.
+    ///
+    /// Refused: other code, another link timestamp, another section table,
+    /// or no headers with a page that differs or only one page to compare.
+    #[test]
+    fn the_code_search_refuses_what_the_headers_deny() {
+        let refused = |mem: &Fake, p: &Program| Rebase::of(p, mem, None).unwrap_err();
+        let not_the_file =
+            "the images holding the file's first page of code are not the file by their headers";
+        let mut other = host(&[0x4000], true);
+        other.data[0x5100] ^= 0xff;
+        assert_eq!(
+            refused(&other, &title(true)),
+            format!(
+                "{BY_NAME}; no module or executable region holds the file's first page of code (2 candidates compared)"
+            )
+        );
+        let mut relinked = host(&[0x4000], true);
+        relinked.data[0x4088] ^= 0xff;
+        assert_eq!(
+            refused(&relinked, &title(true)),
+            format!(
+                "{BY_NAME}; {not_the_file}: 0x104000 (timestamp 0x12cb, the file's 0x1234, {PREPARED})"
+            )
+        );
+        let mut tampered = host(&[0x4000], true);
+        tampered.data[0x4086] = 0;
+        assert_eq!(
+            refused(&tampered, &title(true)),
+            format!("{BY_NAME}; {not_the_file}: 0x104000 (it has 0 sections, the file 3)")
+        );
+        let mut gone = host(&[0x4000], true);
+        gone.data[0x4000..0x4400].fill(0);
+        let (r, why) = Rebase::of(&title(true), &gone, None).unwrap();
+        assert_eq!(
+            (r.live_base, r.how),
+            (0x10_4000, Match::Code(Evidence::NoHeaders))
+        );
+        assert_eq!(
+            why,
+            format!(
+                "found as module title_copy.dll by its code: it has no PE headers, its pages of code are the file's, the one of 2 candidates holding it; by name, {BY_NAME}"
+            )
+        );
+        assert_eq!(
+            refused(&gone, &program(true, false, &CODE)),
+            format!(
+                "{BY_NAME}; {not_the_file}: 0x104000 (no PE headers, and the file has only one page of code to compare)"
+            )
+        );
+        gone.data[0x6010] ^= 0xff;
+        assert_eq!(
+            refused(&gone, &title(true)),
+            format!(
+                "{BY_NAME}; {not_the_file}: 0x104000 (no PE headers, and its code at RVA 0x2000 is not the file's)"
+            )
+        );
+    }
+
+    /// A page compares only when it leaves at least `CODE_MIN` bytes no
+    /// relocation rewrites, and not all of them one byte.
+    #[test]
+    fn a_page_needs_enough_varied_unrelocated_bytes() {
+        let first =
+            |pe: bool, code: &[u8]| Code::of(&program(pe, false, code)).map(|c| c.first.rva);
+        assert_eq!(first(false, &CODE[..0x100]), Some(0x1000));
+        assert_eq!(first(false, &CODE[..0xff]), None, "below CODE_MIN");
+        assert_eq!(first(false, &CODE[..0x104]), Some(0x1000));
+        assert_eq!(
+            first(true, &CODE[..0x104]),
+            None,
+            "the relocated word does not count"
+        );
+        let mut flat = [0xccu8; 0x200];
+        assert_eq!(first(false, &flat), None, "one byte");
+        flat[0x20..0x28].fill(0x90);
+        assert_eq!(first(false, &flat), Some(0x1000));
+        assert_eq!(first(true, &flat), None, "only relocated bytes vary");
+    }
+
+    /// An image no module lists is found by its executable region.
+    ///
+    /// A region inside a listed module adds no candidate, two copies are
+    /// refused as ambiguous, and a search past its cap of candidates says
+    /// it stopped.
     #[test]
     fn the_code_search_finds_one_unlisted_image_and_says_when_it_stopped() {
         let code = |base| Region {
@@ -795,18 +1125,32 @@ mod tests {
             executable: true,
             image: true,
         };
+        let found = |what: &str, of: &str| {
+            format!(
+                "found as {what} by its code: its sections and link timestamp are the file's, other header fields are not ({PREPARED}), the one of {of}; by name, {BY_NAME}"
+            )
+        };
         let mut mem = host(&[0x4000], false);
         mem.exec = vec![code(0x10_5000)];
         let (r, why) = Rebase::of(&title(true), &mem, None).unwrap();
-        assert_eq!((r.live_base, r.how), (0x10_4000, Match::Code));
+        assert_eq!(
+            (r.live_base, r.how),
+            (0x10_4000, Match::Code(Evidence::Fields))
+        );
+        assert_eq!(why, found("an unlisted image", "3 candidates holding it"));
+        let mut listed = host(&[0x4000], true);
+        listed.exec = vec![code(0x10_5000)];
+        let (_, why) = Rebase::of(&title(true), &listed, None).unwrap();
         assert_eq!(
             why,
-            "found as an unlisted image by its first page of code, the one of 3 candidates holding it"
+            found("module title_copy.dll", "2 candidates holding it")
         );
-        let two = host(&[0x4000, 0x7000], true);
+        let two = host(&[0x4000, 0x8000], true);
         assert_eq!(
             Rebase::of(&title(true), &two, None).unwrap_err(),
-            "no module of the process is named title.exe; 2 candidates hold the file's first page of code (at 0x104000, 0x107000); pass image=<base> to say which"
+            format!(
+                "{BY_NAME}; 2 candidates hold the file's code (at 0x104000, 0x108000); pass image=<base> to say which"
+            )
         );
         let mut many = host(&[0x4000], true);
         many.exec = (0..600u64)
@@ -816,7 +1160,10 @@ mod tests {
         assert_eq!(r.live_base, 0x10_4000);
         assert_eq!(
             why,
-            "found as module title_copy.dll by its first page of code, the one of 512 candidates holding it, the search stopped at its cap of 512 of 1202 candidates"
+            found(
+                "module title_copy.dll",
+                "512 candidates holding it, the search stopped at its cap of 512 candidates"
+            )
         );
     }
 }
