@@ -105,12 +105,14 @@ const BUILDS_SHOWN: usize = 4;
 /// compare takes.
 const CODE_MIN: usize = 0x100;
 
-/// Most sections a section table may state, as the Windows loader allows.
-const SECTIONS_MAX: usize = 96;
-
 /// Most header bytes read for a section table that runs past the first
-/// page.
+/// page: the loader allows 65535 sections, of which this covers about
+/// 1600.
 const HEADERS_MAX: usize = 0x1_0000;
+
+/// Most pages of code a candidate is compared by, whatever the number of
+/// executable sections.
+const PAGES_MAX: usize = 16;
 
 /// What the headers at a candidate base say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,11 +156,19 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
     }
     let need = section_count(&head)
         .zip(section_table(&head))
-        .and_then(|(n, at)| n.min(SECTIONS_MAX).checked_mul(40)?.checked_add(at));
-    if let Some(need) = need.filter(|n| *n > head.len() && *n <= HEADERS_MAX)
-        && let Some(more) = mem.read(base, need)
-    {
-        head = more;
+        .and_then(|(n, at)| n.checked_mul(40)?.checked_add(at));
+    match need {
+        Some(need) if need > HEADERS_MAX => {
+            return Headers::Table(format!(
+                "its section table runs past the {HEADERS_MAX:#x} bytes of headers read"
+            ));
+        }
+        Some(need) if need > head.len() => {
+            if let Some(more) = mem.read(base, need) {
+                head = more;
+            }
+        }
+        Some(_) | None => {}
     }
     let found = match layout(&head) {
         Ok(found) => found,
@@ -190,15 +200,10 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
 ///
 /// # Errors
 ///
-/// When the bytes are not PE headers, state more than [`SECTIONS_MAX`]
-/// sections, or end inside the table; the message says which.
+/// When the bytes are not PE headers or end inside the table; the
+/// message says which.
 fn layout(bytes: &[u8]) -> Result<Vec<(u32, u32)>, String> {
     let count = section_count(bytes).ok_or_else(|| "it has no PE headers".to_owned())?;
-    if count > SECTIONS_MAX {
-        return Err(format!(
-            "it states {count} sections, more than the loader's {SECTIONS_MAX}"
-        ));
-    }
     let rows: Vec<(u32, u32)> = raw_rows(bytes).map(|r| (r.rva, r.vsize)).collect();
     if rows.len() < count {
         return Err(format!(
@@ -304,7 +309,7 @@ struct Code<'p> {
 
 impl<'p> Code<'p> {
     /// Takes the first page of each executable section the file backs, and
-    /// the last page of the first.
+    /// the last page of the first, at most [`PAGES_MAX`] in all.
     ///
     /// # Arguments
     ///
@@ -335,7 +340,11 @@ impl<'p> Code<'p> {
                     .and_then(|len| Page::of(program, va, len, &sites, word));
                 pages.extend(page);
             }
+            if pages.len() >= PAGES_MAX {
+                break;
+            }
         }
+        pages.truncate(PAGES_MAX);
         let mut pages = pages.into_iter();
         Some(Code {
             first: pages.next()?,
@@ -1225,5 +1234,83 @@ mod tests {
                 "{BY_NAME}; the images holding the file's first page of code are not the file by their headers (showing 4 of 5): 0x104000 {relinked}, 0x108000 {relinked}, 0x10c000 {relinked}, 0x110000 {relinked}"
             )
         );
+    }
+
+    /// PE32+ headers at `e_lfanew` stating `count` sections, the `i`th
+    /// `0x10` bytes at RVA `0x1000 * (i + 1)`.
+    fn many(lfanew: usize, count: u16) -> Vec<u8> {
+        let table = lfanew + 24 + 0xf0;
+        let mut b = vec![0u8; (table + usize::from(count) * 40).max(0x1000)];
+        let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+        put(0, b"MZ");
+        put(0x3c, &u32::try_from(lfanew).unwrap().to_le_bytes());
+        put(lfanew, b"PE\0\0");
+        put(lfanew + 4, &0x8664u16.to_le_bytes());
+        put(lfanew + 6, &count.to_le_bytes());
+        put(lfanew + 8, &0x1234u32.to_le_bytes());
+        put(lfanew + 20, &0xf0u16.to_le_bytes());
+        put(lfanew + 24, &0x20bu16.to_le_bytes());
+        put(lfanew + 24 + 56, &0x4000u32.to_le_bytes());
+        for i in 0..usize::from(count) {
+            let row = table + i * 40;
+            put(row + 8, &0x10u32.to_le_bytes());
+            put(
+                row + 12,
+                &u32::try_from(0x1000 * (i + 1)).unwrap().to_le_bytes(),
+            );
+        }
+        b
+    }
+
+    /// Maps `file`, an image of headers alone named `title.exe`, at the
+    /// stated base `0x10_0000` of a process holding `process` there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Rebase::of`] refuses.
+    fn stated_headers(file: Vec<u8>, process: Vec<u8>) -> Result<(Rebase, String), String> {
+        let mut program = Program::raw(
+            file,
+            crate::program::Arch::X86_64,
+            0x1_4000_0000,
+            None,
+            Vec::new(),
+        );
+        program.path = std::path::PathBuf::from("C:/w/title.exe");
+        let mem = Fake {
+            base: 0x10_0000,
+            data: process,
+            modules: Vec::new(),
+            exec: Vec::new(),
+        };
+        Rebase::of(&program, &mem, Some(0x10_0000))
+    }
+
+    /// A stated base whose headers state more sections than the 96 an old
+    /// loader allowed, all of them the file's, maps as a stamp.
+    #[test]
+    fn a_table_of_a_hundred_sections_maps() {
+        let headers = many(0x80, 100);
+        let (r, why) = stated_headers(headers.clone(), headers).unwrap();
+        assert_eq!(
+            (r.how, why.as_str()),
+            (Match::Stamp, "its headers match the file")
+        );
+    }
+
+    /// The code compare takes at most `PAGES_MAX` pages, however many
+    /// executable sections the file has.
+    #[test]
+    fn the_pages_compared_are_capped() {
+        use crate::program::{Arch, Section};
+        let bytes: Vec<u8> = (0..20 * 0x100)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let sections = (0..20u64)
+            .map(|i| Section::mapped(".text", 0x1000 * (i + 1), i * 0x100, 0x100, false, true))
+            .collect();
+        let program = Program::raw(bytes, Arch::X86_64, 0, None, sections);
+        let code = Code::of(&program).unwrap();
+        assert_eq!((code.first.rva, code.rest.len()), (0x1000, 15));
     }
 }
