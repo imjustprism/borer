@@ -29,7 +29,7 @@ use borer_engine::progress::Workers;
 
 use super::{
     BASE_RELOC_DIR, CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, elfgen, load, measured,
-    pe, put16, put32, serial, text,
+    pe, pe32, put16, put32, serial, text,
 };
 
 /// The exception directory's slot.
@@ -616,4 +616,40 @@ fn a_table_of_millions_of_distinct_relocations_keeps_discovery_small() {
         extra < base + 4 * len,
         "{words} relocated words held {extra} bytes, the image without them {base}"
     );
+}
+
+/// A relocated operand in an entry section that is not marked executable
+/// still names its target.
+///
+/// The walker decodes the section that holds the entry whatever its flags,
+/// but the relocation sites kept only addresses inside executable sections:
+/// the patched `push 0x403000` read as a constant and its string lost the
+/// reference.
+#[test]
+fn a_relocated_operand_in_a_data_entry_section_names_its_target() {
+    let _held = serial();
+    let mut code = vec![0xcc; 0x200];
+    code[..6].copy_from_slice(&[0x68, 0x00, 0x30, 0x40, 0x00, 0xc3]); // ASM: push 0x403000; ret
+    let mut strings = vec![0u8; 0x200];
+    strings[..22].copy_from_slice(b"a relocated string    ");
+    let mut reloc = vec![0u8; 0x200];
+    put32(&mut reloc, 0, 0x1000);
+    put32(&mut reloc, 4, 12);
+    put16(&mut reloc, 8, 0x3001);
+    let p = Program::from_bytes(
+        PathBuf::from("data_entry.dll"),
+        pe32(
+            &[
+                Sec::sound(".data", 0x1000, code, 0xc000_0040),
+                Sec::sound(".rdata", 0x3000, strings, DATA),
+                Sec::sound(".reloc", 0x4000, reloc, DATA),
+            ],
+            &[(BASE_RELOC_DIR, 0x4000, 12)],
+        ),
+    )
+    .expect("the image loads");
+    assert_eq!(p.relocated_words(), vec![0x40_1001]);
+    let a = Analysis::compute(&p);
+    let sites: Vec<u64> = a.xrefs_to(0x40_3000).iter().map(|r| r.va).collect();
+    assert_eq!(sites, vec![0x40_1000]);
 }

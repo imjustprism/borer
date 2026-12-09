@@ -15,7 +15,7 @@ use super::helpers::{
     sets_nonzero_status,
 };
 use super::seeds::{DataRef, record_data_refs};
-use super::sets::{AddrSet, Covered};
+use super::sets::{AddrSet, Covered, RelocSites};
 use super::tables::{ResolvedTable, resolve_jump_table};
 use super::{
     ArgConst, ArgExt, Cursors, FINALLY_CALL_REACH, FINALLY_REACH, GAP_INSTRS_MIN, GUESS_WALK_MAX,
@@ -269,10 +269,9 @@ pub(super) struct WalkState<'a> {
     /// `__except` filters and handlers some function's scope table claims:
     /// the function's own code, never a seed.
     pub(super) handlers: FxHashSet<u64>,
-    /// Where the loader patches an absolute address inside the code bits:
-    /// inside an instruction's displacement or immediate, never where one
-    /// starts.
-    pub(super) reloc_sites: Arc<AddrSet>,
+    /// Where the loader patches an absolute address: inside an
+    /// instruction's displacement or immediate, never where one starts.
+    pub(super) reloc_sites: Arc<RelocSites>,
     /// Whether the image relocates anything at all.
     pub(super) relocatable: bool,
     /// Entries accepted from a guessed seed, in any batch so far.
@@ -1435,9 +1434,9 @@ pub(super) struct Known<'a> {
     /// Code each function owns that its instructions do not reach, by
     /// entry.
     pub(super) extra_roots: &'a FxHashMap<u64, Vec<u64>>,
-    /// Where the loader patches an absolute address inside the code bits,
-    /// or `None` when the image relocates nothing.
-    pub(super) reloc_sites: Option<&'a AddrSet>,
+    /// Where the loader patches an absolute address, or `None` when the
+    /// image relocates nothing.
+    pub(super) reloc_sites: Option<&'a RelocSites>,
     /// The entries of the current guess list, each held to the guess cap.
     pub(super) guessed: &'a FxHashSet<u64>,
 }

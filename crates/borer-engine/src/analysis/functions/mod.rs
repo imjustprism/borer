@@ -55,7 +55,7 @@ use helpers::{
     note_call, panic_helper_name, prints_assert_banner, refcount_helper_name,
 };
 use seeds::{got_base, mapped_range, pointer_seeds, record_table_refs, reloc_seeds};
-use sets::{AddrSet, Covered};
+use sets::{AddrSet, Covered, RelocSites, RelocWords};
 use sites::{ArgExt, call_arg_consts, class_registration, straight_line_before, widened_args};
 use tables::ResolvedTable;
 use walk::{Known, SplitWatch, WalkState, Walked, Worker, agreed_values, walk_capped};
@@ -543,11 +543,10 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         .collect();
     let mut starts = AddrSet::new(program);
     starts.extend(seeds.iter().copied());
-    let relocated = program.relocated_words();
-    let mut reloc_sites = AddrSet::new(program);
-    for &va in &relocated {
-        reloc_sites.insert_in_bits(va);
-    }
+    let reloc_sites = Arc::new(RelocSites::new(
+        program,
+        RelocWords::new(program.relocated_words()),
+    ));
     let mut extra_roots: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
     for (parent, at) in crate::unwind::continuations(program) {
         extra_roots.entry(parent).or_default().push(at);
@@ -588,8 +587,8 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
         claimed_noreturn: BTreeSet::new(),
         handlers: FxHashSet::default(),
         extra_roots: Arc::new(extra_roots),
-        reloc_sites: Arc::new(reloc_sites),
-        relocatable: !relocated.is_empty(),
+        relocatable: !reloc_sites.words().is_empty(),
+        reloc_sites: Arc::clone(&reloc_sites),
         accepted_guesses: FxHashSet::default(),
         padded: FxHashSet::default(),
         seed: Seed::Fact,
@@ -602,7 +601,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     let covered = st.take_covered();
     let mut ptr_seeds: Vec<u64> = pointer_seeds(
         program,
-        (!relocated.is_empty()).then_some(relocated.as_slice()),
+        (!reloc_sites.words().is_empty()).then_some(reloc_sites.words()),
     )
     .into_iter()
     .filter(|&p| !covered.contains(p) && st.fresh(p))
@@ -613,7 +612,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     phases.mark("discover pointer seeds");
     let covered = st.take_covered();
     let spans = Covered::ranges(program, &st.functions);
-    let mut reloc: Vec<u64> = reloc_seeds(program, &relocated, &covered)
+    let mut reloc: Vec<u64> = reloc_seeds(program, reloc_sites.words(), &covered)
         .into_iter()
         .filter(|&p| !spans.contains(p) && st.fresh(p))
         .collect();
@@ -945,7 +944,7 @@ struct Shared {
     extra_roots: Arc<FxHashMap<u64, Vec<u64>>>,
     /// Where the loader patches an absolute address, or `None` when the
     /// image relocates nothing.
-    reloc_sites: Option<Arc<AddrSet>>,
+    reloc_sites: Option<Arc<RelocSites>>,
     /// The entries of the current guess list, each held to the guess cap.
     guessed: Arc<FxHashSet<u64>>,
 }

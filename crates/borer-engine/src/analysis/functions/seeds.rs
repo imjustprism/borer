@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::sets::{AddrSet, Covered};
+use super::sets::{Covered, RelocSites, RelocWords};
 use super::{SEEDS_MAX, push_site};
 use crate::analysis::{Function, RefKind, RefSite, le_word, pointer_size, read_word};
 use crate::isa::x86::{FlowControl, Instruction, OpKind, Register};
@@ -182,11 +182,12 @@ pub(super) fn record_table_refs(
 /// # Returns
 ///
 /// The targets, at most [`SEEDS_MAX`].
-pub(super) fn reloc_seeds(program: &Program, sites: &[u64], covered: &Covered) -> Vec<u64> {
+pub(super) fn reloc_seeds(program: &Program, sites: &RelocWords, covered: &Covered) -> Vec<u64> {
     /// Farthest below its table a case label lies.
     const CASES_REACH: u64 = 0x1_0000;
     let word = pointer_size(program);
     let sites = sites
+        .as_slice()
         .iter()
         .copied()
         .filter(|&va| crate::analysis::is_executable_va(program, va) && !covered.contains(va));
@@ -288,7 +289,7 @@ fn inside_text(data: &[u8], at: usize, len: usize) -> bool {
 /// # Returns
 ///
 /// The pointed-to addresses in scan order, at most [`SEEDS_MAX`].
-pub(super) fn pointer_seeds(program: &Program, sites: Option<&[u64]>) -> Vec<u64> {
+pub(super) fn pointer_seeds(program: &Program, sites: Option<&RelocWords>) -> Vec<u64> {
     let word = saturating_usize(pointer_size(program));
     let mut out = Vec::new();
     'sec: for s in &program.sections {
@@ -296,8 +297,11 @@ pub(super) fn pointer_seeds(program: &Program, sites: Option<&[u64]>) -> Vec<u64
             continue;
         };
         for (k, chunk) in data.chunks_exact(word).enumerate() {
-            if sites.is_some_and(|set| set.binary_search(&(s.va.0 + from_usize(k * word))).is_err())
-            {
+            if sites.is_some_and(|set| {
+                set.as_slice()
+                    .binary_search(&(s.va.0 + from_usize(k * word)))
+                    .is_err()
+            }) {
                 continue;
             }
             let v = le_word(program, chunk);
@@ -346,7 +350,7 @@ pub(super) fn record_data_refs(
     instr: &Instruction,
     va: u64,
     out: &mut Vec<DataRef>,
-    patched: Option<(&AddrSet, crate::isa::x86::ConstantOffsets)>,
+    patched: Option<(&RelocSites, crate::isa::x86::ConstantOffsets)>,
 ) {
     let in_image =
         |v: u64| (mapped.contains(&v) && program.section_at(v).is_some()) || program.in_headers(v);

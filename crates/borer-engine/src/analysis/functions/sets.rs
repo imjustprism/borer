@@ -294,15 +294,6 @@ impl AddrSet {
         }
     }
 
-    /// Adds `va` when the bits cover it and leaves any other address out.
-    ///
-    /// # Arguments
-    ///
-    /// * `va` - Any address.
-    pub(super) fn insert_in_bits(&mut self, va: u64) {
-        self.bits.put(va, true);
-    }
-
     /// Finds the first address in the set after `va`.
     ///
     /// # Arguments
@@ -349,6 +340,77 @@ impl AddrSet {
     #[cfg(test)]
     fn spilled(&self) -> usize {
         self.spill.len()
+    }
+}
+
+/// The relocated words of an image ([`Program::relocated_words`]) in
+/// address order, each once.
+pub(super) struct RelocWords(Vec<u64>);
+
+impl RelocWords {
+    /// Builds the list from words in any order.
+    ///
+    /// # Arguments
+    ///
+    /// * `words` - The addresses, repeats allowed.
+    pub(super) fn new(mut words: Vec<u64>) -> Self {
+        words.sort_unstable();
+        words.dedup();
+        Self(words)
+    }
+
+    /// Returns the words in address order.
+    pub(super) fn as_slice(&self) -> &[u64] {
+        &self.0
+    }
+
+    /// Tells whether the image relocates no word.
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Where the loader patches an absolute address.
+///
+/// A bit per byte of the executable sections answers inside them, and the
+/// word list answers every other address the walker decodes: an entry
+/// section not marked executable, or code past the bits' budget.
+pub(super) struct RelocSites {
+    /// The words inside the rows.
+    bits: Bits,
+    /// Every word, read for an address outside the rows.
+    words: RelocWords,
+}
+
+impl RelocSites {
+    /// Builds the sites of an image.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - The loaded image.
+    /// * `words` - Its relocated words.
+    pub(super) fn new(program: &Program, words: RelocWords) -> Self {
+        let mut bits = Bits::new(program);
+        for &va in words.as_slice() {
+            bits.put(va, true);
+        }
+        Self { bits, words }
+    }
+
+    /// Tells whether the loader patches a word at `va`.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - Any address.
+    pub(super) fn contains(&self, va: u64) -> bool {
+        self.bits
+            .get(va)
+            .unwrap_or_else(|| self.words.as_slice().binary_search(&va).is_ok())
+    }
+
+    /// Returns every relocated word.
+    pub(super) fn words(&self) -> &RelocWords {
+        &self.words
     }
 }
 

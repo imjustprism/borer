@@ -3,7 +3,7 @@
 
 use super::frame::moves_rsp_by_imm;
 use super::helpers::frame_helper_name;
-use super::sets::AddrSet;
+use super::sets::RelocSites;
 use super::{Cursors, decode_at, near_target, seh_scope_roots, string_at};
 use crate::isa::x86::{Code, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use crate::program::{BinaryFormat, Program};
@@ -231,7 +231,11 @@ pub(super) fn mnemonic_name(m: Mnemonic) -> &'static str {
 /// * `cursors` - The decoders, one of which decoded `instr` last.
 /// * `sites` - The relocation sites.
 /// * `instr` - The instruction.
-pub(super) fn misplaced_site(cursors: &Cursors<'_>, sites: &AddrSet, instr: &Instruction) -> bool {
+pub(super) fn misplaced_site(
+    cursors: &Cursors<'_>,
+    sites: &RelocSites,
+    instr: &Instruction,
+) -> bool {
     let start = instr.ip();
     let inside = || (start + 1..instr.next_ip()).filter(|va| sites.contains(*va));
     if inside().next().is_none() {
