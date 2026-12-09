@@ -18,18 +18,31 @@ pub(super) fn guid_at(program: &Program, addr: u64) -> Option<Guid> {
     program
         .section_at(addr)
         .filter(|s| s.readable && !s.writable && !s.executable)?;
+    guid_bytes(program, addr)
+}
+
+/// Returns the 16 bytes at `addr` as a GUID in whatever section holds them.
+///
+/// It serves matching against a known GUID: an exact match is evidence
+/// anywhere (merged `.rdata` in `.text`, an IID in `.data`).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `addr` - Address of the 16 bytes.
+pub(super) fn guid_bytes(program: &Program, addr: u64) -> Option<Guid> {
     Guid::from_bytes(program.read_va(addr, 16)?)
 }
 
 /// Returns `&IID_<Name>` when `addr` holds the IID of an SDK COM
-/// interface ([`guid_at`]).
+/// interface, in any section ([`guid_bytes`]).
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
 /// * `addr` - The constant.
 pub(super) fn iid_name(program: &Program, addr: u64) -> Option<String> {
-    sdk::interface_of_iid(&guid_at(program, addr)?).map(|i| format!("&IID_{}", i.name))
+    sdk::interface_of_iid(&guid_bytes(program, addr)?).map(|i| format!("&IID_{}", i.name))
 }
 
 /// Returns a GUID argument with the GUID it points at beside it,

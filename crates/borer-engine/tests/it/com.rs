@@ -90,6 +90,17 @@ fn a_d3d9_device_calls_its_methods_by_name() {
 ///
 /// * `between` - Instructions between the creator and the call.
 fn dinput(between: &[u8]) -> String {
+    decompiled(&image(&dinput_code(0x0040_2100, between)), 0x401000)
+}
+
+/// Assembles `DirectInput8Create(0, 0x800, iid, &p, 0)`, then `between`,
+/// then `p->vtable[2]()`.
+///
+/// # Arguments
+///
+/// * `iid` - The address the IID argument pushes.
+/// * `between` - Instructions between the creator and the call.
+fn dinput_code(iid: u32, between: &[u8]) -> Vec<u8> {
     let mut code = vec![
         0x55, // ASM: push ebp
         0x8b, 0xec, // ASM: mov ebp,esp
@@ -97,11 +108,14 @@ fn dinput(between: &[u8]) -> String {
         0x6a, 0x00, // ASM: push 0
         0x8d, 0x45, 0xfc, // ASM: lea eax,[ebp-4]
         0x50, // ASM: push eax
-        0x68, 0x00, 0x21, 0x40, 0x00, // ASM: push 0x402100
+        0x68, // ASM: push iid
+    ];
+    code.extend_from_slice(&iid.to_le_bytes());
+    code.extend_from_slice(&[
         0x68, 0x00, 0x08, 0x00, 0x00, // ASM: push 0x800
         0x6a, 0x00, // ASM: push 0
         0xff, 0x15, 0x04, 0x20, 0x40, 0x00, // ASM: call [DirectInput8Create]
-    ];
+    ]);
     code.extend_from_slice(between);
     code.extend_from_slice(&[
         0x8b, 0x45, 0xfc, // ASM: mov eax,[ebp-4]
@@ -112,7 +126,7 @@ fn dinput(between: &[u8]) -> String {
         0x5d, // ASM: pop ebp
         0xc3, // ASM: ret
     ]);
-    decompiled(&image(&code), 0x401000)
+    code
 }
 
 /// `DirectInput8Create` hands back the interface its IID argument names:
@@ -122,6 +136,23 @@ fn an_iid_names_the_interface_a_creator_hands_back() {
     let text = dinput(&[]);
     assert!(text.contains("->Release()"), "{text}");
     assert!(text.contains("IDirectInput8A *local_4"), "{text}");
+}
+
+/// An IID the code holds in `.text`, as a merged `.rdata` or a Delphi
+/// binary does, still names the interface: an exact match is evidence in
+/// any section.
+#[test]
+fn an_iid_in_code_names_the_interface() {
+    let mut code = dinput_code(0x0040_1100, &[]);
+    code.resize(0x100, 0xcc);
+    code.extend_from_slice(&IID_DIRECTINPUT8A);
+    let text = decompiled(&image(&code), 0x401000);
+    assert!(
+        text.contains("DirectInput8Create(NULL, 0x800, &IID_IDirectInput8A, &local_4, NULL)"),
+        "{text}"
+    );
+    assert!(text.contains("IDirectInput8A *local_4"), "{text}");
+    assert!(text.contains("->Release()"), "{text}");
 }
 
 /// A call is named before it retypes its receiver's own local.

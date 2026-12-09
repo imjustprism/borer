@@ -138,7 +138,7 @@ fn guid_arguments_name_an_iid_and_spell_any_other() {
     );
     assert!(
         text.contains(
-            "CoCreateInstance(&g64_140003000, NULL, CLSCTX_INPROC_SERVER, &IID_ID3D11Device, &"
+            "CoCreateInstance(&IID_ID3D11Device, NULL, CLSCTX_INPROC_SERVER, &IID_ID3D11Device, &"
         ),
         "{text}"
     );
@@ -157,7 +157,7 @@ fn calls_rows_name_an_iid_and_spell_any_other() {
         "{out}"
     );
     assert!(
-        out.contains("CoCreateInstance(&g64_140003000, 0, 1, &IID_ID3D11Device, &"),
+        out.contains("CoCreateInstance(&IID_ID3D11Device, 0, 1, &IID_ID3D11Device, &"),
         "{out}"
     );
 }

@@ -10,7 +10,7 @@
 //! an object nothing shows the interface of keeps `vtable[k]`.
 
 use super::*;
-use crate::analysis::decompile::literal::{guid_at, spelled_guid};
+use crate::analysis::decompile::literal::{guid_bytes, spelled_guid};
 use crate::analysis::sdk::{self, Method, Out};
 
 impl Exec<'_, '_> {
@@ -231,6 +231,6 @@ impl Exec<'_, '_> {
         let Expr::Const(addr) = *arg else {
             return None;
         };
-        sdk::interface_of_iid(&guid_at(self.ctx.program, addr)?).map(|i| i.name)
+        sdk::interface_of_iid(&guid_bytes(self.ctx.program, addr)?).map(|i| i.name)
     }
 }
