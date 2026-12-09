@@ -464,10 +464,6 @@ impl BorerServer {
     ) -> Result<String, ErrorData> {
         let proc = borer_live::Process::attach(&process).map_err(err_params)?;
         let modules = proc.modules();
-        let stated = image
-            .map(|text| stated_base(&modules, &text))
-            .transpose()
-            .map_err(err_params)?;
         if !self.live_any {
             let image = modules
                 .iter()
@@ -476,6 +472,10 @@ impl BorerServer {
             let who = format!("process {} ({})", proc.pid(), proc.name());
             runs_loaded(self.loaded().as_deref(), image, &who).map_err(err_params)?;
         }
+        let stated = image
+            .map(|text| stated_base(&modules, &text))
+            .transpose()
+            .map_err(err_params)?;
         let mut out = format!(
             "attached to {} (pid {}), {} modules, read-only\n",
             proc.name(),
@@ -1502,5 +1502,30 @@ mod tests {
         assert!(stated.contains(caveat), "{stated}");
         assert!(read_entry(&server).1.ends_with(caveat));
         server.live_detach().expect("detach");
+    }
+
+    /// An attach the grant refuses says so before `image` is looked up, so
+    /// it names no module of a process it may not read.
+    ///
+    /// # Panics
+    ///
+    /// When the refusal names the process's modules.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_attach_reads_no_module_of_the_process() {
+        use crate::params::LiveAttachParams;
+        use rmcp::handler::server::wrapper::Parameters;
+        let refused = raw_server()
+            .live_attach(Parameters(LiveAttachParams {
+                process: std::process::id().to_string(),
+                image: Some("nosuch".to_owned()),
+            }))
+            .expect_err("another binary is loaded");
+        assert!(
+            refused.message.contains("not the loaded binary"),
+            "{}",
+            refused.message
+        );
+        assert!(!refused.message.contains("modules"), "{}", refused.message);
     }
 }
