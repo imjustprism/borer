@@ -784,12 +784,15 @@ mod os {
                 return Some(buf);
             }
             let mut total = 0usize;
+            let page = borer_engine::num::from_usize(PAGE);
             while total < len {
-                let next_page = ((va + total as u64) / PAGE as u64 + 1) * PAGE as u64;
-                let piece = usize::try_from(next_page - (va + total as u64))
+                let Some(at) = va.checked_add(borer_engine::num::from_usize(total)) else {
+                    break;
+                };
+                let piece = usize::try_from(page - at % page)
                     .unwrap_or(PAGE)
                     .min(len - total);
-                let got = self.read_piece(va + total as u64, &mut buf[total..total + piece]);
+                let got = self.read_piece(at, &mut buf[total..total + piece]);
                 if got == 0 {
                     break;
                 }
@@ -1096,6 +1099,15 @@ mod tests {
             after + BLOCKS * BLOCK / 2 < held,
             "committed {held} before and {after} after"
         );
+    }
+
+    /// A read in the top page of the address space answers not readable,
+    /// never wrapping round to address zero.
+    #[test]
+    fn a_read_at_the_top_of_the_address_space_is_not_readable() {
+        let me = Process::attach(&std::process::id().to_string()).expect("attach to self");
+        assert_eq!(me.read(0xffff_ffff_ffff_f000, 0x2000), None);
+        assert_eq!(me.read(u64::MAX, 2), None);
     }
 
     /// After stepping behind the desktop the process runs below normal
