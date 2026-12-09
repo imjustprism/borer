@@ -2385,6 +2385,16 @@ WIN: list[tuple[str, str, str | None, list[Param]]] = [
         [("REFIID", "riid", None), ("void **", "ppFactory", None)],
     ),
     (
+        "CreateDXGIFactory2",
+        "HRESULT",
+        None,
+        [
+            ("UINT", "Flags", None),
+            ("REFIID", "riid", None),
+            ("void **", "ppFactory", None),
+        ],
+    ),
+    (
         "RoGetActivationFactory",
         "HRESULT",
         None,

@@ -12,6 +12,7 @@ CopyFileW	win	BOOL	-	LPCWSTR lpExistingFileName|LPCWSTR lpNewFileName|BOOL bFail
 CopySid	win	BOOL	-	DWORD nDestinationSidLength|PSID pDestinationSid|PSID pSourceSid	-
 CreateDXGIFactory	win	HRESULT	-	REFIID riid|void **ppFactory	-
 CreateDXGIFactory1	win	HRESULT	-	REFIID riid|void **ppFactory	-
+CreateDXGIFactory2	win	HRESULT	-	UINT Flags|REFIID riid|void **ppFactory	-
 CreateDirectoryW	win	BOOL	-	LPCWSTR lpPathName|LPSECURITY_ATTRIBUTES lpSecurityAttributes	-
 CreateEventW	win	HANDLE	-	LPSECURITY_ATTRIBUTES lpEventAttributes|BOOL bManualReset|BOOL bInitialState|LPCWSTR lpName	-|bool|bool|-
 CreateFileA	win	HANDLE	handle	LPCSTR lpFileName|DWORD dwDesiredAccess|DWORD dwShareMode|LPSECURITY_ATTRIBUTES lpSecurityAttributes|DWORD dwCreationDisposition|DWORD dwFlagsAndAttributes|HANDLE hTemplateFile	-|file_access|file_share|-|file_disposition|file_flags|-

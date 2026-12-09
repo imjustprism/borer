@@ -12,6 +12,7 @@
 
 use borer_engine::analysis::decompile::{checked_header, decompile};
 use borer_engine::analysis::{Analysis, Overlay};
+use borer_engine::num::from_usize;
 use borer_engine::program::{Arch, BinaryFormat, Program, Section, Symbol, SymbolKind};
 
 /// Image base of the hand-built images.
@@ -137,21 +138,23 @@ fn create_file_renders_its_constants_and_its_handle() {
     assert!(!header.contains("contradicted"), "{header}");
 }
 
-/// A `REFIID` argument prints the 16 data bytes it points at as a GUID.
+/// Decompiles `code`, a call through the slot of `import`, then
+/// `add rsp, 0x28; ret`, with the GUID `{B68F9A8C-39E0-4649-0102-030405060708}`
+/// at `RDATA + 0x10`.
 ///
-/// A null pointer beside it stays `NULL`.
-#[test]
-fn a_refiid_argument_prints_the_guid() {
-    let mut code = vec![
-        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
-        0x48, 0x8d, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: lea rcx, [rip+guid]
-        0x31, 0xd2, // ASM: xor edx, edx
-    ];
-    let guid = RDATA + 0x10;
-    let lea_end = TEXT + 11;
-    let disp = i32::try_from(guid - lea_end).expect("near").to_le_bytes();
-    code[7..11].copy_from_slice(&disp);
-    let at = TEXT + u64::try_from(code.len()).expect("small");
+/// # Arguments
+///
+/// * `code` - The code before the call, a `rip`-relative displacement to the
+///   GUID left as zeros.
+/// * `disp` - Where in `code` that displacement starts.
+/// * `import` - The import the call reaches.
+fn guid_call(mut code: Vec<u8>, disp: usize, import: &str) -> String {
+    let end = TEXT + from_usize(disp + 4);
+    let d = i32::try_from(RDATA + 0x10 - end)
+        .unwrap_or_default()
+        .to_le_bytes();
+    code[disp..disp + 4].copy_from_slice(&d);
+    let at = TEXT + from_usize(code.len());
     code.extend_from_slice(&call_slot(at, RDATA));
     code.extend_from_slice(&[
         0x48, 0x83, 0xc4, 0x28, // ASM: add rsp, 0x28
@@ -162,19 +165,45 @@ fn a_refiid_argument_prints_the_guid() {
         0x8c, 0x9a, 0x8f, 0xb6, 0xe0, 0x39, 0x49, 0x46, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
         0x08,
     ]);
-    let p = image(
-        BinaryFormat::Pe,
-        &code,
-        &data,
-        &["dxgi.dll!CreateDXGIFactory"],
-    );
-    let (text, _) = decompiled(&p);
+    decompiled(&image(BinaryFormat::Pe, &code, &data, &[import])).0
+}
+
+/// A `REFIID` argument prints the 16 data bytes it points at as a GUID.
+///
+/// A null pointer beside it stays `NULL`.
+#[test]
+fn a_refiid_argument_prints_the_guid() {
+    let code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+        0x48, 0x8d, 0x0d, 0x00, 0x00, 0x00, 0x00, // ASM: lea rcx, [rip+guid]
+        0x31, 0xd2, // ASM: xor edx, edx
+    ];
+    let text = guid_call(code, 7, "dxgi.dll!CreateDXGIFactory");
     assert!(
         text.contains("/* {B68F9A8C-39E0-4649-0102-030405060708} */"),
         "{text}"
     );
     assert!(!text.contains("({"), "{text}");
     assert!(text.contains("NULL"), "{text}");
+}
+
+/// `CreateDXGIFactory2` is declared, so its `REFIID` after the flags
+/// prints the GUID it points at.
+#[test]
+fn create_dxgi_factory2_prints_its_riid() {
+    let code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp, 0x28
+        0x4c, 0x8d, 0x44, 0x24, 0x20, // ASM: lea r8, [rsp+0x20]
+        0x48, 0x8d, 0x15, 0x00, 0x00, 0x00, 0x00, // ASM: lea rdx, [rip+guid]
+        0x31, 0xc9, // ASM: xor ecx, ecx
+    ];
+    let text = guid_call(code, 12, "dxgi.dll!CreateDXGIFactory2");
+    assert!(
+        text.contains(
+            "CreateDXGIFactory2(0, 0x140002010 /* {B68F9A8C-39E0-4649-0102-030405060708} */, &"
+        ),
+        "{text}"
+    );
 }
 
 /// A `void` import binds no result.
