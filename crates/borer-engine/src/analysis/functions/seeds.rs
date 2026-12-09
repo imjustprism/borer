@@ -283,8 +283,9 @@ fn inside_text(data: &[u8], at: usize, len: usize) -> bool {
 ///
 /// * `program` - The loaded image; every non-executable section is scanned
 ///   in word-sized steps.
-/// * `sites` - The relocation sites in address order, when the image has
-///   any: only a word the loader relocates is a pointer then.
+/// * `sites` - The relocation sites, when the image has any: only a word
+///   the loader relocates is a pointer then. Each section's words and the
+///   sites both rise, so one cursor walks the sites beside the scan.
 ///
 /// # Returns
 ///
@@ -292,17 +293,21 @@ fn inside_text(data: &[u8], at: usize, len: usize) -> bool {
 pub(super) fn pointer_seeds(program: &Program, sites: Option<&RelocWords>) -> Vec<u64> {
     let word = saturating_usize(pointer_size(program));
     let mut out = Vec::new();
+    let words = sites.map(RelocWords::as_slice);
     'sec: for s in &program.sections {
         let Some(data) = pointer_section_bytes(program, s, word) else {
             continue;
         };
+        let mut next = words.map_or(0, |w| w.partition_point(|&v| v < s.va.0));
         for (k, chunk) in data.chunks_exact(word).enumerate() {
-            if sites.is_some_and(|set| {
-                set.as_slice()
-                    .binary_search(&(s.va.0 + from_usize(k * word)))
-                    .is_err()
-            }) {
-                continue;
+            let at = s.va.0 + from_usize(k * word);
+            if let Some(w) = words {
+                while w.get(next).is_some_and(|&v| v < at) {
+                    next += 1;
+                }
+                if w.get(next) != Some(&at) {
+                    continue;
+                }
             }
             let v = le_word(program, chunk);
             if v != 0
