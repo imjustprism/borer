@@ -24,6 +24,26 @@ pub(super) fn float_of(v: u64, fb: u8) -> f64 {
     }
 }
 
+/// Tells whether a constant reads as a positive subnormal at the float
+/// type of its width.
+///
+/// Such a constant is an integer or an address below 2^52 (2^23 at 32
+/// bits), which a program moves through a float register as bytes and
+/// never computes with as a number.
+///
+/// # Arguments
+///
+/// * `bits` - The bit pattern.
+/// * `ty` - Its type; only 32 and 64 bits have a float type.
+pub(super) fn subnormal(bits: u64, ty: Ty) -> bool {
+    let fraction = match ty {
+        Ty::F32 | Ty::U32 => 23,
+        Ty::F64 | Ty::U64 => 52,
+        Ty::U8 | Ty::U16 | Ty::U128 => return false,
+    };
+    bits != 0 && bits >> fraction == 0
+}
+
 /// A float operation a cast names a width for, computed at that width.
 ///
 /// The cast is not a conversion. A scalar `fadd` of two bare registers

@@ -2,6 +2,7 @@
 //! writing values out.
 
 use super::*;
+use crate::analysis::decompile::floats::subnormal;
 use crate::analysis::decompile::frame::Access;
 
 /// Tells whether a variable is a machine register whose pending value
@@ -1040,11 +1041,7 @@ impl<'a> Exec<'_, 'a> {
             self.env.slot_bits.remove(&k);
             return;
         }
-        let access = match v {
-            _ if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() => Access::StoreFloat(ty),
-            Expr::Const(_) => Access::StoreConst(ty),
-            _ => Access::StoreInt(ty),
-        };
+        let access = Access::store(ty, &v);
         self.ctx.frame.note(k, access);
         if matches!(access, Access::StoreInt(_)) {
             self.forget_interface(k);
@@ -1217,7 +1214,9 @@ impl<'a> Exec<'_, 'a> {
     /// its base up, so their pending stores are written out first and
     /// their values forgotten ([`Exec::settle_frame_region`]). A float
     /// constant stored as an integer of its width (a dword copy of a
-    /// `float` slot) is its bits, not the number converted.
+    /// `float` slot) is its bits, not the number converted. A subnormal
+    /// stored as a float of its width is an integer or an address copied
+    /// through a float register ([`subnormal`]), stored as the integer.
     ///
     /// # Arguments
     ///
@@ -1225,13 +1224,14 @@ impl<'a> Exec<'_, 'a> {
     /// * `ty` - The store type.
     /// * `v` - The stored value.
     pub(in crate::analysis::decompile) fn store_at(&mut self, addr: Expr, ty: Ty, v: Expr) {
-        let v = match v {
+        let (ty, v) = match v {
             Expr::FConst(bits, fty)
-                if matches!(ty, Ty::U32 | Ty::U64) && fty.bits() == ty.bits() =>
+                if fty.bits() == ty.bits()
+                    && (matches!(ty, Ty::U32 | Ty::U64) || subnormal(bits, ty)) =>
             {
-                Expr::Const(bits)
+                (Ty::from_bits(ty.bits()), Expr::Const(bits))
             }
-            other => other,
+            other => (ty, other),
         };
         match addr {
             Expr::Sp(k) => self.slot_write(k, ty, v),

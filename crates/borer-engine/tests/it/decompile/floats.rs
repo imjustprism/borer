@@ -968,3 +968,62 @@ fn a_library_prototype_types_system_v_registers_by_class() {
     assert!(text.contains("*(uint32_t*)a1 = 0;"), "{text}");
     assert!(text.contains("return a2 + a2;"), "{text}");
 }
+
+/// An integer copied through a float register stays an integer.
+///
+/// `sub rsp,0x38; mov qword [rsp+0x20],0xc; movsd xmm0,[rsp+0x20]; movsd
+/// [rcx],xmm0; lea rcx,[rsp+0x20]; call 0x140001030; add rsp,0x38; ret`
+/// copies the eight bytes of 12 with `movsd`, a move that converts
+/// nothing: the slot the callee reads is an integer, it and the copy are
+/// 12, not the subnormal double `0x0.000000000000cp-1022`, and the text
+/// agrees with the emulator.
+#[test]
+fn an_integer_copied_through_a_float_register_stays_an_integer() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0xc7, 0x44, 0x24, 0x20, 0x0c, 0x00, 0x00, 0x00, // ASM: mov qword [rsp+0x20],0xc
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20, // ASM: movsd xmm0,[rsp+0x20]
+        0xf2, 0x0f, 0x11, 0x01, // ASM: movsd [rcx],xmm0
+        0x48, 0x8d, 0x4c, 0x24, 0x20, // ASM: lea rcx,[rsp+0x20]
+        0xe8, 0x0f, 0x00, 0x00, 0x00, // ASM: call 0x140001030
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x30, 0xcc);
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xc3, // ASM: ret
+    ]);
+    let text = runs_agree(&program64(&code), 0x1_4000_1000);
+    assert!(text.contains("\n*(uint64_t*)a1 = 12;\n"), "{text}");
+    assert!(text.contains("\nuint64_t local_10;\n"), "{text}");
+    assert!(text.contains("\nlocal_10 = 12;\n"), "{text}");
+    assert!(!text.contains("p-1022"), "{text}");
+}
+
+/// An address copied through a float register is its name, and a double
+/// copied the same way is still a double.
+///
+/// `movsd xmm0,[rip+0xff8]; movsd [rcx+0x108],xmm0; ret` copies the
+/// eight bytes at 0x140002000: when they hold the address of the function
+/// at 0x140001020 the field holds that function, not the subnormal
+/// `0x0.000014000102p-1022`; when they hold 2.5 it holds 2.5.
+#[test]
+fn an_address_copied_through_a_float_register_is_its_name() {
+    let mut code = vec![
+        0xf2, 0x0f, 0x10, 0x05, 0xf8, 0x0f, 0x00, 0x00, // ASM: movsd xmm0,[rip+0xff8]
+        0xf2, 0x0f, 0x11, 0x81, 0x08, 0x01, 0x00, 0x00, // ASM: movsd [rcx+0x108],xmm0
+        0xc3, // ASM: ret
+    ];
+    code.resize(0x20, 0xcc);
+    code.push(0xc3);
+    let address = program64_with_data(&code, &0x1_4000_1020u64.to_le_bytes());
+    let text = runs_agree(&address, 0x1_4000_1000);
+    assert!(
+        text.contains("\n*(uint64_t*)(a1 + 0x108) = sub_140001020;\n"),
+        "{text}"
+    );
+    let double = program64_with_data(&code, &2.5f64.to_le_bytes());
+    let text = runs_agree(&double, 0x1_4000_1000);
+    assert!(text.contains("\n*(double*)(a1 + 0x108) = 2.5;\n"), "{text}");
+}

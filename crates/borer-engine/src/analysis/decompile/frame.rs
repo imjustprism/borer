@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::choice::{Choices, Site};
 use super::expr::{Expr, Op, Ty};
+use super::floats::subnormal;
 
 /// Farthest a stack offset folds from the entry's, in bytes.
 ///
@@ -76,17 +77,40 @@ pub(super) enum Access {
     StoreFloat(Ty),
     /// A store of an integer constant at this type.
     StoreConst(Ty),
+    /// A store of an integer constant that reads as a subnormal float of
+    /// its width ([`subnormal`]): an integer or an address, never a float.
+    StoreBits(Ty),
     /// A store of any other value at this type.
     StoreInt(Ty),
 }
 
 impl Access {
+    /// Returns how a store of a value at a type uses its slot.
+    ///
+    /// A constant that reads as a subnormal float of its width is an
+    /// integer or an address ([`subnormal`]), never a float.
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - The store's type.
+    /// * `v` - The stored value.
+    pub(super) fn store(ty: Ty, v: &Expr) -> Self {
+        match v {
+            _ if matches!(ty, Ty::F32 | Ty::F64) || v.is_float() => Self::StoreFloat(ty),
+            Expr::Const(bits) if subnormal(*bits, ty) => Self::StoreBits(ty),
+            Expr::Const(_) => Self::StoreConst(ty),
+            _ => Self::StoreInt(ty),
+        }
+    }
+
     /// Returns the access's width in bits.
     fn bits(self) -> u8 {
         match self {
-            Self::Load(t) | Self::StoreFloat(t) | Self::StoreConst(t) | Self::StoreInt(t) => {
-                t.bits()
-            }
+            Self::Load(t)
+            | Self::StoreFloat(t)
+            | Self::StoreConst(t)
+            | Self::StoreBits(t)
+            | Self::StoreInt(t) => t.bits(),
         }
     }
 }
@@ -98,7 +122,8 @@ struct Votes {
     widths: BTreeSet<u8>,
     /// Some access read or wrote a float.
     float: bool,
-    /// Some access read an integer, or stored one that is no constant.
+    /// Some access read an integer, or stored one that is no constant or
+    /// reads as a subnormal float.
     int: bool,
     /// Some access stored a value that is no constant.
     stored: bool,
@@ -154,7 +179,8 @@ impl Frame {
                     v.narrow_store = true;
                 }
             }
-            Access::StoreConst(_) => {
+            Access::StoreConst(_) | Access::StoreBits(_) => {
+                v.int |= matches!(access, Access::StoreBits(_));
                 if bits >= 64 {
                     v.store64 = true;
                 }
