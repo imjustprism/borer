@@ -648,8 +648,9 @@ pub(in crate::program) fn give_back<'b>(
 /// Reads again the tables borer uses that the parser read through rows
 /// [`give_back`] changed.
 ///
-/// They are the debug directory, the load configuration and the exception
-/// table. Each is read as the parse read it, at the same bounded cost; one that
+/// They are the load configuration and the exception table; the debug
+/// directory is read from the file's own bytes once they are back
+/// ([`Late`]). Each is read as the parse read it, at the same bounded cost; one that
 /// fails to read now is dropped, as a permissive parse drops it.
 ///
 /// # Arguments
@@ -662,9 +663,7 @@ fn reread<'b>(
     bytes: &'b [u8],
     opts: &goblin::pe::options::ParseOptions,
 ) {
-    use goblin::pe::{
-        debug::DebugData, exception::ExceptionData, header, load_config::LoadConfigData,
-    };
+    use goblin::pe::{exception::ExceptionData, header, load_config::LoadConfigData};
     let Some(o) = pe.header.optional_header else {
         return;
     };
@@ -673,11 +672,6 @@ fn reread<'b>(
         o.windows_fields.file_alignment,
         &pe.sections,
     );
-    pe.debug_data = dirs.get_debug_table().and_then(|&d| {
-        caught(|| DebugData::parse_with_opts(bytes, d, rows, align, opts))
-            .ok()?
-            .ok()
-    });
     pe.load_config_data = dirs.get_load_config_table().and_then(|&d| {
         caught(|| LoadConfigData::parse_with_opts(bytes, d, rows, align, opts, pe.is_64))
             .ok()?

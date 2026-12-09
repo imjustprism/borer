@@ -930,28 +930,8 @@ pub(crate) fn from_pe(
     }
     let stamp = pe.header.coff_header.time_date_stamp;
     h.timestamp = (stamp != 0).then_some(stamp);
-    let (signed, signature) = certificates(pe, bytes, &mut h.lenient);
-    h.signed = Some(signed);
-    h.signature = signature;
     let pe_pointer = usize::try_from(pe.header.dos_header.pe_pointer).unwrap_or(usize::MAX);
     h.rich = rich_header(bytes, pe_pointer);
-    if let Some(cv) = pe
-        .debug_data
-        .as_ref()
-        .and_then(|d| d.codeview_pdb70_debug_info.as_ref())
-    {
-        let path =
-            crate::text::one_line(String::from_utf8_lossy(cv.filename).trim_end_matches('\0'));
-        let g = cv.signature;
-        let tail: String = g[8..].iter().map(|b| format!("{b:02X}")).collect();
-        let guid = format!(
-            "{:08X}{:04X}{:04X}{tail}",
-            u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
-            u16::from_le_bytes([g[4], g[5]]),
-            u16::from_le_bytes([g[6], g[7]])
-        );
-        h.debug_id = Some(format!("{path} (pdb {guid}{:X})", cv.age));
-    }
     let load_config = pe.load_config_data.as_ref().map(|l| &l.directory);
     let mapped_end = sections
         .iter()
@@ -1068,8 +1048,8 @@ pub(crate) fn from_pe(
 ///
 /// # Arguments
 ///
-/// * `pe` - The parsed image, whose header states the table.
-/// * `bytes` - The whole file.
+/// * `table` - The table's data directory entry, as the header states it.
+/// * `bytes` - The whole file, as the file holds it.
 /// * `notes` - Receives a warning when a table's first record is no
 ///   signature.
 ///
@@ -1077,15 +1057,11 @@ pub(crate) fn from_pe(
 ///
 /// `(false, None)` for a file with no table, a directory entry of no size
 /// among them, or one whose first record is no PKCS#7 signed data inside it.
-fn certificates(
-    pe: &PE<'_>,
+pub(crate) fn certificates(
+    table: Option<goblin::pe::data_directories::DataDirectory>,
     bytes: &[u8],
     notes: &mut Vec<String>,
 ) -> (bool, Option<crate::authenticode::Signature>) {
-    let table = pe
-        .header
-        .optional_header
-        .and_then(|o| o.data_directories.get_certificate_table().copied());
     let table = table.filter(|t| t.size != 0);
     let why = match table.map(|t| crate::authenticode::table(bytes, t.virtual_address, t.size)) {
         None => return (false, None),

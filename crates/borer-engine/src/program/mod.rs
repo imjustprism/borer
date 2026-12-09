@@ -1151,7 +1151,7 @@ impl Program {
         let file_len = from_usize(bytes.len());
         let mut names = Names::for_file(bytes.len());
         let mut fit = Fit::default();
-        let mut pdb_record: Option<crate::pdb::Record> = None;
+        let mut late: Option<pe::Late> = None;
         let mut relocs = crate::reloc::Relocs::default();
         let mut clr_dir: Option<(u32, u32)> = None;
         let mut arm_marks: Vec<(u64, crate::isa::a32::Mode)> = Vec::new();
@@ -1267,11 +1267,7 @@ impl Program {
                 headers.delay_imports = tables.delay_slots;
                 headers.import_names = name_imports(&mut symbols, &tables.marks, &mut names);
                 lenient.extend(headers.lenient.drain(..).chain(tables.notes));
-                pdb_record = pe
-                    .debug_data
-                    .as_ref()
-                    .and_then(|d| d.codeview_pdb70_debug_info.as_ref())
-                    .map(crate::pdb::Record::from_debug_info);
+                late = Some(pe::Late::of(pe));
             }
             goblin::Object::Elf(elf) => {
                 format = BinaryFormat::Elf;
@@ -1462,6 +1458,7 @@ impl Program {
         loosened.restore(&mut bytes, &mut headers.checksum);
         let debug = crate::dwarf::read_budgeted(&sections, &unmapped, &bytes, &mut names);
         headers.lenient = lenient.into_iter().chain(debug.note()).collect();
+        let pdb_record = late.and_then(|l| l.read(&bytes, &mut headers));
         headers.dropped_sections = fit.dropped;
         headers.truncated = fit.cut;
         let mut named = debug.subprograms;

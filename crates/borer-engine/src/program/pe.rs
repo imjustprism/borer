@@ -1423,6 +1423,89 @@ fn tls_slot(
     }
 }
 
+/// What a PE's readers by raw file offset need once the file has its own
+/// bytes back ([`Loosened::restore`]), so no answer they give depends on a
+/// data directory entry hidden from the parse.
+///
+/// They are the attribute certificate table ([`crate::headers::certificates`])
+/// and the debug directory's `CodeView` record.
+#[derive(Debug)]
+pub(super) struct Late {
+    /// The certificate table's entry, as the header states it.
+    certificates: Option<goblin::pe::data_directories::DataDirectory>,
+    /// The debug directory's entry.
+    debug: Option<goblin::pe::data_directories::DataDirectory>,
+    /// The parsed rows the debug directory is mapped through; empty without
+    /// one.
+    rows: Vec<goblin::pe::section_table::SectionTable>,
+    /// `FileAlignment`.
+    file_alignment: u32,
+}
+
+impl Late {
+    /// Takes what the late readers need from a parsed PE.
+    ///
+    /// # Arguments
+    ///
+    /// * `pe` - The parsed image.
+    pub(super) fn of(pe: &goblin::pe::PE<'_>) -> Self {
+        let o = pe.header.optional_header;
+        let dirs = o.map(|o| o.data_directories);
+        let debug = dirs.and_then(|d| d.get_debug_table().copied());
+        Self {
+            certificates: dirs.and_then(|d| d.get_certificate_table().copied()),
+            rows: debug.map(|_| pe.sections.clone()).unwrap_or_default(),
+            debug,
+            file_alignment: o.map_or(0, |o| o.windows_fields.file_alignment),
+        }
+    }
+
+    /// Reads the certificate table and the `CodeView` record from the file
+    /// into `h`.
+    ///
+    /// The record is read as a permissive parse reads it, the mode that
+    /// gives the strict parse's answer wherever that one succeeds.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The whole file, every byte the parse changed put back.
+    /// * `h` - The header facts: whether the file is signed, its signature
+    ///   and debug id, and a warning for a certificate record that is no
+    ///   signature.
+    ///
+    /// # Returns
+    ///
+    /// The PDB record the debug directory names.
+    pub(super) fn read(
+        self,
+        bytes: &[u8],
+        h: &mut crate::headers::Headers,
+    ) -> Option<crate::pdb::Record> {
+        let (signed, signature) =
+            crate::headers::certificates(self.certificates, bytes, &mut h.lenient);
+        h.signed = Some(signed);
+        h.signature = signature;
+        let opts =
+            super::file::pe_options().with_parse_mode(goblin::pe::options::ParseMode::Permissive);
+        let parse = |d| {
+            goblin::pe::debug::DebugData::parse_with_opts(
+                bytes,
+                d,
+                &self.rows,
+                self.file_alignment,
+                &opts,
+            )
+        };
+        let debug = caught(|| parse(self.debug?).ok()).ok().flatten()?;
+        let record = debug
+            .codeview_pdb70_debug_info
+            .as_ref()
+            .map(crate::pdb::Record::from_debug_info);
+        h.debug_id = record.as_ref().map(crate::pdb::Record::debug_id);
+        record
+    }
+}
+
 /// `(start, end)` virtual addresses of the code extents an unwind table
 /// states, `end` exclusive.
 pub(super) type Extents = Vec<(u64, u64)>;

@@ -97,6 +97,13 @@ impl Record {
         }
     }
 
+    /// Returns how the summary names the record: its path, then the key a
+    /// symbol server files it under ([`Record::symsrv_key`]).
+    #[must_use]
+    pub fn debug_id(&self) -> String {
+        format!("{} (pdb {})", self.path, self.symsrv_key())
+    }
+
     /// The string a symbol server files this PDB under.
     ///
     /// The GUID as its 32 uppercase hex digits with no dashes, then the age

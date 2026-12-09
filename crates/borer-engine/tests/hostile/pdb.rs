@@ -9,7 +9,10 @@ use borer_engine::analysis::{Analysis, Overlay};
 use borer_engine::pdb::{Outcome, Skip};
 use borer_engine::program::{Program, SymbolKind};
 
-use super::{IMAGE_BASE, LOAD_HEAP_PER_BYTE, measured, put16, put32, put64, serial};
+use super::{
+    DATA, IMAGE_BASE, LOAD_HEAP_PER_BYTE, PE_AT, Sec, load, measured, pe32, put16, put32, put64,
+    serial,
+};
 
 /// Companion PDB bytes from the single-module fuzz seed (`5,632` bytes after the 8-byte base).
 const ONE_MODULE_SEED: &[u8] = include_bytes!("../../../../fuzz/seeds/pdb/one-module");
@@ -523,4 +526,37 @@ fn duplicate_module_streams_and_deep_block_scopes_stay_linear() {
     );
     assert!(text.contains("pick("), "{text}");
     assert!(text.contains("// source: src/late.c:12"), "{text}");
+}
+
+/// A `CodeView` record over the export entry, at file offset `0xf8`, gives
+/// the file's GUID.
+///
+/// The record's first eight bytes are the entry, which is hidden from the
+/// parse, and the record was read from those zeroes: no debug id at all.
+/// The GUID's middle and the age are zero so the directory entries after it
+/// stay empty.
+#[test]
+fn a_codeview_record_over_the_export_entry_reads_the_files_guid() {
+    let _serial = serial();
+    const DEBUG_DIR: usize = 6;
+    const RDATA: u32 = 0x2000;
+    let mut rdata = vec![0u8; 0x200];
+    put32(&mut rdata, 12, 2);
+    put32(&mut rdata, 16, 30);
+    put32(&mut rdata, 24, 0xf8);
+    let mut b = pe32(
+        &[Sec::sound(".rdata", RDATA, rdata, DATA)],
+        &[(DEBUG_DIR, RDATA, 28)],
+    );
+    let record = PE_AT + 24 + 96;
+    assert_eq!(record, 0xf8);
+    b[record..record + 30].fill(0);
+    b[record..record + 4].copy_from_slice(b"RSDS");
+    b[record + 4..record + 8].copy_from_slice(&[0x44, 0x33, 0x22, 0x11]);
+    b[record + 24..record + 30].copy_from_slice(b"a.pdb\0");
+    let p = load(b);
+    assert_eq!(
+        p.headers.debug_id.as_deref(),
+        Some("a.pdb (pdb 112233440000000000000000000000000)")
+    );
 }
