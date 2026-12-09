@@ -10,6 +10,7 @@ mod loosen;
 pub(super) use loosen::Patch;
 use loosen::Tangle;
 pub(super) use loosen::{Loosened, give_back, loosen_pe, section_table};
+pub(crate) use loosen::{raw_rows, section_count};
 
 use super::{Symbol, SymbolKind, caught};
 use crate::headers::{ExportsUnread, ImportName, ImportOrigins, OrdinalName, TableAllowance};

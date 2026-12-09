@@ -8,7 +8,7 @@
 use super::{Match, Memory, Module, PAGE, Rebase};
 use crate::num::{u16_le, u32_le};
 use crate::program::Program;
-use crate::program::pe::pe_signature;
+use crate::program::pe::{pe_signature, raw_rows, section_count};
 
 /// The header fields that tell one build of a PE image from another.
 ///
@@ -171,19 +171,12 @@ fn check_headers(mem: &dyn Memory, base: u64, want: &PeStamp, sections: &[(u32, 
 /// The sections in table order, at most [`SECTIONS_MAX`]; `None` when
 /// the bytes do not start with PE headers or cut the table short.
 fn layout(bytes: &[u8]) -> Option<Vec<(u32, u32)>> {
-    let coff = pe_signature(bytes)?.checked_add(4)?;
-    let count = usize::from(u16_le(bytes, coff.checked_add(2)?)?).min(SECTIONS_MAX);
-    let opt_size = usize::from(u16_le(bytes, coff.checked_add(16)?)?);
-    let table = coff.checked_add(20)?.checked_add(opt_size)?;
-    (0..count)
-        .map(|i| {
-            let row = table.checked_add(i.checked_mul(40)?)?;
-            Some((
-                u32_le(bytes, row.checked_add(12)?)?,
-                u32_le(bytes, row.checked_add(8)?)?,
-            ))
-        })
-        .collect()
+    let count = section_count(bytes)?.min(SECTIONS_MAX);
+    let rows: Vec<(u32, u32)> = raw_rows(bytes)
+        .take(count)
+        .map(|r| (r.rva, r.vsize))
+        .collect();
+    (rows.len() == count).then_some(rows)
 }
 
 /// The file's first page of code as a loader maps it.

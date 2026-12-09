@@ -598,13 +598,33 @@ pub(in crate::program) fn section_table(bytes: &[u8]) -> Option<usize> {
     sig.checked_add(24)?.checked_add(optional)
 }
 
-/// One section table row as the file states it: where its file bytes are.
+/// One section table row as the file states it: where its bytes are in the
+/// file and in the image.
 #[derive(Clone, Copy)]
-struct RawRow {
+pub(crate) struct RawRow {
     /// `SizeOfRawData`, in bytes.
     raw: u32,
     /// `PointerToRawData`, a file offset.
     off: u32,
+    /// `VirtualSize`, in bytes.
+    pub(crate) vsize: u32,
+    /// `VirtualAddress`, an RVA.
+    pub(crate) rva: u32,
+}
+
+/// Returns a PE's `NumberOfSections`.
+///
+/// # Arguments
+///
+/// * `bytes` - The image from its first byte.
+///
+/// # Returns
+///
+/// The count, `None` when the bytes have no PE signature or end before it.
+pub(crate) fn section_count(bytes: &[u8]) -> Option<usize> {
+    pe_signature(bytes)
+        .and_then(|sig| u16_le(bytes, sig.checked_add(6)?))
+        .map(usize::from)
 }
 
 /// Returns the rows of a PE's section table as the file states them, as
@@ -617,16 +637,16 @@ struct RawRow {
 /// # Returns
 ///
 /// The rows in table order; none when the file has no section table.
-fn raw_rows(bytes: &[u8]) -> impl Iterator<Item = RawRow> + '_ {
+pub(crate) fn raw_rows(bytes: &[u8]) -> impl Iterator<Item = RawRow> + '_ {
     let table = section_table(bytes);
-    let count = pe_signature(bytes)
-        .and_then(|sig| u16_le(bytes, sig.checked_add(6)?))
-        .map_or(0, usize::from);
+    let count = section_count(bytes).unwrap_or(0);
     (0..count).map_while(move |k| {
         let row = bytes.get(table?.checked_add(k.checked_mul(SECTION_ROW)?)?..)?;
         Some(RawRow {
             raw: u32_le(row, 16)?,
             off: u32_le(row, 20)?,
+            vsize: u32_le(row, 8)?,
+            rva: u32_le(row, 12)?,
         })
     })
 }
