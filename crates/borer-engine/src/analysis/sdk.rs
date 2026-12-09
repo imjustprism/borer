@@ -479,15 +479,41 @@ pub fn pointed_interface(spelled: &str, depth: usize) -> Option<&'static Interfa
     (stars + under == depth).then(|| interface(tag)).flatten()
 }
 
-/// Returns what a function's parameters hand back: an `Iface **`, or the
-/// `void **` beside the function's one `REFIID`.
+/// Tells whether a parameter type is one pointer to a GUID.
+///
+/// That is `REFIID` or `REFCLSID` as the curated library spells them, or
+/// any type the headers resolve to one `_GUID *` (`const IID *`,
+/// `LPCLSID`, `LPCGUID`).
+///
+/// # Arguments
+///
+/// * `spelled` - The type as a declaration spells it.
+#[must_use]
+pub fn guid_pointer(spelled: &str) -> bool {
+    if matches!(spelled, "REFIID" | "REFCLSID") {
+        return true;
+    }
+    let (base, stars) = super::typelib::base_of(spelled);
+    let (tag, under) = TYPES
+        .get(base.as_str())
+        .map_or((Some(base.as_str()), 0), |t| (t.tag, t.stars));
+    tag == Some("_GUID") && stars + under == 1
+}
+
+/// Returns what a function's parameters hand back: an `Iface **`, or a
+/// `void **` an IID beside it names.
+///
+/// That IID is the function's one `REFIID`, wherever it stands
+/// (`DirectDrawCreateEx` takes it last), else the last GUID pointer before
+/// the `void **` ([`guid_pointer`]): the headers' table spells a class and
+/// an IID alike, and the class comes first.
 ///
 /// # Arguments
 ///
 /// * `types` - The parameter types as spelled, in order.
 #[must_use]
 pub fn outs_of(types: &[&str]) -> Vec<(usize, Out)> {
-    let riid = types
+    let stated = types
         .iter()
         .position(|t| *t == "REFIID")
         .filter(|_| types.iter().filter(|t| **t == "REFIID").count() == 1);
@@ -497,6 +523,8 @@ pub fn outs_of(types: &[&str]) -> Vec<(usize, Out)> {
         .filter_map(|(k, t)| match pointed_interface(t, 2) {
             Some(i) => Some((k, Out::Iface(i.name))),
             None => {
+                let before = || types.get(..k)?.iter().rposition(|t| guid_pointer(t));
+                let riid = stated.or_else(before);
                 matches!(*t, "void **" | "LPVOID *" | "PVOID *").then_some((k, Out::ByIid(riid?)))
             }
         })
@@ -653,8 +681,8 @@ fn declarator(ty: &str, n: &str) -> String {
 mod tests {
     use super::{
         BY_IID, DECLS, Guid, INTERFACES, NAMES, Out, STRUCTS, TYPES, WORDS, decl, declared, guid,
-        interface, interface_of_iid, outs_of, pointed_interface, pointee, spell, structure,
-        typedef,
+        guid_pointer, interface, interface_of_iid, outs_of, pointed_interface, pointee, spell,
+        structure, typedef,
     };
     use crate::analysis::typelib::{Conv, Os};
 
@@ -799,6 +827,22 @@ mod tests {
         assert!(pointed_interface("DWORD *", 1).is_none());
         let cocreate = ["REFCLSID", "LPUNKNOWN", "DWORD", "REFIID", "LPVOID *"];
         assert_eq!(outs_of(&cocreate), [(4, Out::ByIid(3))]);
+        let class_object = ["const IID *", "DWORD", "LPVOID", "const IID *", "LPVOID *"];
+        assert_eq!(outs_of(&class_object), [(4, Out::ByIid(3))]);
+        let ddraw = ["GUID *", "LPVOID *", "REFIID", "IUnknown *"];
+        assert_eq!(outs_of(&ddraw), [(1, Out::ByIid(2))]);
+        for t in [
+            "const IID *",
+            "LPCLSID",
+            "LPCGUID",
+            "struct _GUID *",
+            "REFIID",
+        ] {
+            assert!(guid_pointer(t), "{t}");
+        }
+        for t in ["GUID", "LPGUID *", "IID **", "DWORD *", "REFGUID"] {
+            assert!(!guid_pointer(t), "{t}");
+        }
         let device = [
             "IDXGIAdapter *",
             "UINT",

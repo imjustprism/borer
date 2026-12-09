@@ -81,8 +81,19 @@ fn creator() -> Program {
         0x48, 0x83, 0xc4, 0x48, // ASM: add rsp,0x48
         0xc3, // ASM: ret
     ]);
+    pe64(&code, "ole32.dll!CoCreateInstance")
+}
+
+/// Builds an x64 PE of `code` at 0x140001000 importing `import` at
+/// [`SLOT`], with the GUIDs at [`UNKNOWN`], [`IID`] and [`WRITABLE`].
+///
+/// # Arguments
+///
+/// * `code` - The bytes of `.text`.
+/// * `import` - The import's name.
+fn pe64(code: &[u8], import: &str) -> Program {
     let mut bytes = vec![0u8; 0x3000];
-    bytes[..code.len()].copy_from_slice(&code);
+    bytes[..code.len()].copy_from_slice(code);
     bytes[0x1010..0x1020].copy_from_slice(&UNKNOWN_BYTES);
     bytes[0x1020..0x1030].copy_from_slice(&D3D11_DEVICE);
     bytes[0x2000..0x2010].copy_from_slice(&D3D11_DEVICE);
@@ -99,7 +110,7 @@ fn creator() -> Program {
     );
     p.format = BinaryFormat::Pe;
     p.symbols = vec![Symbol {
-        name: "ole32.dll!CoCreateInstance".to_owned(),
+        name: import.to_owned(),
         addr: SLOT,
         kind: SymbolKind::Import,
     }];
@@ -192,4 +203,38 @@ fn a_wide_parameter_moves_the_guid_parameters_on_32_bit() {
         );
         assert!(!out.contains("0x402110 /*"), "{out}");
     }
+}
+
+/// `CoGetClassObject`, which the SDK table declares with `const IID *`
+/// for both its class and its IID, spells the class and types the local
+/// it hands back by the IID beside the `void **`.
+#[test]
+fn an_sdk_guid_pointer_is_a_guid_parameter() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+    ];
+    rip(&mut code, &[0x4c, 0x8d, 0x0d], IID); // ASM: lea r9,[rip+IID]
+    code.extend_from_slice(&[
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+        0xba, 0x01, 0x00, 0x00, 0x00, // ASM: mov edx,1
+    ]);
+    rip(&mut code, &[0x48, 0x8d, 0x0d], UNKNOWN); // ASM: lea rcx,[rip+UNKNOWN]
+    rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+SLOT]
+    code.extend_from_slice(&[
+        0x48, 0x8b, 0x4c, 0x24, 0x28, // ASM: mov rcx,[rsp+0x28]
+        0x48, 0x8b, 0x01, // ASM: mov rax,[rcx]
+        0xff, 0x50, 0x10, // ASM: call [rax+0x10]
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    let text = decompiled(&pe64(&code, "ole32.dll!CoGetClassObject"), 0x1_4000_1000);
+    assert!(
+        text.contains(
+            "CoGetClassObject(0x140002010 /* {12345678-9ABC-DEF0-1122-334455667788} */, 1, NULL, &IID_ID3D11Device, &"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("->Release()"), "{text}");
 }

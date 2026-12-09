@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::abi::{self, Conv};
 use super::expr::{Expr, Key, Names, negative_magnitude};
 use super::lift::{
-    ArgAt, Call, Callee, EffectKind, Shown, guid_type, import_decl, import_tables, param_positions,
+    ArgAt, Call, Callee, EffectKind, Shown, import_decl, import_tables, param_positions,
 };
 use super::literal::spelled_guid;
 use super::{Analysis, Overlay, decompiled_cached, name_of};
@@ -262,7 +262,7 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
 }
 
 /// Spells the GUID beside each bare address a call passes for a GUID
-/// parameter ([`guid_type`]) of its declaration, as the text does
+/// parameter ([`crate::analysis::sdk::guid_pointer`]) of its declaration, as the text does
 /// ([`spelled_guid`]).
 ///
 /// # Arguments
@@ -278,7 +278,7 @@ fn spell_guids(program: &Program, decl: Option<&'static Decl>, bitness: u32, arg
     };
     for (at, param) in param_positions(decl, bitness, program.format) {
         if let Some(arg) = args.get_mut(at)
-            && guid_type(param.ty)
+            && crate::analysis::sdk::guid_pointer(param.ty)
             && arg.text.starts_with("0x")
             && let Some(text) = arg.value.and_then(|v| spelled_guid(program, v))
         {

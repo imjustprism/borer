@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::analysis::decompile::literal::spelled_guid;
+use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
 
 /// What a declaration states a callee hands back.
@@ -259,19 +260,6 @@ pub(super) fn arg_value(text: &str) -> Option<u64> {
     Some(if negative { v.wrapping_neg() } else { v })
 }
 
-/// Tells whether a parameter type is a pointer to a GUID: `REFIID`,
-/// `REFCLSID`, `REFGUID` or a `GUID *`.
-///
-/// # Arguments
-///
-/// * `ty` - The parameter's type as the declaration spells it.
-pub(in crate::analysis::decompile) fn guid_type(ty: &str) -> bool {
-    matches!(
-        ty,
-        "REFIID" | "REFCLSID" | "REFGUID" | "GUID *" | "const GUID *" | "LPGUID" | "LPCGUID"
-    )
-}
-
 /// Spells a value read as a signed integer of `bits` as a negative number,
 /// when it is one of small magnitude.
 ///
@@ -386,7 +374,7 @@ impl Exec<'_, '_> {
             let named = match (param.group.and_then(typelib::group), pass) {
                 (Some(g), _) => typelib::render(g, v, pass.map_or(word, |p| p.bits(word)).max(8)),
                 (None, Some(Pass::Pointer)) if v == 0 => Some("NULL".to_owned()),
-                (None, Some(Pass::Pointer)) if guid_type(param.ty) => {
+                (None, Some(Pass::Pointer)) if sdk::guid_pointer(param.ty) => {
                     spelled_guid(self.ctx.program, v)
                 }
                 (None, Some(Pass::Int { bits, signed: true })) => negative(v, bits),
