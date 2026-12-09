@@ -29,7 +29,7 @@ use borer_engine::progress::Workers;
 
 use super::{
     BASE_RELOC_DIR, CODE, DATA, HEADERS, IMAGE_BASE, OPTIONAL, PE_AT, Sec, elfgen, load, measured,
-    pe, pe32, put16, put32, serial, text,
+    pe, pe32, put16, put32, put64, serial, text,
 };
 
 /// The exception directory's slot.
@@ -565,11 +565,16 @@ fn a_base_relocation_block_past_the_table_keeps_its_entries_on_any_host() {
     );
 }
 
-/// Discovery over a base relocation table of two million distinct words
-/// holds less than four bytes of heap per file byte beyond the same image
-/// without the table, and finds the same functions.
+/// Discovery over two million distinct relocated words stays under the
+/// heap bar and seeds functions from the relocated words alone.
 ///
-/// Each of 512 blocks names every byte of one page of `.data`. Discovery
+/// It holds less than four bytes of heap per file byte beyond the same
+/// image without the table.
+///
+/// Each of 512 blocks names every byte of one page of `.data`; three
+/// relocated words there point at functions, and a fourth word on the page
+/// past the table's points at one only the image without the table, which
+/// reads every word as a pointer, finds. Discovery
 /// held each word in a list, a hash set and a spill tree at once, and read
 /// the table a second time for its relocation seeds: about 20 bytes per
 /// byte of table.
@@ -579,7 +584,7 @@ fn a_table_of_millions_of_distinct_relocations_keeps_discovery_small() {
     const PAGES: u32 = 512;
     const DATA_RVA: u32 = 0x2000;
     const BLOCK: usize = 8 + 2 * 4096;
-    let reloc_rva = DATA_RVA + PAGES * 0x1000;
+    let reloc_rva = DATA_RVA + (PAGES + 1) * 0x1000;
     let mut reloc = vec![0u8; BLOCK * 512];
     for (k, block) in reloc.chunks_exact_mut(BLOCK).enumerate() {
         let page = DATA_RVA + u32::try_from(k).expect("fits") * 0x1000;
@@ -590,11 +595,21 @@ fn a_table_of_millions_of_distinct_relocations_keeps_discovery_small() {
         }
     }
     let size = u32::try_from(reloc.len()).expect("fits");
+    let mut code = text();
+    let mut data = vec![0u8; 0x20_1000];
+    for (k, slot) in [0, 8, 16, 0x20_0000].into_iter().enumerate() {
+        code[6 + k * 6..12 + k * 6].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]); // ASM: push rbp; mov rbp, rsp; pop rbp; ret
+        put64(
+            &mut data,
+            slot,
+            IMAGE_BASE + 0x1006 + 6 * u64::try_from(k).expect("fits"),
+        );
+    }
     let image = |dirs: &[(usize, u32, u32)]| {
         pe(
             &[
-                Sec::sound(".text", 0x1000, text(), CODE),
-                Sec::sound(".data", DATA_RVA, vec![0u8; 0x20_0000], DATA),
+                Sec::sound(".text", 0x1000, code.clone(), CODE),
+                Sec::sound(".data", DATA_RVA, data.clone(), DATA),
                 Sec::sound(".reloc", reloc_rva, reloc.clone(), DATA),
             ],
             dirs,
@@ -612,8 +627,10 @@ fn a_table_of_millions_of_distinct_relocations_keeps_discovery_small() {
     let (none, base, plain) = heap(image(&[]));
     let (words, extra, found) = heap(tabled);
     println!("analysis heap: no table {base}, table {extra}, file {len}");
-    assert_eq!((none, words), (0, 512 * 4096 - 7));
-    assert_eq!(found, plain);
+    assert_eq!((none, words), (0, 512 * 4096));
+    let seeded = [0x1000, 0x1006, 0x100c, 0x1012].map(|rva| IMAGE_BASE + rva);
+    assert_eq!(found, seeded);
+    assert_eq!(plain, [seeded.as_slice(), &[IMAGE_BASE + 0x1018]].concat());
     assert!(
         extra < base + 4 * len,
         "{words} relocated words held {extra} bytes, the image without them {base}"
