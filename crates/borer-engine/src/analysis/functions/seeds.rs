@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::sets::{AddrSet, Covered};
 use super::{SEEDS_MAX, push_site};
 use crate::analysis::{Function, RefKind, RefSite, le_word, pointer_size, read_word};
-use crate::fxmap::FxHashSet;
 use crate::isa::x86::{FlowControl, Instruction, OpKind, Register};
 use crate::num::{from_usize, saturating_usize};
 use crate::program::{Program, Section};
@@ -176,21 +175,21 @@ pub(super) fn record_table_refs(
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `sites` - The relocated words ([`Program::relocated_words`]), in
+///   address order.
 /// * `covered` - The blocks found so far.
 ///
 /// # Returns
 ///
 /// The targets, at most [`SEEDS_MAX`].
-pub(super) fn reloc_seeds(program: &Program, covered: &Covered) -> Vec<u64> {
+pub(super) fn reloc_seeds(program: &Program, sites: &[u64], covered: &Covered) -> Vec<u64> {
     /// Farthest below its table a case label lies.
     const CASES_REACH: u64 = 0x1_0000;
     let word = pointer_size(program);
-    let mut sites: Vec<u64> = program
-        .relocated_words()
-        .into_iter()
-        .filter(|&va| crate::analysis::is_executable_va(program, va) && !covered.contains(va))
-        .collect();
-    sites.sort_unstable();
+    let sites = sites
+        .iter()
+        .copied()
+        .filter(|&va| crate::analysis::is_executable_va(program, va) && !covered.contains(va));
     let mut out = Vec::new();
     let mut run: Vec<(u64, u64)> = Vec::new();
     let flush = |run: &mut Vec<(u64, u64)>, out: &mut Vec<u64>| {
@@ -283,13 +282,13 @@ fn inside_text(data: &[u8], at: usize, len: usize) -> bool {
 ///
 /// * `program` - The loaded image; every non-executable section is scanned
 ///   in word-sized steps.
-/// * `sites` - The relocation sites, when the image has any: only a word
-///   the loader relocates is a pointer then.
+/// * `sites` - The relocation sites in address order, when the image has
+///   any: only a word the loader relocates is a pointer then.
 ///
 /// # Returns
 ///
 /// The pointed-to addresses in scan order, at most [`SEEDS_MAX`].
-pub(super) fn pointer_seeds(program: &Program, sites: Option<&FxHashSet<u64>>) -> Vec<u64> {
+pub(super) fn pointer_seeds(program: &Program, sites: Option<&[u64]>) -> Vec<u64> {
     let word = saturating_usize(pointer_size(program));
     let mut out = Vec::new();
     'sec: for s in &program.sections {
@@ -297,7 +296,8 @@ pub(super) fn pointer_seeds(program: &Program, sites: Option<&FxHashSet<u64>>) -
             continue;
         };
         for (k, chunk) in data.chunks_exact(word).enumerate() {
-            if sites.is_some_and(|set| !set.contains(&(s.va.0 + from_usize(k * word)))) {
+            if sites.is_some_and(|set| set.binary_search(&(s.va.0 + from_usize(k * word))).is_err())
+            {
                 continue;
             }
             let v = le_word(program, chunk);

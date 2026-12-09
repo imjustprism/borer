@@ -269,8 +269,9 @@ pub(super) struct WalkState<'a> {
     /// `__except` filters and handlers some function's scope table claims:
     /// the function's own code, never a seed.
     pub(super) handlers: FxHashSet<u64>,
-    /// Where the loader patches an absolute address: inside an
-    /// instruction's displacement or immediate, never where one starts.
+    /// Where the loader patches an absolute address inside the code bits:
+    /// inside an instruction's displacement or immediate, never where one
+    /// starts.
     pub(super) reloc_sites: Arc<AddrSet>,
     /// Whether the image relocates anything at all.
     pub(super) relocatable: bool,
@@ -1434,8 +1435,8 @@ pub(super) struct Known<'a> {
     /// Code each function owns that its instructions do not reach, by
     /// entry.
     pub(super) extra_roots: &'a FxHashMap<u64, Vec<u64>>,
-    /// Where the loader patches an absolute address, or `None` when the
-    /// image relocates nothing.
+    /// Where the loader patches an absolute address inside the code bits,
+    /// or `None` when the image relocates nothing.
     pub(super) reloc_sites: Option<&'a AddrSet>,
     /// The entries of the current guess list, each held to the guess cap.
     pub(super) guessed: &'a FxHashSet<u64>,

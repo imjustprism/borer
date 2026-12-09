@@ -294,6 +294,15 @@ impl AddrSet {
         }
     }
 
+    /// Adds `va` when the bits cover it and leaves any other address out.
+    ///
+    /// # Arguments
+    ///
+    /// * `va` - Any address.
+    pub(super) fn insert_in_bits(&mut self, va: u64) {
+        self.bits.put(va, true);
+    }
+
     /// Finds the first address in the set after `va`.
     ///
     /// # Arguments

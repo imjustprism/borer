@@ -14,7 +14,7 @@ pub(crate) use loosen::{raw_rows, section_count, section_table};
 
 use super::{Symbol, SymbolKind, caught};
 use crate::headers::{ExportsUnread, ImportName, ImportOrigins, OrdinalName, TableAllowance};
-use crate::num::{from_usize, u16_le, u32_le, word_le};
+use crate::num::{from_usize, saturating_usize, u16_le, u32_le, word_le};
 
 /// Most descriptors and entries an import or delay-load table may name
 /// before it is refused.
@@ -204,6 +204,28 @@ pub(super) fn sound_section_table(
 /// The address, or `None` when it does not fit 64 bits.
 pub(crate) fn rva_to_va(image_base: u64, rva: u32) -> Option<u64> {
     image_base.checked_add(u64::from(rva))
+}
+
+/// Splits a PE base relocation table into its blocks: each block's page
+/// RVA and its two-byte entries.
+///
+/// The walk ends at a block whose stated size is under its 8-byte header
+/// or would carry the offset past the address space; a block the table
+/// ends inside keeps the entries the table holds.
+///
+/// # Arguments
+///
+/// * `table` - The table's bytes.
+pub(super) fn base_reloc_blocks(table: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        let page = u32_le(table, at)?;
+        let block = saturating_usize(u64::from(u32_le(table, at.checked_add(4)?)?));
+        let next = at.checked_add(block).filter(|_| block >= 8)?;
+        let entries = table.get(at.checked_add(8)?..next.min(table.len()))?;
+        at = next;
+        Some((page, entries))
+    })
 }
 
 /// Reads a NUL-terminated name at a file offset, cut to its

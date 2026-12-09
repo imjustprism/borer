@@ -544,10 +544,9 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     let mut starts = AddrSet::new(program);
     starts.extend(seeds.iter().copied());
     let relocated = program.relocated_words();
-    let relocated_all: FxHashSet<u64> = relocated.iter().copied().collect();
     let mut reloc_sites = AddrSet::new(program);
     for &va in &relocated {
-        reloc_sites.insert(va);
+        reloc_sites.insert_in_bits(va);
     }
     let mut extra_roots: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
     for (parent, at) in crate::unwind::continuations(program) {
@@ -603,7 +602,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     let covered = st.take_covered();
     let mut ptr_seeds: Vec<u64> = pointer_seeds(
         program,
-        (!relocated_all.is_empty()).then_some(&relocated_all),
+        (!relocated.is_empty()).then_some(relocated.as_slice()),
     )
     .into_iter()
     .filter(|&p| !covered.contains(p) && st.fresh(p))
@@ -614,7 +613,7 @@ pub(crate) fn discover(program: &Program, bitness: u32, lanes: usize) -> Analysi
     phases.mark("discover pointer seeds");
     let covered = st.take_covered();
     let spans = Covered::ranges(program, &st.functions);
-    let mut reloc: Vec<u64> = reloc_seeds(program, &covered)
+    let mut reloc: Vec<u64> = reloc_seeds(program, &relocated, &covered)
         .into_iter()
         .filter(|&p| !spans.contains(p) && st.fresh(p))
         .collect();

@@ -28,7 +28,8 @@ pub use file::{
 };
 use file::{Take, magic_name, parse_object, read_program_bytes};
 use pe::{
-    SANE_MAX, directory_entry, loosen_pe, name_imports, pe_symbols, rva_to_va, sound_section_table,
+    SANE_MAX, base_reloc_blocks, directory_entry, loosen_pe, name_imports, pe_symbols, rva_to_va,
+    sound_section_table,
 };
 
 /// Container format of the loaded file.
@@ -1625,11 +1626,13 @@ impl Program {
     ///
     /// # Returns
     ///
-    /// The fixed-up words' addresses, in table order for a PE and address
-    /// order for an ELF or a Mach-O; empty for any other file or one with no
-    /// relocations. A PE's are every word its table holds, two bytes of the
-    /// file each, so the file's size bounds them; a PE word whose address
-    /// would pass the top of the address space ([`rva_to_va`]) is left out.
+    /// The fixed-up words' addresses in address order, each once; empty for
+    /// any other file or one with no relocations. An ELF's and a Mach-O's
+    /// are capped where [`crate::reloc`] reads them. A PE's need no cap: each
+    /// takes two bytes of its table and only a word the file's bytes hold
+    /// counts, so the file's size bounds them; a PE word whose address would
+    /// pass the top of the address space ([`rva_to_va`]) or that no file
+    /// byte holds is left out.
     #[must_use]
     pub fn relocated_words(&self) -> Vec<u64> {
         /// `IMAGE_REL_BASED_HIGHLOW`, a 32-bit address.
@@ -1656,30 +1659,24 @@ impl Program {
             return out;
         };
         let wanted = if self.is_64 { DIR64 } else { HIGHLOW };
-        let mut at = 0usize;
-        while at + 8 <= table.len() {
-            let (Some(page), Some(block)) = (u32_le(table, at), u32_le(table, at + 4)) else {
-                break;
-            };
-            let block = saturating_usize(u64::from(block));
-            if block < 8 {
-                break;
-            }
-            let Some(next) = at.checked_add(block) else {
-                break;
-            };
-            let end = next.min(table.len());
-            let page = rva_to_va(self.image_base, page);
-            for e in table[at + 8..end].chunks_exact(2) {
-                let entry = u16::from_le_bytes([e[0], e[1]]);
-                if entry >> 12 == wanted
-                    && let Some(va) = page.and_then(|p| p.checked_add(u64::from(entry & 0xfff)))
-                {
-                    out.push(va);
-                }
-            }
-            at = next;
-        }
+        let word = if self.is_64 { 8 } else { 4 };
+        let words = || {
+            base_reloc_blocks(table)
+                .flat_map(move |(page, entries)| {
+                    let page = rva_to_va(self.image_base, page);
+                    entries.chunks_exact(2).filter_map(move |e| {
+                        let entry = u16::from_le_bytes([e[0], e[1]]);
+                        (entry >> 12 == wanted)
+                            .then(|| page?.checked_add(u64::from(entry & 0xfff)))
+                            .flatten()
+                    })
+                })
+                .filter(|&va| self.read_va(va, word).is_some())
+        };
+        out.reserve_exact(words().count());
+        out.extend(words());
+        out.sort_unstable();
+        out.dedup();
         out
     }
 

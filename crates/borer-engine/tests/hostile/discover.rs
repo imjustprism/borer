@@ -15,8 +15,10 @@
 //! The address bits discovery keeps are sized by the code the file holds:
 //! not per walker thread, not by a section's stated memory size, and not
 //! once per section that maps the same file bytes. A base relocation table
-//! of more than a million words gives discovery every word, and a block
-//! whose stated size runs past the address space ends the table there.
+//! of more than a million entries is read to its last word, a block whose
+//! stated size runs past the address space ends the table there, and a
+//! table of millions of distinct words costs discovery no more than one
+//! word of heap per word of file it names.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -500,11 +502,12 @@ fn a_section_table_that_overstates_code_sizes_no_bits() {
     );
 }
 
-/// A base relocation table of more than a million words in one page block
-/// yields every word, the last one too.
+/// A base relocation table of more than a million entries in one page
+/// block yields its last word too, each word once.
 ///
 /// The reader stopped at 2^20 words and said nothing, so discovery took the
-/// first 1,048,576 of these 1,048,577 for the whole table.
+/// first 1,048,576 of these 1,048,577 entries for the whole table and never
+/// saw the word only the last one names.
 #[test]
 fn a_base_relocation_table_past_a_million_words_is_read_whole() {
     let _serial = serial();
@@ -524,10 +527,10 @@ fn a_base_relocation_table_past_a_million_words_is_read_whole() {
         ],
         &[(BASE_RELOC_DIR, RELOC, u32::try_from(BLOCK).expect("fits"))],
     ));
-    let words = p.relocated_words();
-    assert_eq!(words.len(), 1_048_577);
-    assert_eq!(words.first(), Some(&(IMAGE_BASE + 0x1008)));
-    assert_eq!(words.last(), Some(&(IMAGE_BASE + 0x1010)));
+    assert_eq!(
+        p.relocated_words(),
+        vec![IMAGE_BASE + 0x1008, IMAGE_BASE + 0x1010]
+    );
 }
 
 /// A base relocation block whose stated size would wrap a 32-bit `usize`
@@ -557,5 +560,60 @@ fn a_base_relocation_block_past_the_address_space_ends_the_table() {
     assert_eq!(
         p.relocated_words(),
         vec![IMAGE_BASE + 0x1008, IMAGE_BASE + 0x1010]
+    );
+}
+
+/// Discovery over a base relocation table of two million distinct words
+/// holds less than four bytes of heap per file byte beyond the same image
+/// without the table, and finds the same functions.
+///
+/// Each of 512 blocks names every byte of one page of `.data`. Discovery
+/// held each word in a list, a hash set and a spill tree at once, and read
+/// the table a second time for its relocation seeds: about 20 bytes per
+/// byte of table.
+#[test]
+fn a_table_of_millions_of_distinct_relocations_keeps_discovery_small() {
+    let _held = serial();
+    const PAGES: u32 = 512;
+    const DATA_RVA: u32 = 0x2000;
+    const BLOCK: usize = 8 + 2 * 4096;
+    let reloc_rva = DATA_RVA + PAGES * 0x1000;
+    let mut reloc = vec![0u8; BLOCK * 512];
+    for (k, block) in reloc.chunks_exact_mut(BLOCK).enumerate() {
+        let page = DATA_RVA + u32::try_from(k).expect("fits") * 0x1000;
+        put32(block, 0, page);
+        put32(block, 4, u32::try_from(BLOCK).expect("fits"));
+        for off in 0..4096u16 {
+            put16(block, 8 + usize::from(off) * 2, 0xa000 | off);
+        }
+    }
+    let size = u32::try_from(reloc.len()).expect("fits");
+    let image = |dirs: &[(usize, u32, u32)]| {
+        pe(
+            &[
+                Sec::sound(".text", 0x1000, text(), CODE),
+                Sec::sound(".data", DATA_RVA, vec![0u8; 0x20_0000], DATA),
+                Sec::sound(".reloc", reloc_rva, reloc.clone(), DATA),
+            ],
+            dirs,
+        )
+    };
+    let heap = |bytes: Vec<u8>| {
+        let p = load(bytes);
+        let words = p.relocated_words().len();
+        let (a, extra) = measured(|| Analysis::compute(&p));
+        let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
+        (words, extra, entries)
+    };
+    let tabled = image(&[(BASE_RELOC_DIR, reloc_rva, size)]);
+    let len = tabled.len();
+    let (none, base, plain) = heap(image(&[]));
+    let (words, extra, found) = heap(tabled);
+    println!("analysis heap: no table {base}, table {extra}, file {len}");
+    assert_eq!((none, words), (0, 512 * 4096 - 7));
+    assert_eq!(found, plain);
+    assert!(
+        extra < base + 4 * len,
+        "{words} relocated words held {extra} bytes, the image without them {base}"
     );
 }
