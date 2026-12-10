@@ -657,3 +657,48 @@ fn an_arm64_exception_table_is_charged_to_the_tables_allowance() {
         64_768,
     );
 }
+
+/// An x64 exception table of one function and 1,170 chunks whose unwind
+/// info is chained, `21 00 00 00` and the function's entry, reserves one
+/// extent an entry.
+///
+/// The count that reserved the tables took every entry for a function as
+/// well as each chained one for a chunk, so the exception table was charged
+/// 2,341 extents, 320 symbols, for the 1,171 it holds.
+#[test]
+fn chained_unwind_entries_are_counted_as_they_are_read() {
+    const CHUNKS: usize = 1_170;
+    let _serial = serial();
+    let mut xdata = vec![0u8; 0x20];
+    xdata[0] = 1;
+    xdata[0x10] = 0x21;
+    put32(&mut xdata, 0x14, 0x1000);
+    put32(&mut xdata, 0x18, 0x1006);
+    put32(&mut xdata, 0x1c, RDATA);
+    let mut pdata = vec![0u8; 12 * (1 + CHUNKS)];
+    put32(&mut pdata, 0, 0x1000);
+    put32(&mut pdata, 4, 0x1006);
+    put32(&mut pdata, 8, RDATA);
+    for k in 1..=CHUNKS {
+        let begin = 0x1100 + 2 * u32::try_from(k).expect("fits");
+        put32(&mut pdata, 12 * k, begin);
+        put32(&mut pdata, 12 * k + 4, begin + 1);
+        put32(&mut pdata, 12 * k + 8, RDATA + 0x10);
+    }
+    let len = u32::try_from(pdata.len()).expect("fits");
+    let secs = [
+        Sec::sound(".text", 0x1000, text(), CODE),
+        Sec::sound(".xdata", RDATA, xdata, DATA),
+        Sec::sound(".pdata", PDATA_AT, pdata, DATA),
+    ];
+    let p = load(pe(&secs, &[(EXCEPTION_DIR, PDATA_AT, len)]));
+    assert_eq!(
+        p.function_ranges,
+        [(IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1006)]
+    );
+    let chunks = &p.headers.chained_chunks;
+    assert_eq!(chunks.len(), 1_170);
+    assert_eq!(chunks[0], (IMAGE_BASE + 0x1102, IMAGE_BASE + 0x1103));
+    assert_eq!(chunks[1_169], (IMAGE_BASE + 0x1a24, IMAGE_BASE + 0x1a25));
+    assert_eq!(p.headers.table_allowance.exceptions, 160);
+}

@@ -1603,25 +1603,68 @@ enum Unwound {
     Chunk((u64, u64)),
 }
 
+/// What one exception entry adds to the tables, decided once from the
+/// entry alone ([`x64_kind`], [`arm64_kind`]), so that the count that
+/// reserves the tables and the read that fills them agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A function start that registers no handler.
+    Function,
+    /// A function start whose unwind info names a handler.
+    Handler,
+    /// An extent that is no function start.
+    Chunk,
+}
+
+/// What each table reserves for an exception directory's entries
+/// ([`count`]).
+#[derive(Debug, Default)]
+struct Counted {
+    /// The functions the entries may yield.
+    functions: usize,
+    /// The handlers the entries may yield.
+    handlers: usize,
+    /// The chunks the entries may yield.
+    chunks: usize,
+}
+
+/// Returns what the tables reserve for the entries of `kinds`.
+///
+/// # Arguments
+///
+/// * `kinds` - Each entry's kind in table order, `None` for one that adds
+///   nothing.
+fn count(kinds: impl Iterator<Item = Option<Kind>>) -> Counted {
+    let mut c = Counted::default();
+    for kind in kinds {
+        let (functions, handlers, chunks) = match kind {
+            Some(Kind::Function) => (1, 0, 0),
+            Some(Kind::Handler) => (1, 1, 0),
+            Some(Kind::Chunk) => (0, 0, 1),
+            None => (0, 0, 0),
+        };
+        c.functions = c.functions.saturating_add(functions);
+        c.handlers = c.handlers.saturating_add(handlers);
+        c.chunks = c.chunks.saturating_add(chunks);
+    }
+    c
+}
+
 /// Returns the tables of the entries `entries` yields, each reserved for
-/// the most of its kind the caller counted without parsing an entry.
+/// the most of its kind [`count`] counted.
 ///
 /// The counts are upper bounds, so that no table grows by doubling and none
 /// is held twice while it moves.
 ///
 /// # Arguments
 ///
-/// * `(functions, handlers, chunks)` - The most functions, handlers and
-///   chunks the entries may yield.
+/// * `counted` - What the entries may yield.
 /// * `entries` - The directory's entries.
-fn gather(
-    (functions, handlers, chunks): (usize, usize, usize),
-    entries: impl Iterator<Item = Unwound>,
-) -> Unwinds {
+fn gather(counted: &Counted, entries: impl Iterator<Item = Unwound>) -> Unwinds {
     let mut out = Unwinds {
-        functions: Vec::with_capacity(functions),
-        handlers: Vec::with_capacity(handlers),
-        chunks: Vec::with_capacity(chunks),
+        functions: Vec::with_capacity(counted.functions),
+        handlers: Vec::with_capacity(counted.handlers),
+        chunks: Vec::with_capacity(counted.chunks),
     };
     for entry in entries {
         match entry {
@@ -1668,10 +1711,7 @@ pub(super) fn arm64_pdata(
     base: u64,
     sections: &[super::Section],
 ) -> Unwinds {
-    use goblin::pe::exception::{
-        ARM64_PDATA_PACKED_UNWIND_FRAGMENT, ARM64_PDATA_PACKED_UNWIND_FUNCTION,
-        ARM64_PDATA_REF_TO_FULL_XDATA, Arm64UnwindInfo,
-    };
+    use goblin::pe::exception::Arm64UnwindInfo;
     let Some(o) = pe.header.optional_header else {
         return Unwinds::default();
     };
@@ -1691,44 +1731,47 @@ pub(super) fn arm64_pdata(
     };
     let layout = Layout::new(pe, bytes, base, sections);
     let entry = |rf: goblin::pe::exception::Arm64RuntimeFunction| {
-        let (len, fragment) = match rf.flag() {
-            ARM64_PDATA_PACKED_UNWIND_FUNCTION => (rf.function_length(), false),
-            ARM64_PDATA_PACKED_UNWIND_FRAGMENT => (rf.function_length(), true),
-            ARM64_PDATA_REF_TO_FULL_XDATA => {
-                let at = layout.map(rf.unwind_data_rva())?;
-                (
-                    Arm64UnwindInfo::parse(bytes, at.off)
-                        .ok()?
-                        .header
-                        .function_length(),
-                    false,
-                )
-            }
-            _ => return None,
+        let kind = arm64_kind(rf.flag())?;
+        let len = if rf.flag() == goblin::pe::exception::ARM64_PDATA_REF_TO_FULL_XDATA {
+            let at = layout.map(rf.unwind_data_rva())?;
+            Arm64UnwindInfo::parse(bytes, at.off)
+                .ok()?
+                .header
+                .function_length()
+        } else {
+            rf.function_length()
         };
         let start = base.checked_add(u64::from(rf.begin_address))?;
         let end = start
             .checked_add(u64::from(len))
             .filter(|&end| end > start)?;
-        Some(if fragment {
-            Unwound::Chunk((start, end))
-        } else {
-            Unwound::Function((start, end), None)
+        Some(match kind {
+            Kind::Chunk => Unwound::Chunk((start, end)),
+            Kind::Function | Kind::Handler => Unwound::Function((start, end), None),
         })
     };
     let rows = || ex.functions_arm64().flatten();
-    let chunks = rows()
-        .filter(|rf| rf.flag() == ARM64_PDATA_PACKED_UNWIND_FRAGMENT)
-        .count();
-    let functions = rows()
-        .filter(|rf| {
-            matches!(
-                rf.flag(),
-                ARM64_PDATA_PACKED_UNWIND_FUNCTION | ARM64_PDATA_REF_TO_FULL_XDATA
-            )
-        })
-        .count();
-    gather((functions, 0, chunks), rows().filter_map(entry))
+    let counted = count(rows().map(|rf| arm64_kind(rf.flag())));
+    gather(&counted, rows().filter_map(entry))
+}
+
+/// Returns what an ARM64 exception entry adds by its flag: a packed
+/// function or one whose `.xdata` record states it a function, a packed
+/// fragment a chunk, and the reserved flag nothing.
+///
+/// # Arguments
+///
+/// * `flag` - The entry's two-bit flag.
+fn arm64_kind(flag: u32) -> Option<Kind> {
+    use goblin::pe::exception::{
+        ARM64_PDATA_PACKED_UNWIND_FRAGMENT, ARM64_PDATA_PACKED_UNWIND_FUNCTION,
+        ARM64_PDATA_REF_TO_FULL_XDATA,
+    };
+    match flag {
+        ARM64_PDATA_PACKED_UNWIND_FUNCTION | ARM64_PDATA_REF_TO_FULL_XDATA => Some(Kind::Function),
+        ARM64_PDATA_PACKED_UNWIND_FRAGMENT => Some(Kind::Chunk),
+        _ => None,
+    }
 }
 
 /// Returns what an x64 or ARM64 image's exception directory states.
@@ -1772,9 +1815,9 @@ fn pdata(pe: &goblin::pe::PE<'_>, bytes: &[u8], base: u64, sections: &[super::Se
 ///
 /// # Returns
 ///
-/// The tables read. The entries are counted first from each unwind info's
-/// first byte alone, then goblin parses those of a version it reads, so
-/// the caller runs this under [`caught`].
+/// The tables read. Each entry's kind comes from its unwind info's first
+/// byte alone ([`x64_kind`]), and goblin parses only the unwind info of an
+/// entry that names a handler, so the caller runs this under [`caught`].
 pub(super) fn x64_pdata(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
@@ -1814,28 +1857,20 @@ pub(super) fn x64_pdata(
     };
     let info = |rf| {
         let at = unwind_rva(bytes, rf, dir).and_then(|rva| layout.map(rva))?;
-        let head = *bytes.get(at.off)?;
-        matches!(head & UNWIND_VERSION, 1 | 2).then_some((at, head >> 3))
+        Some((at, x64_kind(*bytes.get(at.off)?)))
     };
-    let (mut functions, mut handlers, mut chunks) = (0usize, 0usize, 0usize);
-    for (rf, _) in rows() {
-        functions += 1;
-        match info(rf).map(|(_, flags)| flags) {
-            Some(flags) if flags & UNW_CHAINED != 0 => chunks += 1,
-            Some(flags) if flags & UNW_HANDLER != 0 => handlers += 1,
-            _ => {}
-        }
-    }
+    let kind = |rf| info(rf).map_or(Kind::Function, |(_, kind)| kind);
+    let counted = count(rows().map(|(rf, _)| Some(kind(rf))));
     let entry = |(rf, extent): (_, (u64, u64))| {
-        let Some((u, at)) =
-            info(rf).and_then(|(at, _)| Some((UnwindInfo::parse(bytes, at.off).ok()?, at)))
-        else {
-            return Unwound::Function(extent, None);
+        let at = match info(rf) {
+            Some((at, Kind::Handler)) => at,
+            Some((_, Kind::Chunk)) => return Unwound::Chunk(extent),
+            Some((_, Kind::Function)) | None => return Unwound::Function(extent, None),
         };
-        if u.chained_info.is_some() {
-            return Unwound::Chunk(extent);
-        }
-        let handler = match u.handler {
+        let handler = match UnwindInfo::parse(bytes, at.off)
+            .ok()
+            .and_then(|u| u.handler)
+        {
             Some(ExceptionHandler(handler, data) | TerminationHandler(handler, data)) => {
                 let off = (data.as_ptr() as usize).wrapping_sub(bytes.as_ptr() as usize);
                 off.checked_sub(at.off)
@@ -1851,7 +1886,31 @@ pub(super) fn x64_pdata(
         };
         Unwound::Function(extent, handler)
     };
-    gather((functions, handlers, chunks), rows().map(entry))
+    gather(&counted, rows().map(entry))
+}
+
+/// Returns what an x64 exception entry adds by its unwind info's first
+/// byte.
+///
+/// The byte is read as goblin reads it: of a version other than 1 or 2
+/// the entry is a function, chained a chunk, else a function that names a
+/// handler when its flags say so.
+///
+/// # Arguments
+///
+/// * `head` - The unwind info's first byte: the version in its low three
+///   bits, the flags above them.
+fn x64_kind(head: u8) -> Kind {
+    let flags = head >> 3;
+    if !matches!(head & UNWIND_VERSION, 1 | 2) {
+        Kind::Function
+    } else if flags & UNW_CHAINED != 0 {
+        Kind::Chunk
+    } else if flags & UNW_HANDLER != 0 {
+        Kind::Handler
+    } else {
+        Kind::Function
+    }
 }
 
 /// The bits of an x64 unwind info's first byte that state its version.
