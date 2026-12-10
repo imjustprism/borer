@@ -727,7 +727,7 @@ fn exception_entries_past_what_the_rows_leave_are_cut_within_the_heap_bar() {
     assert_eq!(p.function_ranges.len(), 136_223);
     assert_eq!(p.headers.exception_handlers.len(), 136_223);
     assert_eq!(p.headers.table_allowance.exceptions, 46_571);
-    let note = "the exception table holds 200000 entries; the first 136223 are read, the most a file of 4002053 bytes holds within the heap bar beside its section rows";
+    let note = "exception table: the first 136223 of 200000 entries are read, as many as fit at 16 heap bytes (40 with a handler) in 117 per symbol of 200102 for the file less 119325 for the section rows and 34205 for the copy of it";
     assert!(
         p.headers.lenient.iter().any(|w| w == note),
         "{:?}",

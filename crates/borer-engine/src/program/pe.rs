@@ -1153,7 +1153,7 @@ pub(super) fn pe_symbols(
         tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, alone));
     }
     tables.libraries = libraries(bytes, &tables.modules, names);
-    tables.notes.extend(cut.map(|c| c.note(bytes.len())));
+    tables.notes.extend(cut.map(|c| c.note(&tables_alone)));
     tables.notes.extend(damage.line());
     for h in hidden.hidden().filter(|h| h.tangle == Tangle::Mapped) {
         tables.notes.push(format!(
@@ -1606,15 +1606,22 @@ pub(super) struct UnwindsCut {
 }
 
 impl UnwindsCut {
-    /// Returns the summary's note on the entries not read.
+    /// Returns the summary's note on the entries not read: what an entry
+    /// costs, and the symbols, and so the heap, left for them.
     ///
     /// # Arguments
     ///
-    /// * `len` - The file's length in bytes.
-    pub(super) fn note(self, len: usize) -> String {
+    /// * `alone` - The tables' allowance before the exception table's
+    ///   share, whose symbols the entries read fit at [`ENTRY_HEAP`] each.
+    pub(super) fn note(self, alone: &TableAllowance) -> String {
         format!(
-            "the exception table holds {} entries; the first {} are read, the most a file of {len} bytes holds within the heap bar beside its section rows",
-            self.stated, self.kept
+            "exception table: the first {} of {} entries are read, as many as fit at {EXTENT_HEAP} heap bytes ({} with a handler) in {ENTRY_HEAP} per symbol of {} for the file less {} for the section rows and {} for the copy of it",
+            self.kept,
+            self.stated,
+            EXTENT_HEAP + HANDLER_HEAP,
+            alone.file,
+            alone.rows,
+            alone.copy
         )
     }
 }
