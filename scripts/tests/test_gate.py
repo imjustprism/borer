@@ -113,6 +113,10 @@ class GoldenOutcome(Fixture):
         self.assertEqual((failed, cache.passed), ("", {"golden": key}))
         self.assertEqual(gate.passed_line(1140, runner.notes), "GATE OK (1140s)")
 
+    def test_status_3_without_the_tally_line_fails(self) -> None:
+        failed, cache, runner, _ = self.run_golden("Fatal Python error: Aborted", 3)
+        self.assertEqual((failed, cache.passed, runner.notes), ("golden", {}, {}))
+
     def test_a_difference_fails_and_is_not_cached(self) -> None:
         failed, cache, runner, _ = self.run_golden("compared 3 of 3 binaries", 1)
         self.assertEqual((failed, cache.passed, runner.notes), ("golden", {}, {}))

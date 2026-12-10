@@ -177,9 +177,10 @@ class Step:
     """Whether it runs work that holds every core for minutes (`HEAVY_MAX`)."""
     parts: tuple[str, ...] = ("checks",)
     """The `PARTS` it runs in; more than one only for a build two parts read."""
-    partial: int | None = None
-    """The exit status by which it says it passed over only part of what it
-    checks, `None` for none."""
+    partial: tuple[int, str] | None = None
+    """How it says it passed over only part of what it checks: an exit
+    status and the prefix its last output line must start with, `None` for
+    none. The status alone is not enough: a crashing interpreter exits 3."""
 
 
 class Outcome(enum.Enum):
@@ -246,16 +247,19 @@ class Runner:
             del self.procs[step.name]
             if self.stopped:
                 return Outcome.FAILED
-        partial = step.partial is not None and code == step.partial
+        text = self.log(step).read_text(encoding="utf-8", errors="replace")
+        last = (text.strip().splitlines() or [""])[-1].strip()
+        partial = step.partial is not None and (
+            code == step.partial[0] and last.startswith(step.partial[1])
+        )
         status = "ok  " if code == 0 or partial else "FAIL"
         print(f"[{status}] {step.name} ({time.time() - t0:.1f}s)", flush=True)
-        text = self.log(step).read_text(encoding="utf-8", errors="replace")
         for line in text.splitlines():
             if line.lstrip().startswith("[skip]"):
                 print(f"       {line.strip()}", flush=True)
         if partial:
             with self.lock:
-                self.notes[step.name] = (text.strip().splitlines() or [f"exit {code}"])[-1].strip()
+                self.notes[step.name] = last
             return Outcome.PARTIAL
         if code != 0:
             print(text.rstrip("\n"), flush=True)
@@ -794,7 +798,7 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
             inputs=RUST + SCRIPTS,
             extra=tuple(str(p) for p in golden.corpus_files()),
             needs=("stage",),
-            partial=golden.SKIPPED,
+            partial=(golden.SKIPPED, golden.TALLY),
         ),
         Step(
             "doc",

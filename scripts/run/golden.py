@@ -79,6 +79,10 @@ SKIPPED = 3
 least one binary (0 is every binary compared, 1 a difference or a failure,
 2 a usage error); the gate never caches such a pass."""
 
+TALLY = "compared "
+"""How the last line of every `check` starts; the gate takes `SKIPPED` for a
+skip only after a line that starts so, never from a crash that exits 3."""
+
 
 class Target(NamedTuple):
     """One corpus binary to run."""
@@ -320,7 +324,7 @@ def tally(folder: Path, total: int, compared: int, skipped: list[str]) -> str:
     """The last line of a `check`: how many of the `total` binaries it
     compared, and either that `folder` holds no corpus or which tags it
     skipped."""
-    line = f"compared {compared} of {total} binaries"
+    line = f"{TALLY}{compared} of {total} binaries"
     if not folder.is_dir():
         return f"{line} (no corpus at {folder})"
     return f"{line} (skipped {', '.join(skipped)})" if skipped else line
