@@ -459,7 +459,7 @@ static BY_IID: LazyLock<BTreeMap<Guid, &'static Interface>> = LazyLock::new(|| {
 ///
 /// * `iid` - The IID.
 #[must_use]
-pub fn interface_of_iid(iid: &Guid) -> Option<&'static Interface> {
+pub(crate) fn interface_of_iid(iid: &Guid) -> Option<&'static Interface> {
     BY_IID.get(iid).copied()
 }
 
