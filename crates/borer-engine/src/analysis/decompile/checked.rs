@@ -22,7 +22,8 @@ use crate::program::Program;
 ///
 /// # Returns
 ///
-/// One result per entry, in the order of `entries`.
+/// One result per entry, in the order of `entries`; `None` where the
+/// request was cut before the entry was taken.
 pub fn decompile_checked_all(
     program: &Program,
     analysis: &Analysis,

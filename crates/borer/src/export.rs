@@ -224,13 +224,13 @@ fn write_with_set(
     });
     drop(bodies);
     let hoisted = match streamed {
-        Err(e) => return Err(crate::records::discard(e, part, recs)),
-        Ok(_) if borer_engine::cancel::Cancel::raised() => {
+        _ if borer_engine::cancel::Cancel::raised() => {
             let cut = anyhow::anyhow!(
                 "the request's deadline passed before every function was decompiled, so {shown} was left as it was; export fewer functions (a filter or a list) or raise BORER_DEADLINE_SECS"
             );
             return Err(crate::records::discard(cut, part, recs));
         }
+        Err(e) => return Err(crate::records::discard(e, part, recs)),
         Ok(h) => h,
     };
     let binary = short_path(&program.path.display().to_string());
@@ -739,13 +739,19 @@ pub fn write_split(
             }
             units.add(file, text)
         },
-    )?;
+    )
+    .map(Some)
+    .or_else(|e| {
+        borer_engine::cancel::Cancel::raised()
+            .then_some(None)
+            .ok_or(e)
+    })?;
     units.flush()?;
-    if borer_engine::cancel::Cancel::raised() {
+    let Some(hoisted) = hoisted.filter(|_| !borer_engine::cancel::Cancel::raised()) else {
         anyhow::bail!(
             "the request's deadline passed before every function was decompiled, so the files under {shown} are partial; export fewer functions (--only) or raise BORER_DEADLINE_SECS"
         );
-    }
+    };
     let binary = short_path(&program.path.display().to_string());
     write_whole(&src.join(split::DECLS), hoisted.head(&binary).as_bytes())?;
     let headers = &split_headers.classes;

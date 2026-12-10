@@ -20,7 +20,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 thread_local! {
     /// The flag in force on this thread, innermost [`Cancel::within`] last.
@@ -113,6 +113,21 @@ impl Cancel {
             );
         }
         Ok(value)
+    }
+
+    /// Takes the next position of a sweep's shared counter, unless the flag
+    /// in force on this thread was raised: a cut sweep takes no further
+    /// item.
+    ///
+    /// # Arguments
+    ///
+    /// * `counter` - The positions the sweep's workers take, in turn.
+    ///
+    /// # Returns
+    ///
+    /// The position, or `None` once the flag is raised.
+    pub(crate) fn next_item(counter: &AtomicUsize) -> Option<usize> {
+        (!Self::raised()).then(|| counter.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Runs `f` under a flag taken from another thread, or under none.

@@ -477,7 +477,8 @@ impl<'a> Ctx<'a> {
 ///
 /// # Returns
 ///
-/// One result per entry, `None` where [`decompile`] returns `None`.
+/// One result per entry, `None` where [`decompile`] returns `None` or the
+/// request was cut before the entry was taken.
 pub fn decompile_all(
     program: &Program,
     analysis: &Analysis,
@@ -527,7 +528,8 @@ pub struct Swept {
 ///
 /// # Returns
 ///
-/// One result per entry, `None` where [`decompile`] returns `None`.
+/// One result per entry, `None` where [`decompile`] returns `None` or the
+/// request was cut before the entry was taken.
 pub fn decompile_swept_all(
     program: &Program,
     analysis: &Analysis,
@@ -564,7 +566,8 @@ pub fn decompile_swept_all(
 ///
 /// # Returns
 ///
-/// One result per entry, in the order of `entries`.
+/// One result per entry, in the order of `entries`; `None` where the
+/// request was cut before the entry was taken.
 pub fn decompile_named_all(
     program: &Program,
     analysis: &Analysis,
@@ -591,6 +594,10 @@ pub fn decompile_named_all(
 /// function without a text, as one that does not decompile does, and
 /// costs no other function its own, on this thread or on many workers.
 ///
+/// Once the request's cancel flag is raised ([`crate::cancel::Cancel`]) no
+/// worker takes another function: each finishes the one it holds, and the
+/// functions not taken come back `None`.
+///
 /// The renderers a batch takes build their text afresh instead of through
 /// the memo of [`Analysis::derived`]: a sweep over a binary would fill it
 /// with every function's text, which the caller holds already, and a
@@ -604,6 +611,11 @@ pub fn decompile_named_all(
 /// * `overlay` - Names and comments to apply.
 /// * `entries` - Function entries, in any order.
 /// * `render` - The entry point that renders one function.
+///
+/// # Returns
+///
+/// One result per entry, in the order of `entries`; `None` where `render`
+/// returned none, panicked, or the sweep was cut before taking the entry.
 fn render_all<T: Send + Clone>(
     program: &Program,
     analysis: &Analysis,
@@ -621,7 +633,7 @@ fn render_all<T: Send + Clone>(
     let sweep = crate::progress::Sweep::start(entries.len());
     let take = || {
         let (mut done, mut tally) = (Vec::new(), sweep.tally());
-        while let Some(&i) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+        while let Some(&i) = crate::cancel::Cancel::next_item(&next).and_then(|k| order.get(k)) {
             let one = || render(program, analysis, overlay, entries[i]);
             let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(one));
             done.push((i, text.ok().flatten()));

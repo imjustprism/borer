@@ -40,9 +40,11 @@ pub mod records;
 use super::Origins;
 use super::{Analysis, BTreeMap, BTreeSet, Function, Overlay, Program, name_of};
 use crate::analysis::NameSource;
+use crate::cancel::Cancel;
 use crate::progress::cores;
 use records::{Record, SinkLine};
 use std::fmt::Write as _;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 /// What the file declares before any declaration a function hoists: the
 /// headers the helper definitions and the C library names need, and the
@@ -1298,6 +1300,33 @@ impl Queue {
             .saturating_sub(text.as_ref().map_or(0, Rendered::bytes));
         Some(text)
     }
+
+    /// Waits until the text at a position is finished and takes it, unless
+    /// the request's cancel flag is raised first ([`Cancel`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `queue` - The queue the workers fill.
+    /// * `ready` - Signalled as a worker finishes a text or stops.
+    /// * `i` - The position.
+    ///
+    /// # Returns
+    ///
+    /// The queue, still locked, and the text; `None` when the flag was
+    /// raised before the text was finished.
+    fn take_when_done<'q>(
+        queue: &'q Mutex<Queue>,
+        ready: &Condvar,
+        i: usize,
+    ) -> Option<(MutexGuard<'q, Queue>, Option<Rendered>)> {
+        let q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let waits = |q: &mut Queue| !q.done.contains_key(&i) && !Cancel::raised();
+        let mut q = ready
+            .wait_while(q, waits)
+            .unwrap_or_else(PoisonError::into_inner);
+        let text = q.take(i)?;
+        Some((q, text))
+    }
 }
 
 /// How far [`in_order`] renders ahead of the taking, and on how many
@@ -1346,6 +1375,12 @@ impl Window {
 /// receives, and so the file, does not depend on the thread count or the
 /// costs.
 ///
+/// Once the request's cancel flag is raised ([`crate::cancel::Cancel`]) no
+/// worker starts another function, and the taking stops before the next
+/// text, even one already rendered: `take` has received a prefix of the
+/// entries, and the call fails, so a short result is never taken for a
+/// whole one.
+///
 /// # Arguments
 ///
 /// * `entries` - Function entries, in the order `take` receives them.
@@ -1356,7 +1391,9 @@ impl Window {
 ///
 /// # Errors
 ///
-/// The first error `take` returns, which stops the rendering.
+/// The first error `take` returns, which stops the rendering; or, when the
+/// cancel flag was raised before every text was taken, that the sweep was
+/// cut after so many of the functions.
 fn in_order(
     entries: &[u64],
     window: Window,
@@ -1364,7 +1401,6 @@ fn in_order(
     render: &(dyn Fn(u64) -> Option<Rendered> + Sync),
     take: &mut dyn FnMut(u64, Option<Rendered>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    use std::sync::{Condvar, Mutex, PoisonError};
     let Window {
         threads,
         ahead,
@@ -1402,11 +1438,8 @@ fn in_order(
             let here = here.clone();
             let worker = super::stack::worker(scope, move || {
                 here.enter(|| {
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some((i, first)) = plan.get(k).copied() else {
-                            break;
-                        };
+                    while let Some(&(i, first)) = Cancel::next_item(next).and_then(|k| plan.get(k))
+                    {
                         let Some(&entry) = entries.get(i) else { break };
                         let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
                         while !q.stop
@@ -1427,6 +1460,8 @@ fn in_order(
                         q.put(i, text.ok().flatten());
                         ready.notify_one();
                     }
+                    drop(queue.lock().unwrap_or_else(PoisonError::into_inner));
+                    ready.notify_all();
                 });
             });
             workers += usize::from(worker.is_some());
@@ -1434,15 +1469,17 @@ fn in_order(
         let result = 'take: {
             let mut tally = sweep.tally();
             for (i, &entry) in entries.iter().enumerate() {
+                let cut = || {
+                    anyhow::anyhow!("the sweep was cut after {i} of {} functions", entries.len())
+                };
+                if Cancel::raised() {
+                    break 'take Err(cut());
+                }
                 let text = if workers == 0 {
                     render(entry)
                 } else {
-                    let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                    let text = loop {
-                        if let Some(text) = q.take(i) {
-                            break text;
-                        }
-                        q = ready.wait(q).unwrap_or_else(PoisonError::into_inner);
+                    let Some((mut q, text)) = Queue::take_when_done(queue, ready, i) else {
+                        break 'take Err(cut());
                     };
                     q.taken = i + 1;
                     room.notify_all();
@@ -1799,6 +1836,90 @@ mod tests {
         assert_eq!(stopped, Err("full".to_owned()));
         assert_eq!(at_release, NARROW.ahead - 1);
         assert_eq!(taken, 1);
+    }
+
+    /// A rendering whose request is cut before it starts renders nothing,
+    /// takes nothing and returns, on workers and on the calling thread
+    /// alike.
+    ///
+    /// # Panics
+    ///
+    /// When a function is rendered or taken, or the call hangs.
+    #[test]
+    fn a_rendering_cut_before_it_starts_renders_nothing() {
+        for window in [
+            NARROW,
+            Window {
+                threads: 0,
+                ..NARROW
+            },
+        ] {
+            let (rendered, taken) = within(move || {
+                let entries: Vec<u64> = (0..512).collect();
+                let rendered = AtomicUsize::new(0);
+                let mut taken = 0;
+                let cut = crate::cancel::Cancel::new();
+                cut.raise();
+                let render = |e: u64| {
+                    rendered.fetch_add(1, Ordering::SeqCst);
+                    Some(plain(format!("{e}")))
+                };
+                let took = cut.within(|| {
+                    in_order(&entries, window, &|_| 0, &render, &mut |_, _| {
+                        taken += 1;
+                        Ok(())
+                    })
+                });
+                let why = took.expect_err("a cut rendering fails").to_string();
+                assert_eq!(why, "the sweep was cut after 0 of 512 functions");
+                (rendered.load(Ordering::SeqCst), taken)
+            });
+            assert_eq!((rendered, taken), (0, 0), "{} workers", window.threads);
+        }
+    }
+
+    /// A rendering whose request is cut midway renders at most one more
+    /// function per worker, and the taker leaves instead of waiting for a
+    /// text no worker will render; what it took is a prefix, in order.
+    ///
+    /// # Panics
+    ///
+    /// When the rendering goes on past the cut, the taker waits forever, or
+    /// a text comes out of order.
+    #[test]
+    fn a_rendering_cut_midway_stops_at_the_next_function() {
+        let (rendered, seen, why) = within(|| {
+            let entries: Vec<u64> = (0..512).collect();
+            let rendered = AtomicUsize::new(0);
+            let mut seen = Vec::new();
+            let cut = crate::cancel::Cancel::new();
+            let render = |e: u64| {
+                rendered.fetch_add(1, Ordering::SeqCst);
+                if e == 100 {
+                    cut.raise();
+                }
+                while e > 100 && !crate::cancel::Cancel::raised() {
+                    std::thread::yield_now();
+                }
+                Some(plain(format!("{e}")))
+            };
+            let took = cut.within(|| {
+                in_order(&entries, NARROW, &|_| 0, &render, &mut |e, _| {
+                    seen.push(e);
+                    Ok(())
+                })
+            });
+            let why = took.expect_err("a cut rendering fails").to_string();
+            (rendered.load(Ordering::SeqCst), seen, why)
+        });
+        assert!(rendered <= 100 + NARROW.threads, "{rendered} rendered");
+        let prefix: Vec<u64> = (0..).take(seen.len()).collect();
+        assert_eq!(seen, prefix);
+        let taken = seen.len();
+        assert_eq!(
+            why,
+            format!("the sweep was cut after {taken} of 512 functions")
+        );
     }
 
     /// Each kind of file-scope line names what it declares.
