@@ -846,7 +846,7 @@ fn main() -> anyhow::Result<()> {
     borer_live::tune_allocator();
     if let Some(state) = std::env::var_os(relay::WORKER) {
         let resume = std::env::var_os(relay::RESUME).map(PathBuf::from);
-        return tokio::runtime::Runtime::new()?.block_on(serve(PathBuf::from(state), resume));
+        return run_then_end(GRACE, serve(PathBuf::from(state), resume))?;
     }
     if std::env::var_os(update::REFRESH).is_some() {
         update::refresh();
@@ -880,6 +880,47 @@ fn main() -> anyhow::Result<()> {
         eprintln!("{line}");
     }
     Ok(())
+}
+
+/// How long a worker whose client closed its input waits for the requests
+/// still running before it exits: by then their flags are raised, so each
+/// stops within the function it is on.
+///
+/// The grace starts once the session has ended, and rmcp first waits up to
+/// 5 s for replies still in flight before it cancels the requests, so the
+/// worker ends at most about 15 s after its input closed. Stderr names each
+/// request dropped with its work still running; the exit status does not
+/// change.
+const GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs `work` on a runtime of its own, then waits at most `grace` for the
+/// blocking work it left running, so the process can exit; the time `work`
+/// itself takes to end is not part of the grace.
+///
+/// A cut request's blocking work runs to its next check of the flag; a
+/// runtime dropped as it is would wait for it without bound, and the
+/// worker would outlive its client.
+///
+/// # Arguments
+///
+/// * `grace` - Most time given to blocking work left running.
+/// * `work` - The future to run: the session.
+///
+/// # Returns
+///
+/// What `work` returned.
+///
+/// # Errors
+///
+/// When the runtime cannot be built.
+fn run_then_end<T>(
+    grace: std::time::Duration,
+    work: impl Future<Output = T>,
+) -> std::io::Result<T> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let out = runtime.block_on(work);
+    runtime.shutdown_timeout(grace);
+    Ok(out)
 }
 
 /// Serves the MCP session over this worker's standard handles.
@@ -922,6 +963,35 @@ async fn serve(state: PathBuf, resume: Option<PathBuf>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::testing::{listed_rows, raw_server, tiny_server};
+
+    /// A session that ends while blocking work it started still runs ends
+    /// the worker within its grace, instead of waiting for that work.
+    ///
+    /// # Panics
+    ///
+    /// When the run does not return within the grace and a second.
+    #[test]
+    fn a_session_that_ends_leaves_its_blocking_work_after_the_grace() {
+        use std::time::Duration;
+        let grace = Duration::from_millis(100);
+        let (keep, waits) = std::sync::mpsc::channel::<()>();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ran = super::run_then_end(grace, async move {
+                let (began, started) = tokio::sync::oneshot::channel();
+                drop(tokio::task::spawn_blocking(move || {
+                    began.send(()).expect("the session waits");
+                    waits.recv().is_ok()
+                }));
+                started.await.expect("the blocking work starts");
+                7
+            });
+            done.send(ran.ok()).expect("the test waits");
+        });
+        let ran = ended.recv_timeout(grace + Duration::from_secs(1));
+        drop(keep);
+        assert_eq!(ran, Ok(Some(7)));
+    }
 
     /// A listed read-only tool keeps its read-only and open-world hints
     /// and drops the two the protocol reads only for a tool that writes;
