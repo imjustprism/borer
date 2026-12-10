@@ -230,8 +230,11 @@ fn a_delay_table_past_the_most_a_table_names_is_not_starved() {
     ));
     assert_eq!(of_kind(&p, SymbolKind::Import).len(), 1);
     let note = "delay-load table implausible (65537+ descriptors and entries, past the limit of 65536, the most a table may name): not read";
-    let summary = p.summary();
-    assert!(summary.contains(note), "{summary}");
+    assert!(
+        p.headers.lenient.iter().any(|w| w == note),
+        "{:?}",
+        p.headers.lenient
+    );
 }
 
 /// The 200 delay-load imports read leave the export table 76 of the 276
