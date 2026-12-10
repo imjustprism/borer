@@ -600,7 +600,7 @@ fn an_x64_exception_table_is_charged_to_the_tables_allowance() {
             file: 158_003,
             rows: 8,
             copy: 0,
-            exceptions: 89_622,
+            exceptions: 89_623,
         },
         64_768,
     );
@@ -626,12 +626,12 @@ fn an_x64_exception_table_beside_the_copy_of_the_file_is_charged() {
             file: 158_028,
             rows: 11,
             copy: 27_013,
-            exceptions: 89_622,
+            exceptions: 89_623,
         },
         0,
     );
-    assert_eq!(p.headers.implausible_imports, Some(41_383));
-    let note = "import table not read: its 41383+ descriptors and entries pass the 41382 the tables read before it left of the one symbol per 20 file bytes (158028), less 11 for the section rows and 27013 for the copy of the file the tables are read from and 89622 for the exception table, shared by the import, delay-load and export tables";
+    assert_eq!(p.headers.implausible_imports, Some(41_382));
+    let note = "import table not read: its 41382+ descriptors and entries pass the 41381 the tables read before it left of the one symbol per 20 file bytes (158028), less 11 for the section rows and 27013 for the copy of the file the tables are read from and 89623 for the exception table, shared by the import, delay-load and export tables";
     let summary = p.summary();
     assert!(summary.contains(note), "{summary}");
 }
@@ -655,7 +655,7 @@ fn an_arm64_exception_table_is_charged_to_the_tables_allowance() {
             file: 158_003,
             rows: 8,
             copy: 0,
-            exceptions: 53_773,
+            exceptions: 53_774,
         },
         64_768,
     );
@@ -726,7 +726,7 @@ fn exception_entries_past_what_the_rows_leave_are_cut_within_the_heap_bar() {
     assert_eq!(p.sections.len(), 40_003);
     assert_eq!(p.function_ranges.len(), 136_223);
     assert_eq!(p.headers.exception_handlers.len(), 136_223);
-    assert_eq!(p.headers.table_allowance.exceptions, 46_571);
+    assert_eq!(p.headers.table_allowance.exceptions, 46_572);
     let note = "exception table: the first 136223 of 200000 entries are read, as many as fit at 16 heap bytes (40 with a handler) in 117 per symbol of 200102 for the file less 119325 for the section rows and 34205 for the copy of it";
     assert!(
         p.headers.lenient.iter().any(|w| w == note),
@@ -777,7 +777,7 @@ fn chained_unwind_entries_are_counted_as_they_are_read() {
     assert_eq!(chunks.len(), 1_170);
     assert_eq!(chunks[0], (IMAGE_BASE + 0x1102, IMAGE_BASE + 0x1103));
     assert_eq!(chunks[1_169], (IMAGE_BASE + 0x1a24, IMAGE_BASE + 0x1a25));
-    assert_eq!(p.headers.table_allowance.exceptions, 160);
+    assert_eq!(p.headers.table_allowance.exceptions, 161);
 }
 
 /// Returns a PE32+ of `.text`, `.rdata` and a `.pdata` of 1,000 x64 entries.

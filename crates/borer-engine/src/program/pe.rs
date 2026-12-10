@@ -1112,7 +1112,7 @@ pub(super) fn pe_symbols(
     let unwinds = pdata(pe, bytes, &layout, budget);
     let cut = unwinds.cut;
     let whole = TableAllowance {
-        exceptions: from_usize(unwinds.heap() / ENTRY_HEAP),
+        exceptions: from_usize(unwinds.heap().div_ceil(ENTRY_HEAP)),
         ..tables_alone
     };
     let allowance = whole.symbols();
