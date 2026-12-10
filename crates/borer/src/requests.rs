@@ -301,8 +301,21 @@ mod tests {
 
     /// Returns a server holding one function at `0x1000`, `mov eax, 1; ret`.
     fn one_function() -> crate::BorerServer {
-        let code = vec![0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
-        let text = Section::mapped(".text", 0x1000, 0, 6, false, true);
+        server_of(vec![0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]) // ASM: mov eax, 1; ret
+    }
+
+    /// Returns a server holding `code` mapped at `0x1000`, its entry there.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The bytes of `.text`.
+    ///
+    /// # Panics
+    ///
+    /// When `code` is longer than the address space.
+    fn server_of(code: Vec<u8>) -> crate::BorerServer {
+        let len = u64::try_from(code.len()).expect("a small image");
+        let text = Section::mapped(".text", 0x1000, 0, len, false, true);
         let program = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
         crate::BorerServer {
             program: std::sync::Arc::new(std::sync::RwLock::new(Some(std::sync::Arc::new(
@@ -357,5 +370,44 @@ mod tests {
                 .resource_text("borer://function/0x1000")
                 .expect("reads")
         );
+    }
+
+    /// A batch whose deadline passed before it decompiled says of each text
+    /// that it stopped: the workers it decompiles on carry the request's
+    /// flag.
+    ///
+    /// The batch once decompiled on threads with no flag in force, so a cut
+    /// batch ran every function whole.
+    ///
+    /// # Panics
+    ///
+    /// When a text of the cut batch is whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_past_its_deadline_says_each_text_stopped() {
+        use rmcp::handler::server::wrapper::Parameters;
+        let mut code = vec![0xe8, 0x0b, 0x00, 0x00, 0x00]; // ASM: call 0x1010
+        code.extend([0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]); // ASM: mov eax, 1; ret
+        code.resize(0x10, 0xcc);
+        code.extend([0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]); // ASM: mov eax, 2; ret
+        let server = server_of(code);
+        let gate = Gate::with_deadline(Some(Duration::ZERO));
+        let ran = gate
+            .run(std::future::pending(), move || {
+                while !borer_engine::cancel::Cancel::raised() {
+                    std::thread::yield_now();
+                }
+                server.decompile_batch(Parameters(crate::params::DecompileBatchParams {
+                    filter: None,
+                    max_functions: None,
+                    out: None,
+                    library: None,
+                    overwrite: None,
+                }))
+            })
+            .await
+            .expect("the request answers");
+        let text = ran.answer.expect("the batch answers");
+        assert_eq!(text.matches("\n==== ").count(), 2, "{text}");
+        assert_eq!(text.matches("// stopped: time limit").count(), 2, "{text}");
     }
 }

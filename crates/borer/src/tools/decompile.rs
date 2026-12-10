@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use borer_engine::analysis::decompile::answer_header;
+use borer_engine::analysis::decompile::{answer_header, decompile_named};
 use borer_engine::analysis::render;
 use borer_engine::program::Feature;
 use rayon::prelude::*;
@@ -120,14 +120,13 @@ impl BorerServer {
                 a.dedupe_clones(&all).into_iter().take(max).collect();
             let matched: Vec<u64> = classes.iter().map(|(e, _)| *e).collect();
             let skipped: std::collections::BTreeMap<u64, Vec<u64>> = classes.into_iter().collect();
+            let flag = borer_engine::cancel::Cancel::current().unwrap_or_default();
             let texts: Vec<(u64, String)> = matched
                 .par_iter()
                 .map(|&entry| {
-                    (
-                        entry,
-                        borer_engine::analysis::decompile::decompile_named(p, &a, &o, entry)
-                            .unwrap_or_else(|| format!("// decompilation failed at {entry:#x}")),
-                    )
+                    let text = flag.within(|| decompile_named(p, &a, &o, entry));
+                    let failed = || format!("// decompilation failed at {entry:#x}");
+                    (entry, text.unwrap_or_else(failed))
                 })
                 .collect();
             let mut spent = 0usize;
@@ -143,8 +142,8 @@ impl BorerServer {
                 .par_iter()
                 .filter(|(_, text)| text.len() > PER_FN)
                 .map(|(entry, _)| {
-                    let lines = answer_header(p, &a, &o, *entry, None).map_or(0, |h| h.lines().count());
-                    (*entry, lines)
+                    let header = flag.within(|| answer_header(p, &a, &o, *entry, None));
+                    (*entry, header.map_or(0, |h| h.lines().count()))
                 })
                 .collect();
             let mut body = String::new();

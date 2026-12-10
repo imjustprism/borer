@@ -70,13 +70,15 @@ impl Cancel {
         in_force(&IN_FORCE, Some(self.clone()), f)
     }
 
-    /// The flag in force on this thread.
+    /// The flag in force on this thread, for a caller handing its work to
+    /// threads of a pool it does not spawn, each of which runs its share
+    /// [`Cancel::within`] it.
     ///
     /// # Returns
     ///
     /// The flag, or `None` outside every [`Cancel::within`].
     #[must_use]
-    pub(crate) fn current() -> Option<Self> {
+    pub fn current() -> Option<Self> {
         IN_FORCE.with(|c| c.borrow().clone())
     }
 
