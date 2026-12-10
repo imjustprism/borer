@@ -192,6 +192,25 @@ impl Late {
     }
 }
 
+/// Says, when dropped holding a request, that the request was dropped with
+/// its work still running.
+///
+/// The runtime drops every request as the session ends, and the work runs
+/// on into the exit's grace.
+struct Running<'l>(Option<&'l Late>);
+
+impl Drop for Running<'_> {
+    /// Says the request was dropped, unless its work returned first.
+    fn drop(&mut self) {
+        if let Some(late) = self.0 {
+            let name = &late.name;
+            (late.report.say)(&format!(
+                "borer: {name} was dropped while its work still runs"
+            ));
+        }
+    }
+}
+
 /// Returns a resource read as its stderr lines name it: the URI without its
 /// `!` options. [`Gate::run`] cuts it to one line of at most
 /// [`borer_engine::text::OUTSIDE_MAX`] characters.
@@ -341,12 +360,14 @@ impl Gate {
             })
         };
         let (flag, done) = (cancel.clone(), Arc::clone(&late));
+        let mut running = Running(Some(&late));
         let answer = tokio::task::spawn_blocking(move || {
             let answer = flag.within(work);
             done.finished();
             answer
         })
         .await;
+        running.0 = None;
         for task in timer.into_iter().chain([watch]) {
             task.abort();
             if let Err(e) = task.await
@@ -620,6 +641,45 @@ mod tests {
         late.ended();
         assert!(returned.is_ok(), "the timer returns at once");
         assert_eq!(said_of("borer://quick"), Vec::<String>::new());
+    }
+
+    /// A request the runtime drops while its work still runs, as it does
+    /// every request when the session ends, is named on the gate's sink.
+    ///
+    /// # Panics
+    ///
+    /// When the line is missing or said more than once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_dropped_while_its_work_runs_is_named() {
+        let gate = Gate {
+            report: super::Report {
+                say: report_into,
+                ..super::Report::STDERR
+            },
+            ..Gate::with_deadline(None)
+        };
+        let (began, started) = std::sync::mpsc::channel();
+        let (release, freed) = std::sync::mpsc::channel::<()>();
+        let request = tokio::spawn(async move {
+            gate.run("borer://gone", std::future::pending(), move || {
+                began.send(()).expect("the test waits");
+                freed.recv().expect("the test releases the work");
+            })
+            .await
+            .map(|_| ())
+        });
+        tokio::task::spawn_blocking(move || started.recv())
+            .await
+            .expect("the wait joins")
+            .expect("the work began");
+        request.abort();
+        let dropped = request.await.expect_err("the request was dropped");
+        assert!(dropped.is_cancelled(), "{dropped}");
+        assert_eq!(
+            said_of("borer://gone"),
+            ["borer: borer://gone was dropped while its work still runs"]
+        );
+        release.send(()).expect("the work waits");
     }
 
     /// A request whose work runs on past its deadline is said to on the
