@@ -17,10 +17,11 @@ the full text kept off the repository.
 `check` indexes again and compares with the baseline. It prints, per binary,
 `identical` or the functions that changed, appeared or went away, then a
 last line `compared N of M binaries` naming why any was not; it exits 1 when
-a function changed or a binary failed, `SKIPPED` when none did but a binary
-was skipped, and 0 when every binary was compared. With --full DIR (a directory an earlier `record --full`
-wrote) it also prints a unified diff of each changed function. With --allow
-FILE (one `<tag> <entry>` per line, `#` comments) the listed functions may
+the baseline file is missing, a function changed or a binary failed,
+`SKIPPED` when none did but a binary was skipped, and 0 when every binary
+was compared. With --full DIR (a directory an earlier `record --full` wrote)
+it also prints a unified diff of each changed function. With --allow FILE
+(one `<tag> <entry>` per line, `#` comments) the listed functions may
 change: a step that changes only the functions it means to stays green.
 `show` prints one function's text as `index` writes it now.
 

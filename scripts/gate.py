@@ -12,7 +12,8 @@
 Helpers are grouped under this directory. `check` fails when a generated
 table, the commit messages, or a comment drifts. `run` drives a built server.
 `dev` installs the server a local client launches. `harness` is the shared
-root path and MCP client. `tests` holds the scripts' own unit tests. This file is the only command CI runs.
+root path and MCP client. `tests` holds the scripts' own unit tests. This
+file is the only command CI runs.
 
 The run is ordered for the fastest answer. The unpushed commits' messages
 (scripts/check/commits.py) and cargo fmt go first, alone, since fmt rewrites
@@ -54,9 +55,10 @@ same step over the same inputs is `[cached]` and skipped, so a gate after a
 change to the scripts reruns no Rust test, and one after a change to the
 engine reruns all of them. A step that passed over only part of what it
 checks (golden without its corpus) is never remembered, and the gate's last
-line names it with its own last line. The memory lives beside the build (`gate-cache.json` in the target directory);
-`--check` and `--no-cache` ignore it, and a build step is never skipped,
-since cargo answers an up-to-date one in a second anyway.
+line names it with its own last line. The memory lives beside the build
+(`gate-cache.json` in the target directory); `--check` and `--no-cache`
+ignore it, and a build step is never skipped, since cargo answers an
+up-to-date one in a second anyway.
 
 A linked worktree builds in its own `target-worktrees/<name>` directory
 beside the main checkout unless `CARGO_TARGET_DIR` says otherwise
