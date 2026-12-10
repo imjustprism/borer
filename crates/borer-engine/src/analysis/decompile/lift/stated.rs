@@ -149,7 +149,7 @@ pub(in crate::analysis::decompile) fn param_positions(
                 Some(pass) => (at, typelib::words32(Some(pass))),
                 None => break,
             },
-            Arch::X86_64 if format == BinaryFormat::Pe => (at, 1),
+            Arch::X86_64 if crate::analysis::runtime::microsoft(arch, format) => (at, 1),
             Arch::X86_64 | Arch::Arm64 | Arch::RiscV64 => {
                 match typelib::pass_of(p.ty, 64, format) {
                     Some(_) => (at, 1),
@@ -461,6 +461,10 @@ mod tests {
     fn a_structure_by_value_takes_one_slot_only_on_microsoft_x64() {
         let types = ["CLSID", "REFIID", "void **"];
         assert_eq!(positions(&types, Arch::X86_64, BinaryFormat::Pe), [0, 1, 2]);
+        assert_eq!(
+            positions(&types, Arch::X86_64, BinaryFormat::Raw),
+            [0, 1, 2]
+        );
         assert_eq!(
             positions(&types, Arch::X86_64, BinaryFormat::Elf),
             [0usize; 0]
