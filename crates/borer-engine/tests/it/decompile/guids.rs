@@ -454,6 +454,35 @@ fn a_structure_by_value_ends_the_pairing_on_32_bit() {
     }
 }
 
+/// On Microsoft x64 `AssocCreate`'s `CLSID` passes by hidden reference in
+/// one slot, so its `REFIID` in `rdx` is spelled.
+#[test]
+fn a_structure_by_value_keeps_the_guid_pairing_on_x64() {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0x45, 0x31, 0xc0, // ASM: xor r8d,r8d
+    ];
+    rip(&mut code, &[0x48, 0x8d, 0x15], UNKNOWN); // ASM: lea rdx,[rip+UNKNOWN]
+    code.extend_from_slice(&[
+        0x31, 0xc9, // ASM: xor ecx,ecx
+    ]);
+    rip(&mut code, &[0xff, 0x15], SLOT); // ASM: call [rip+SLOT]
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ]);
+    let p = pe64(&code, "SHELL32.dll!AssocCreate");
+    let text = decompiled(&p, 0x1_4000_1000);
+    let a = Analysis::compute(&p);
+    let rows = calls_tsv(&p, &a, &Overlay::default(), "AssocCreate").expect("calls");
+    for out in [&text, &rows] {
+        assert!(
+            out.contains("0x140002010 /* {12345678-9ABC-DEF0-1122-334455667788} */"),
+            "{out}"
+        );
+    }
+}
+
 /// On ARM32 no parameter from a 64-bit value on pairs with a position.
 ///
 /// The value takes a register pair the procedure call standard aligns,

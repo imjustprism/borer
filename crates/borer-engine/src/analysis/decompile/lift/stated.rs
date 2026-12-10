@@ -119,15 +119,16 @@ pub(in crate::analysis::decompile) fn import_decl(
 /// Returns each parameter of a declaration with the argument position it
 /// starts at, up to the first whose slots the target leaves unknown.
 ///
-/// Those are the positions the text and a call site's arguments use: its
-/// index on a 64-bit target, the stack words before it on 32-bit x86,
-/// where a 64-bit integer or a `double` takes two ([`typelib::words32`]),
-/// and its index on ARM32 and RV32 while each parameter fits one
-/// register. A miss beats a false pairing, so no parameter from the first
-/// one of unknown slots on gets a position: a structure passed by value or
-/// a type the library does not know anywhere, a 64-bit or float value on
-/// ARM32 and RV32 (a register pair, or a register no position names), and
-/// every parameter of an unknown architecture.
+/// Those are the positions the text and a call site's arguments use: the
+/// stack words before it on 32-bit x86, where a 64-bit integer or a
+/// `double` takes two ([`typelib::words32`]); its index on 64-bit targets;
+/// and its index on ARM32 and RV32 while each parameter fits one register.
+/// A miss beats a false pairing, so no parameter from the first one of
+/// unknown slots on gets a position: a structure passed by value or a type
+/// the library does not know (except on Microsoft x64, where every
+/// parameter takes one slot, a large one by hidden reference), a 64-bit or
+/// float value on ARM32 and RV32 (a register pair, or a register no
+/// position names), and every parameter of an unknown architecture.
 ///
 /// # Arguments
 ///
@@ -142,24 +143,26 @@ pub(in crate::analysis::decompile) fn param_positions(
     let mut out = Vec::with_capacity(decl.params.len());
     let mut at = 0usize;
     for p in &decl.params {
-        let slots = match arch {
-            Arch::X86 => {
-                typelib::pass_of(p.ty, 32, format).map(|pass| typelib::words32(Some(pass)))
-            }
+        let (start, slots) = match arch {
+            Arch::X86 => match typelib::pass_of(p.ty, 32, format) {
+                Some(pass) => (at, typelib::words32(Some(pass))),
+                None => break,
+            },
+            Arch::X86_64 if format == BinaryFormat::Pe => (at, 1),
             Arch::X86_64 | Arch::Arm64 | Arch::RiscV64 => {
-                typelib::pass_of(p.ty, 64, format).map(|_| 1)
+                match typelib::pass_of(p.ty, 64, format) {
+                    Some(_) => (at, 1),
+                    None => break,
+                }
             }
             Arch::Arm | Arch::RiscV32 => match typelib::pass_of(p.ty, 32, format) {
-                Some(Pass::Pointer | Pass::Int { bits: ..=32, .. }) => Some(1),
-                Some(Pass::Int { .. } | Pass::Float(_) | Pass::Void) | None => None,
+                Some(Pass::Pointer | Pass::Int { bits: ..=32, .. }) => (at, 1),
+                Some(Pass::Int { .. } | Pass::Float(_) | Pass::Void) | None => break,
             },
-            Arch::Unknown => None,
+            Arch::Unknown => break,
         };
-        let Some(slots) = slots else {
-            break;
-        };
-        out.push((at, p));
-        at += slots;
+        out.push((start, p));
+        at = start + slots;
     }
     out
 }
@@ -411,8 +414,52 @@ impl Exec<'_, '_> {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Returns, arg_value, negative};
-    use crate::analysis::typelib::Pass;
+    use super::{Returns, arg_value, negative, param_positions};
+    use crate::analysis::typelib::{Conv, Decl, Os, Param, Pass};
+    use crate::program::{Arch, BinaryFormat};
+
+    /// Returns the positions `param_positions` gives a declaration of
+    /// parameters typed `types` on `arch` in `format`.
+    ///
+    /// # Arguments
+    ///
+    /// * `types` - The parameter types, in order.
+    /// * `arch` - The calling code's architecture.
+    /// * `format` - The calling binary's format.
+    fn positions(types: &[&'static str], arch: Arch, format: BinaryFormat) -> Vec<usize> {
+        let decl: &'static Decl = Box::leak(Box::new(Decl {
+            name: "f",
+            os: Os::Win,
+            ret: "int",
+            ret_group: None,
+            params: types
+                .iter()
+                .map(|ty| Param {
+                    ty,
+                    name: "p",
+                    group: None,
+                })
+                .collect(),
+            variadic: false,
+            conv: Conv::Cdecl,
+        }));
+        param_positions(decl, arch, format)
+            .into_iter()
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// On Microsoft x64 a structure by value takes one slot like any other
+    /// parameter; System V may split one over two, so pairing stops there.
+    #[test]
+    fn a_structure_by_value_takes_one_slot_only_on_microsoft_x64() {
+        let types = ["CLSID", "REFIID", "void **"];
+        assert_eq!(positions(&types, Arch::X86_64, BinaryFormat::Pe), [0, 1, 2]);
+        assert_eq!(
+            positions(&types, Arch::X86_64, BinaryFormat::Elf),
+            [0usize; 0]
+        );
+    }
 
     /// Arguments read back as the renderer writes numbers; anything else
     /// is no constant.
