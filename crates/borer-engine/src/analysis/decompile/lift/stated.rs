@@ -264,7 +264,7 @@ pub(in crate::analysis::decompile) fn stated_returns(
 /// # Returns
 ///
 /// The value, or `None` when the argument is not a bare number.
-pub(super) fn arg_value(text: &str) -> Option<u64> {
+pub(in crate::analysis::decompile) fn arg_value(text: &str) -> Option<u64> {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::abi::{self, Conv};
 use super::expr::{Expr, Key, Names, negative_magnitude};
 use super::lift::{
-    ArgAt, Call, Callee, EffectKind, Shown, import_decl, import_tables, param_positions,
+    ArgAt, Call, Callee, EffectKind, Shown, arg_value, import_decl, import_tables, param_positions,
 };
 use super::literal::spelled_guid;
 use super::{Analysis, Overlay, decompiled_cached, name_of};
@@ -283,9 +283,9 @@ fn spell_guids(
     };
     for (at, param) in param_positions(decl, program.arch, program.format) {
         if let Some(arg) = args.get_mut(at)
+            && let Some(v) = arg_value(&arg.text)
             && crate::analysis::sdk::guid_pointer(param.ty)
-            && arg.text.starts_with("0x")
-            && let Some(text) = arg.value.and_then(|v| spelled_guid(program, analysis, v))
+            && let Some(text) = spelled_guid(program, analysis, v)
         {
             arg.text = text;
         }
