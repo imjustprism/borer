@@ -71,13 +71,27 @@ impl Report {
     }
 }
 
-/// Writes one line to stderr.
+/// Writes one line to stderr, through [`say_into`].
 ///
 /// # Arguments
 ///
 /// * `line` - The line, without its end.
 fn say_on_stderr(line: &str) {
-    eprintln!("{line}");
+    say_into(&mut std::io::stderr().lock(), line);
+}
+
+/// Writes one line to `out`, never failing.
+///
+/// A write that fails (a client that closed its end of stderr) is given
+/// up, since there is nowhere left to report it, and a diagnostic line must
+/// never cost a request its answer, as `eprintln!` would by panicking.
+///
+/// # Arguments
+///
+/// * `out` - Where the line goes.
+/// * `line` - The line, without its end.
+fn say_into(out: &mut impl std::io::Write, line: &str) {
+    writeln!(out, "{line}").unwrap_or_default();
 }
 
 /// Why a request's work runs on after its flag was raised.
@@ -373,7 +387,7 @@ impl Gate {
             if let Err(e) = task.await
                 && e.is_panic()
             {
-                eprintln!("borer: the timer of {} faulted: {e}", late.name);
+                (late.report.say)(&format!("borer: the timer of {} faulted: {e}", late.name));
             }
         }
         late.ended();
@@ -620,6 +634,60 @@ mod tests {
             .filter(|l| l.starts_with(&head))
             .cloned()
             .collect()
+    }
+
+    /// A writer whose every write fails, as stderr does once the client
+    /// closed its end.
+    struct Refuses;
+
+    impl std::io::Write for Refuses {
+        /// Fails as a closed pipe does.
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        /// Fails as a closed pipe does.
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    /// Writes a line of the gate's report into [`Refuses`].
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line.
+    fn say_nowhere(line: &str) {
+        super::say_into(&mut Refuses, line);
+    }
+
+    /// A request whose report lines cannot be written still answers: a
+    /// failed diagnostic never costs the answer.
+    ///
+    /// # Panics
+    ///
+    /// When the request does not answer, or answers uncut.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_whose_lines_cannot_be_written_still_answers() {
+        let gate = Gate {
+            report: super::Report {
+                tick: Duration::from_millis(10),
+                first: 1,
+                say: say_nowhere,
+            },
+            ..Gate::with_deadline(Some(Duration::ZERO))
+        };
+        let ran = gate
+            .run("t", std::future::pending(), || {
+                while !borer_engine::cancel::Cancel::raised() {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                7
+            })
+            .await
+            .expect("the request answers");
+        assert_eq!((ran.answer, ran.cut), (7, true));
     }
 
     /// Work that returned just before its timer fired is not said to run
