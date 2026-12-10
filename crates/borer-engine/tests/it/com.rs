@@ -204,8 +204,10 @@ fn an_overwritten_local_loses_its_interface() {
     for between in [&stored[..], &passed[..], &filled[..]] {
         let text = dinput(between);
         assert!(text.contains("vtable[2]"), "{text}");
-        assert!(
-            !text.contains("Release") && !text.contains("IDirectInput8A *"),
+        assert!(!text.contains("Release"), "{text}");
+        assert_eq!(
+            text.matches("IDirectInput8A").count(),
+            text.matches("IID_IDirectInput8A").count(),
             "{text}"
         );
     }
