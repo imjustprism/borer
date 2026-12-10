@@ -95,6 +95,21 @@ class Check(unittest.TestCase):
             self.run_check(self.corpus), (1, "compared 2 of 3 binaries (skipped msvcrt32)")
         )
 
+    def test_a_missing_baseline_file_exits_1_and_names_it(self) -> None:
+        self.baseline.unlink()
+        self.assertEqual(
+            self.run_check(self.corpus),
+            (1, f"[FAIL] no baseline at {self.baseline}; `golden.py record` writes one"),
+        )
+
+    def test_a_baseline_without_a_binary_skips_it(self) -> None:
+        rows = golden.read_baseline(self.baseline)
+        del rows["msvcrt32"]
+        golden.write_baseline(self.baseline, rows)
+        self.assertEqual(
+            self.run_check(self.corpus), (3, "compared 2 of 3 binaries (skipped msvcrt32)")
+        )
+
     def test_an_unknown_only_tag_is_refused_with_the_known_tags(self) -> None:
         args = ["--baseline", str(self.baseline), "--only", "notpad,sqlite3"]
         with self.assertRaises(SystemExit) as refused:

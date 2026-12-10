@@ -365,10 +365,14 @@ def record(exe: str, args: list[str]) -> int:
 
 
 def check(exe: str, args: list[str]) -> int:
-    """Compares a fresh index with the baseline; 1 when a function changed or
-    a PDB is not the one the baseline recorded, else `SKIPPED` when a binary
-    was skipped, else 0."""
-    base = read_baseline(Path(option(args, "--baseline") or BASELINE))
+    """Compares a fresh index with the baseline; 1 when there is no baseline
+    file, a function changed or a PDB is not the one the baseline recorded,
+    else `SKIPPED` when a binary was skipped, else 0."""
+    path = Path(option(args, "--baseline") or BASELINE)
+    if not path.is_file():
+        print(f"[FAIL] no baseline at {path}; `golden.py record` writes one")
+        return 1
+    base = read_baseline(path)
     full = option(args, "--full")
     allow = read_allow(option(args, "--allow"))
     quiet = "--quiet" in args
