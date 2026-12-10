@@ -483,14 +483,10 @@ fn a_structure_by_value_keeps_the_guid_pairing_on_x64() {
     }
 }
 
-/// On ARM32 no parameter from a 64-bit value on pairs with a position.
-///
-/// The value takes a register pair the procedure call standard aligns,
-/// which the positions do not model: `EventWriteTransfer`,
-/// whose `REGHANDLE` comes first, pairs no parameter, so the GUID address
-/// in `r3` is not spelled.
+/// On ARM32 `EventWriteTransfer`'s 64-bit `REGHANDLE` takes `r0:r1`, so
+/// its descriptor is `r2` and its `ActivityId` `r3`, spelled.
 #[test]
-fn a_64_bit_value_ends_the_pairing_on_arm32() {
+fn a_64_bit_value_takes_a_register_pair_on_arm32() {
     use borer_engine::isa::a32::{Mode, Modes};
     let halves = [
         0xb500, // ASM: push {lr}
@@ -513,7 +509,7 @@ fn a_64_bit_value_ends_the_pairing_on_arm32() {
     let mut p = Program::raw(
         bytes,
         Arch::Arm,
-        0,
+        0x8000,
         Some(0x1_0000),
         vec![
             Section::mapped(".text", 0x1_0000, 0, 0x1000, false, true),
@@ -531,11 +527,17 @@ fn a_64_bit_value_ends_the_pairing_on_arm32() {
     let text = decompiled(&p, 0x1_0000);
     let a = Analysis::compute(&p);
     let rows = calls_tsv(&p, &a, &Overlay::default(), "EventWriteTransfer").expect("calls");
-    for out in [&text, &rows] {
-        assert!(out.contains("EventWriteTransfer("), "{out}");
-        assert!(out.contains("0x11000"), "{out}");
-        assert!(!out.contains("/* {"), "{out}");
-    }
+    assert!(text.contains("EventWriteTransfer(5, "), "{text}");
+    assert!(
+        text.contains(", 0x11000 /* {12345678-9ABC-DEF0-1122-334455667788} */)"),
+        "{text}"
+    );
+    assert!(
+        rows.contains(
+            "EventWriteTransfer(5, 0, 0, 0x11000 /* {12345678-9ABC-DEF0-1122-334455667788} */)"
+        ),
+        "{rows}"
+    );
 }
 
 /// certify reads `return &IID_ID3D11Device;` as the IID's address, which

@@ -122,13 +122,14 @@ pub(in crate::analysis::decompile) fn import_decl(
 /// Those are the positions the text and a call site's arguments use: the
 /// stack words before it on 32-bit x86, where a 64-bit integer or a
 /// `double` takes two ([`typelib::words32`]); its index on 64-bit targets;
-/// and its index on ARM32 and RV32 while each parameter fits one register.
-/// A miss beats a false pairing, so no parameter from the first one of
-/// unknown slots on gets a position: a structure passed by value or a type
-/// the library does not know (except on Microsoft x64, where every
-/// parameter takes one slot, a large one by hidden reference), a 64-bit or
-/// float value on ARM32 and RV32 (a register pair, or a register no
-/// position names), and every parameter of an unknown architecture.
+/// and on ARM32 one slot per word, a 64-bit integer taking an even pair of
+/// slots (AAPCS: `r0:r1` or `r2:r3`, else 8-aligned stack words, the first
+/// of which is slot 4). A miss beats a false pairing, so no parameter from
+/// the first one of unknown slots on gets a position: a structure passed
+/// by value or a type the library does not know (except on Microsoft x64,
+/// where every parameter takes one slot, a large one by hidden reference),
+/// a float on ARM32 (its VFP register is no position), a 64-bit or float
+/// value on RV32, and every parameter of an unknown architecture.
 ///
 /// # Arguments
 ///
@@ -155,7 +156,12 @@ pub(in crate::analysis::decompile) fn param_positions(
                     None => break,
                 }
             }
-            Arch::Arm | Arch::RiscV32 => match typelib::pass_of(p.ty, 32, format) {
+            Arch::Arm => match typelib::pass_of(p.ty, 32, format) {
+                Some(Pass::Pointer | Pass::Int { bits: ..=32, .. }) => (at, 1),
+                Some(Pass::Int { .. }) => (at.next_multiple_of(2), 2),
+                Some(Pass::Float(_) | Pass::Void) | None => break,
+            },
+            Arch::RiscV32 => match typelib::pass_of(p.ty, 32, format) {
                 Some(Pass::Pointer | Pass::Int { bits: ..=32, .. }) => (at, 1),
                 Some(Pass::Int { .. } | Pass::Float(_) | Pass::Void) | None => break,
             },
@@ -459,6 +465,21 @@ mod tests {
             positions(&types, Arch::X86_64, BinaryFormat::Elf),
             [0usize; 0]
         );
+    }
+
+    /// On ARM32 a 64-bit integer starts at an even slot and takes two.
+    ///
+    /// AAPCS pairs registers and aligns the stack; 32-bit x86 counts the
+    /// same declaration in plain stack words. A float there stops the
+    /// pairing, as RV32 does at the 64-bit integer.
+    #[test]
+    fn a_64_bit_integer_takes_an_even_pair_on_arm32() {
+        let types = ["int", "ULONGLONG", "const GUID *"];
+        assert_eq!(positions(&types, Arch::Arm, BinaryFormat::Pe), [0, 2, 4]);
+        assert_eq!(positions(&types, Arch::X86, BinaryFormat::Pe), [0, 1, 3]);
+        assert_eq!(positions(&types, Arch::RiscV32, BinaryFormat::Elf), [0]);
+        let floats = ["int", "double", "int"];
+        assert_eq!(positions(&floats, Arch::Arm, BinaryFormat::Pe), [0]);
     }
 
     /// Arguments read back as the renderer writes numbers; anything else
