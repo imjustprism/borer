@@ -15,8 +15,10 @@ its text. With --full DIR it also writes every text to DIR/<tag>/<entry>.c,
 the full text kept off the repository.
 
 `check` indexes again and compares with the baseline. It prints, per binary,
-`identical` or the functions that changed, appeared or went away, and exits
-1 when any did. With --full DIR (a directory an earlier `record --full`
+`identical` or the functions that changed, appeared or went away, then a
+last line `compared N of M binaries` naming why any was not; it exits 1 when
+a function changed or a binary failed, `SKIPPED` when none did but a binary
+was skipped, and 0 when every binary was compared. With --full DIR (a directory an earlier `record --full`
 wrote) it also prints a unified diff of each changed function. With --allow
 FILE (one `<tag> <entry>` per line, `#` comments) the listed functions may
 change: a step that changes only the functions it means to stays green.
@@ -71,6 +73,11 @@ MAGIC = b"BORERIDX"
 
 FORMAT = 4
 """The index file layout this reader knows."""
+
+SKIPPED = 3
+"""The exit status of a `check` that found no difference but skipped at
+least one binary (0 is every binary compared, 1 a difference or a failure,
+2 a usage error); the gate never caches such a pass."""
 
 
 class Target(NamedTuple):
@@ -296,6 +303,22 @@ def selected(args: list[str]) -> list[Target]:
     ]
 
 
+def corpus_files() -> list[Path]:
+    """Every corpus file a full `check` reads, binaries and PDBs, under the
+    folder `corpus_dir` resolves; the gate keys the golden step by them."""
+    return [p for t in selected([]) for p in (t.binary, t.pdb) if p]
+
+
+def tally(folder: Path, total: int, compared: int, skipped: list[str]) -> str:
+    """The last line of a `check`: how many of the `total` binaries it
+    compared, and either that `folder` holds no corpus or which tags it
+    skipped."""
+    line = f"compared {compared} of {total} binaries"
+    if not folder.is_dir():
+        return f"{line} (no corpus at {folder})"
+    return f"{line} (skipped {', '.join(skipped)})" if skipped else line
+
+
 def record(exe: str, args: list[str]) -> int:
     """Writes the baseline (and with --full the texts) from a fresh index,
     once every selected binary's PDB is checked; a refusal writes nothing."""
@@ -332,30 +355,38 @@ def record(exe: str, args: list[str]) -> int:
 
 def check(exe: str, args: list[str]) -> int:
     """Compares a fresh index with the baseline; 1 when a function changed or
-    a PDB is not the one the baseline recorded."""
+    a PDB is not the one the baseline recorded, else `SKIPPED` when a binary
+    was skipped, else 0."""
     base = read_baseline(Path(option(args, "--baseline") or BASELINE))
     full = option(args, "--full")
     allow = read_allow(option(args, "--allow"))
     quiet = "--quiet" in args
     failed = 0
-    for target in selected(args):
+    targets = selected(args)
+    skipped: list[str] = []
+    compared = 0
+    for target in targets:
         tag, binary = target.tag, target.binary
         if not binary.is_file():
             print(f"[skip] {tag}: no {binary}")
+            skipped.append(tag)
             continue
         if tag not in base:
             print(f"[skip] {tag}: not in the baseline")
+            skipped.append(tag)
             continue
         row = base[tag]
         want = row.funcs
         if sha256(binary) != row.binary:
             print(f"[skip] {tag}: {binary} is not the binary the baseline recorded")
+            skipped.append(tag)
             continue
         problem = pdb_problem(exe, target, row.pdb)
         if problem:
             failed += 1
             print(problem)
             continue
+        compared += 1
         records = index(exe, target)
         got = {e: text_hash(t) for e, _, t in records}
         texts = {e: (n, t) for e, n, t in records}
@@ -388,7 +419,8 @@ def check(exe: str, args: list[str]) -> int:
                 lineterm="",
             )
             print("\n".join(f"    {d}" for d in diff))
-    return 1 if failed else 0
+    print(tally(corpus_dir(), len(targets), compared, skipped))
+    return 1 if failed else SKIPPED if skipped else 0
 
 
 def show(exe: str, args: list[str]) -> int:

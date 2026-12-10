@@ -1,0 +1,112 @@
+"""Tests of scripts/run/golden.py `check` over a temporary corpus, with the
+borer runs stubbed out."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from run import golden  # noqa: E402
+
+FILES = {
+    "notepad.exe": b"notepad bytes",
+    "notepad.pdb": b"notepad pdb bytes",
+    "msvcrt32.dll": b"msvcrt32 bytes",
+    "sqlite3.x64.dll": b"sqlite3 bytes",
+}
+"""The fake corpus: each file golden.py reads, with bytes of its own."""
+
+TEXTS = {
+    "notepad": [(0x1000, "main", "int main() {}")],
+    "msvcrt32": [(0x2000, "strlen", "int strlen() {}")],
+    "sqlite3": [(0x3000, "open", "int open() {}")],
+}
+"""The records the stubbed `index` returns per tag."""
+
+
+class Check(unittest.TestCase):
+    """`golden.py check`: its exit status and its last line."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="golden-test-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.corpus = self.tmp / "corpus"
+        self.corpus.mkdir()
+        for name, data in FILES.items():
+            (self.corpus / name).write_bytes(data)
+        self.baseline = self.tmp / "golden.tsv"
+        rows = {}
+        for tag, name, pdb in golden.CORPUS:
+            funcs = {e: golden.text_hash(t) for e, _, t in TEXTS[tag]}
+            pdb_hash = golden.sha256(self.corpus / pdb) if pdb else None
+            rows[tag] = golden.Row(golden.sha256(self.corpus / name), pdb_hash, funcs)
+        golden.write_baseline(self.baseline, rows)
+        self.texts = {tag: list(records) for tag, records in TEXTS.items()}
+
+    def run_check(self, corpus: Path) -> tuple[int, str]:
+        """Runs `check` over `corpus` and returns its exit status and last line."""
+        out = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"BORER_GOLDEN_CORPUS": str(corpus)}),
+            mock.patch.object(golden, "index", lambda _exe, t: self.texts[t.tag]),
+            mock.patch.object(golden, "unapplied", lambda _exe, _t: None),
+            contextlib.redirect_stdout(out),
+        ):
+            code = golden.check("borer", ["--baseline", str(self.baseline), "--quiet"])
+        return code, out.getvalue().splitlines()[-1]
+
+    def test_the_skip_status_is_three(self) -> None:
+        self.assertEqual(golden.SKIPPED, 3)
+
+    def test_every_binary_identical_exits_0(self) -> None:
+        self.assertEqual(self.run_check(self.corpus), (0, "compared 3 of 3 binaries"))
+
+    def test_a_changed_function_exits_1(self) -> None:
+        self.texts["sqlite3"] = [(0x3000, "open", "int open() { return 1; }")]
+        self.assertEqual(self.run_check(self.corpus), (1, "compared 3 of 3 binaries"))
+
+    def test_no_corpus_exits_skipped_and_names_the_folder(self) -> None:
+        gone = self.tmp / "nowhere"
+        self.assertEqual(
+            self.run_check(gone), (3, f"compared 0 of 3 binaries (no corpus at {gone})")
+        )
+
+    def test_a_missing_and_a_replaced_binary_exit_skipped_and_are_named(self) -> None:
+        (self.corpus / "msvcrt32.dll").unlink()
+        (self.corpus / "sqlite3.x64.dll").write_bytes(b"another sqlite3")
+        self.assertEqual(
+            self.run_check(self.corpus), (3, "compared 1 of 3 binaries (skipped msvcrt32, sqlite3)")
+        )
+
+    def test_a_difference_beside_a_skip_exits_1(self) -> None:
+        (self.corpus / "msvcrt32.dll").unlink()
+        self.texts["notepad"] = []
+        self.assertEqual(
+            self.run_check(self.corpus), (1, "compared 2 of 3 binaries (skipped msvcrt32)")
+        )
+
+    def test_the_corpus_files_are_every_binary_and_pdb(self) -> None:
+        with mock.patch.dict(os.environ, {"BORER_GOLDEN_CORPUS": str(self.corpus)}):
+            files = golden.corpus_files()
+        self.assertEqual(
+            files,
+            [
+                self.corpus / "notepad.exe",
+                self.corpus / "notepad.pdb",
+                self.corpus / "msvcrt32.dll",
+                self.corpus / "sqlite3.x64.dll",
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

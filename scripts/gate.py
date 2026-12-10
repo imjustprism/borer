@@ -12,13 +12,14 @@
 Helpers are grouped under this directory. `check` fails when a generated
 table, the commit messages, or a comment drifts. `run` drives a built server.
 `dev` installs the server a local client launches. `harness` is the shared
-root path and MCP client. This file is the only command CI runs.
+root path and MCP client. `tests` holds the scripts' own unit tests. This file is the only command CI runs.
 
 The run is ordered for the fastest answer. The unpushed commits' messages
 (scripts/check/commits.py) and cargo fmt go first, alone, since fmt rewrites
 what the rest reads. Every other step then starts as soon as the steps it
 needs have passed, side by side with the rest: the checks that take
-seconds (typos, the comment check, ruff check and format, the type library
+seconds (typos, the comment check, ruff check and format, the scripts' unit
+tests (scripts/tests), the type library
 (scripts/check/typelib.py --check), the size budgets (scripts/check/sizes.py),
 the modules that may name a decoder crate or a seeded map (scripts/check/paths.py),
 the duplicate scan (scripts/check/dupes.py) and cargo deny (offline subset)); cargo clippy -D
@@ -47,11 +48,13 @@ and doc build in a target directory of their own (`<target>/clippy`), so
 the lint pass overlaps the test build instead of queueing behind it.
 
 A step that passed is remembered by the hash of what it reads: the contents
-of the tracked and untracked files under its inputs, its command, its
-environment and the toolchain. The same step over the same inputs is
-`[cached]` and skipped, so a gate after a change to the scripts reruns no
-Rust test, and one after a change to the engine reruns all of them. The
-memory lives beside the build (`gate-cache.json` in the target directory);
+of the tracked and untracked files under its inputs and of the files outside
+the checkout it names, its command, its environment and the toolchain. The
+same step over the same inputs is `[cached]` and skipped, so a gate after a
+change to the scripts reruns no Rust test, and one after a change to the
+engine reruns all of them. A step that passed over only part of what it
+checks (golden without its corpus) is never remembered, and the gate's last
+line names it with its own last line. The memory lives beside the build (`gate-cache.json` in the target directory);
 `--check` and `--no-cache` ignore it, and a build step is never skipped,
 since cargo answers an up-to-date one in a second anyway.
 
@@ -83,6 +86,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import dataclasses
+import enum
 import hashlib
 import io
 import json
@@ -100,6 +104,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from harness.root import ROOT  # noqa: E402
+from run import golden  # noqa: E402
 
 RUST = (
     "crates/",
@@ -163,7 +168,7 @@ class Step:
     inputs: tuple[str, ...] | None = None
     """Path prefixes the step reads; `None` never caches it."""
     extra: tuple[str, ...] = ()
-    """Files outside the checkout it reads, keyed by size and modification time."""
+    """Files outside the checkout it reads, keyed by path and contents."""
     needs: tuple[str, ...] = ()
     """Steps that must pass before it starts; one the plan left out is not waited for."""
     rewrites: bool = False
@@ -172,6 +177,21 @@ class Step:
     """Whether it runs work that holds every core for minutes (`HEAVY_MAX`)."""
     parts: tuple[str, ...] = ("checks",)
     """The `PARTS` it runs in; more than one only for a build two parts read."""
+    partial: int | None = None
+    """The exit status by which it says it passed over only part of what it
+    checks, `None` for none."""
+
+
+class Outcome(enum.Enum):
+    """How a step that ran ended."""
+
+    PASSED = enum.auto()
+    """It passed; the cache remembers it."""
+    PARTIAL = enum.auto()
+    """It passed over only part of what it checks (`Step.partial`): never
+    cached, and its last output line joins the gate's last line."""
+    FAILED = enum.auto()
+    """It failed, or was stopped."""
 
 
 class Runner:
@@ -181,6 +201,8 @@ class Runner:
         self.logs = logs
         self.strict = strict
         self.procs: dict[str, subprocess.Popen] = {}
+        self.notes: dict[str, str] = {}
+        """The last output line of each step that ended `Outcome.PARTIAL`."""
         self.lock = threading.Lock()
         self.stopped = False
         logs.mkdir(parents=True, exist_ok=True)
@@ -189,8 +211,8 @@ class Runner:
         """The file a step's output goes to."""
         return self.logs / (step.name.replace(" ", "-") + ".log")
 
-    def run(self, step: Step) -> bool:
-        """Runs one step from the repo root and tells whether it passed.
+    def run(self, step: Step) -> Outcome:
+        """Runs one step from the repo root and tells how it ended.
 
         A step whose tool is not installed is skipped locally, and fails
         when `strict` (the `--check` form CI runs): there a missing tool is
@@ -199,16 +221,16 @@ class Runner:
         if step.tool and shutil.which(step.tool) is None:
             if self.strict:
                 print(f"[FAIL] {step.name}: `{step.tool}` is not installed", flush=True)
-                return False
+                return Outcome.FAILED
             print(f"[skip] {step.name}: `{step.tool}` is not installed", flush=True)
-            return True
+            return Outcome.PASSED
         t0 = time.time()
         print(f"[run ] {step.name}: {' '.join(step.cmd)}", flush=True)
         env = dict(os.environ)
         env.update(step.env or {})
         with open(self.log(step), "wb") as out, self.lock:
             if self.stopped:
-                return False
+                return Outcome.FAILED
             proc = subprocess.Popen(
                 step.cmd,
                 cwd=ROOT,
@@ -223,16 +245,22 @@ class Runner:
         with self.lock:
             del self.procs[step.name]
             if self.stopped:
-                return False
-        status = "ok  " if code == 0 else "FAIL"
+                return Outcome.FAILED
+        partial = step.partial is not None and code == step.partial
+        status = "ok  " if code == 0 or partial else "FAIL"
         print(f"[{status}] {step.name} ({time.time() - t0:.1f}s)", flush=True)
         text = self.log(step).read_text(encoding="utf-8", errors="replace")
         for line in text.splitlines():
             if line.lstrip().startswith("[skip]"):
                 print(f"       {line.strip()}", flush=True)
+        if partial:
+            with self.lock:
+                self.notes[step.name] = (text.strip().splitlines() or [f"exit {code}"])[-1].strip()
+            return Outcome.PARTIAL
         if code != 0:
             print(text.rstrip("\n"), flush=True)
-        return code == 0
+            return Outcome.FAILED
+        return Outcome.PASSED
 
     def stop(self) -> None:
         """Kills every step still running, with the processes each started."""
@@ -471,7 +499,8 @@ class Inputs:
         ).stdout.strip()
 
     def of(self, path: str) -> str:
-        """The hash of one file's contents, `-` when it is gone."""
+        """The hash of one file's contents, `-` when it is gone; `path` is
+        relative to the checkout or absolute."""
         if path not in self.hashes:
             try:
                 self.hashes[path] = hashlib.sha256((ROOT / path).read_bytes()).hexdigest()
@@ -485,15 +514,8 @@ class Inputs:
             return None
         h = hashlib.sha256()
         h.update(json.dumps([step.cmd, step.env or {}, self.toolchain]).encode())
-        for path in self.files:
-            if path.startswith(step.inputs):
-                h.update(path.encode() + b"\0" + self.of(path).encode() + b"\n")
-        for path in step.extra:
-            try:
-                st = os.stat(path)
-                h.update(f"{path}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
-            except OSError:
-                h.update(f"{path}\0-\n".encode())
+        for path in [*(p for p in self.files if p.startswith(step.inputs)), *step.extra]:
+            h.update(path.encode() + b"\0" + self.of(path).encode() + b"\n")
         return h.hexdigest()
 
 
@@ -575,6 +597,11 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
         ),
         Step("ruff check", ["ruff", "check", "scripts"], tool="ruff", inputs=SCRIPTS),
         Step("ruff format", ["ruff", "format", "--check", "scripts"], tool="ruff", inputs=SCRIPTS),
+        Step(
+            "script tests",
+            [py, "-m", "unittest", "discover", "-s", os.path.join("scripts", "tests")],
+            inputs=SCRIPTS,
+        ),
         Step(
             "typelib",
             [py, os.path.join("scripts", "check", "typelib.py"), "--check"],
@@ -757,14 +784,17 @@ def plan(check_only: bool, fast: bool, target: str, wide: bool) -> tuple[list[St
         # sqlite3 corpus against the hashes in scripts/run/golden.tsv
         # (scripts/run/golden.py): a change of output names the functions
         # it changed, and a commit that means to change them records the
-        # new hashes with `golden.py record`. A missing binary is skipped;
-        # notepad is indexed with notepad.pdb beside it, never a symbol
+        # new hashes with `golden.py record`. A missing binary is skipped,
+        # and a run that skipped one is never cached and named in the last
+        # line; notepad is indexed with notepad.pdb beside it, never a symbol
         # cache, and fails when that file is missing or not the recorded one.
         Step(
             "golden",
             [py, os.path.join("scripts", "run", "golden.py"), "check", server, "--quiet"],
             inputs=RUST + SCRIPTS,
+            extra=tuple(str(p) for p in golden.corpus_files()),
             needs=("stage",),
+            partial=golden.SKIPPED,
         ),
         Step(
             "doc",
@@ -843,7 +873,8 @@ def schedule(steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs, wi
     the name of the first that failed, empty when none did.
 
     A step that passed before over the same inputs is `[cache]`d and counts
-    as passed. `wide` starts every step that may start, but no more than
+    as passed; one that passed over part of what it checks is not
+    remembered. `wide` starts every step that may start, but no more than
     `HEAVY_MAX` heavy ones; otherwise one runs at a time, in the order of
     `steps`.
     An interrupt (Ctrl-C) kills the running steps before it returns: a step
@@ -879,18 +910,28 @@ def schedule(steps: list[Step], runner: Runner, cache: Cache, inputs: Inputs, wi
                 )
                 for f in done:
                     s = running.pop(f)
-                    if f.result():
-                        passed.add(s.name)
-                        cache.record(s.name, (Inputs() if s.rewrites else inputs).key(s))
-                    elif not failed:
-                        failed = s.name
-                        runner.stop()
+                    match f.result():
+                        case Outcome.PASSED:
+                            passed.add(s.name)
+                            cache.record(s.name, (Inputs() if s.rewrites else inputs).key(s))
+                        case Outcome.PARTIAL:
+                            passed.add(s.name)
+                        case Outcome.FAILED:
+                            if not failed:
+                                failed = s.name
+                                runner.stop()
         except BaseException:
             runner.stop()
             raise
     if pending and not failed:
         raise SystemExit(f"gate.py: {pending[0].name} needs a step that never ran")
     return failed
+
+
+def passed_line(took: float, notes: dict[str, str]) -> str:
+    """The gate's last line when no step failed: the seconds it `took`, then
+    each step that passed over only part of what it checks with its note."""
+    return f"GATE OK ({took:.0f}s)" + "".join(f"; {name} {note}" for name, note in notes.items())
 
 
 def main(argv: list[str]) -> int:
@@ -924,7 +965,7 @@ def main(argv: list[str]) -> int:
     def finish(failed: str) -> int:
         took = time.time() - t0
         if not failed:
-            print(f"\nGATE OK ({took:.0f}s)")
+            print(f"\n{passed_line(took, runner.notes)}")
             return 0
         print(f"\nGATE FAILED at: {failed} ({took:.0f}s); every step's log is in {runner.logs}")
         return 1
