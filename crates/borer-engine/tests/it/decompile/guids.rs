@@ -1,6 +1,6 @@
-//! GUID arguments: an SDK interface's IID by name, any other GUID in
-//! read-only data spelled beside its address, in the text and in
-//! `borer://calls` rows alike.
+//! GUID arguments: an SDK interface's IID by name at its one home, any
+//! other GUID in a read-only section spelled beside its address, in the
+//! text and in `borer://calls` rows alike.
 
 use super::*;
 use borer_engine::analysis::render::calls_tsv;
@@ -21,6 +21,10 @@ const IN_CODE: u64 = 0x1_4000_1800;
 const IN_DATA: u64 = 0x1_4000_3010;
 /// The unknown GUID's bytes again, in a section no one may read.
 const UNREADABLE: u64 = 0x1_4000_4000;
+/// A second copy of `IID_ID3D11Device`, in `.rdata`.
+const COPY: u64 = 0x1_4000_2030;
+/// `IID_ID3D11Device` again, in the section no one may read.
+const UNREADABLE_IID: u64 = 0x1_4000_4010;
 
 /// `{12345678-9ABC-DEF0-1122-334455667788}` as a binary holds it.
 const UNKNOWN_BYTES: [u8; 16] = [
@@ -96,8 +100,11 @@ fn creator() -> Program {
 }
 
 /// Builds an x64 PE of `code` at 0x140001000 importing `import` at
-/// [`SLOT`], with the GUIDs at [`UNKNOWN`], [`IID`], [`WRITABLE`],
-/// [`IN_CODE`], [`IN_DATA`] and [`UNREADABLE`].
+/// [`SLOT`].
+///
+/// It holds the GUIDs at [`UNKNOWN`], [`IID`], [`WRITABLE`],
+/// [`IN_CODE`], [`IN_DATA`], [`UNREADABLE`], [`COPY`] and
+/// [`UNREADABLE_IID`].
 ///
 /// # Arguments
 ///
@@ -109,6 +116,8 @@ fn pe64(code: &[u8], import: &str) -> Program {
     bytes[0x1010..0x1020].copy_from_slice(&UNKNOWN_BYTES);
     bytes[0x1020..0x1030].copy_from_slice(&D3D11_DEVICE);
     bytes[0x2000..0x2010].copy_from_slice(&D3D11_DEVICE);
+    bytes[0x1030..0x1040].copy_from_slice(&D3D11_DEVICE);
+    bytes[0x3010..0x3020].copy_from_slice(&D3D11_DEVICE);
     for at in [0x800, 0x2010, 0x3000] {
         bytes[at..at + 16].copy_from_slice(&UNKNOWN_BYTES);
     }
@@ -140,7 +149,8 @@ fn pe64(code: &[u8], import: &str) -> Program {
 ///
 /// The GUID is spelled beside its address for `CoCreateInstance`'s
 /// declared `REFCLSID` and for `QueryInterface`'s IID; the IID's bytes
-/// in writable data are no IID.
+/// in writable data are no fact of the file, so they print as the global
+/// they are and not as the IID.
 #[test]
 fn guid_arguments_name_an_iid_and_spell_any_other() {
     let text = decompiled(&creator(), 0x1_4000_1000);
@@ -157,9 +167,41 @@ fn guid_arguments_name_an_iid_and_spell_any_other() {
     );
     assert!(
         text.contains(
-            "CoCreateInstance(&IID_ID3D11Device, NULL, CLSCTX_INPROC_SERVER, &IID_ID3D11Device, &"
+            "CoCreateInstance(&g64_140003000, NULL, CLSCTX_INPROC_SERVER, &IID_ID3D11Device, &"
         ),
         "{text}"
+    );
+}
+
+/// certify reads every name a text gives back to the address it prints
+/// for.
+///
+/// A function returning the IID or its copy in writable data, by its
+/// first argument, names one `IID_ID3D11Device` and one global, where both
+/// read as the IID's name and the copy read back as the IID.
+#[test]
+fn an_iid_name_reads_back_to_the_address_it_prints_for() {
+    use borer_engine::analysis::render::certify_tsv;
+    let mut code = Vec::new();
+    rip(&mut code, &[0x48, 0x8d, 0x05], IID); // ASM: lea rax,[rip+IID]
+    code.extend_from_slice(&[
+        0x85, 0xc9, // ASM: test ecx,ecx
+        0x74, 0x07, // ASM: je ret
+    ]);
+    rip(&mut code, &[0x48, 0x8d, 0x05], WRITABLE); // ASM: lea rax,[rip+WRITABLE]
+    code.push(0xc3); // ASM: ret
+    let p = pe64(&code, "ole32.dll!CoCreateInstance");
+    let text = decompiled(&p, 0x1_4000_1000);
+    assert!(text.contains("&IID_ID3D11Device"), "{text}");
+    assert!(text.contains("&g64_140003000"), "{text}");
+    let a = Analysis::compute(&p);
+    let page = certify_tsv(&p, &a, &Overlay::default(), "0x140001000").expect("a page");
+    assert!(
+        page.contains(
+            "
+text	64 of 64 inputs agree"
+        ),
+        "{page}"
     );
 }
 
@@ -176,7 +218,7 @@ fn calls_rows_name_an_iid_and_spell_any_other() {
         "{out}"
     );
     assert!(
-        out.contains("CoCreateInstance(&IID_ID3D11Device, 0, 1, &IID_ID3D11Device, &"),
+        out.contains("CoCreateInstance(&g64_140003000, 0, 1, &IID_ID3D11Device, &"),
         "{out}"
     );
 }
@@ -258,31 +300,120 @@ fn an_sdk_guid_pointer_is_a_guid_parameter() {
     assert!(text.contains("->Release()"), "{text}");
 }
 
-/// Only a GUID in read-only data is spelled: the same bytes in code, in
-/// writable data or in a section no one may read stay a bare address, in
-/// the text and in the calls rows.
+/// Returns the text and the `CoCreateInstance` rows of a function that
+/// creates an object of class `class` with `IID_ID3D11Device` at [`IID`].
+///
+/// # Arguments
+///
+/// * `class` - The address passed as the class.
+fn created(class: u64) -> (Program, String, String) {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
+        0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
+        0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
+    ];
+    create(&mut code, class);
+    code.extend_from_slice(&[
+        0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
+        0xc3, // ASM: ret
+    ]);
+    let p = pe64(&code, "ole32.dll!CoCreateInstance");
+    let text = decompiled(&p, 0x1_4000_1000);
+    let a = Analysis::compute(&p);
+    let rows = calls_tsv(&p, &a, &Overlay::default(), "CoCreateInstance").unwrap_or_else(|e| e);
+    (p, text, rows)
+}
+
+/// Only a GUID in a readable section no run writes is spelled.
+///
+/// The same bytes in writable data or in a section no one may read stay a bare
+/// address, in the text and in the calls rows, while code, which no run
+/// writes either, spells them.
 #[test]
 fn a_guid_outside_read_only_data_is_not_spelled() {
-    for class in [IN_CODE, IN_DATA, UNREADABLE] {
-        let mut code = vec![
-            0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
-            0x48, 0x8d, 0x44, 0x24, 0x28, // ASM: lea rax,[rsp+0x28]
-            0x48, 0x89, 0x44, 0x24, 0x20, // ASM: mov [rsp+0x20],rax
-        ];
-        create(&mut code, class);
-        code.extend_from_slice(&[
-            0x48, 0x83, 0xc4, 0x38, // ASM: add rsp,0x38
-            0xc3, // ASM: ret
-        ]);
-        let p = pe64(&code, "ole32.dll!CoCreateInstance");
-        let text = decompiled(&p, 0x1_4000_1000);
-        let a = Analysis::compute(&p);
-        let rows = calls_tsv(&p, &a, &Overlay::default(), "CoCreateInstance").expect("calls");
+    for class in [IN_DATA, UNREADABLE] {
+        let (_, text, rows) = created(class);
         for out in [&text, &rows] {
             assert!(out.contains("CoCreateInstance("), "{class:#x}: {out}");
             assert!(!out.contains("/* {12345678"), "{class:#x}: {out}");
         }
     }
+    let (_, text, rows) = created(IN_CODE);
+    for out in [&text, &rows] {
+        assert!(
+            out.contains(
+                "CoCreateInstance(0x140001800 /* {12345678-9ABC-DEF0-1122-334455667788} */, "
+            ),
+            "{out}"
+        );
+    }
+}
+
+/// Two read-only copies of one IID the code refers to are two homes: the
+/// identifier would name both, so neither prints it, each GUID argument
+/// names the interface in its comment, and certify agrees.
+#[test]
+fn two_homes_of_one_iid_print_their_addresses() {
+    use borer_engine::analysis::render::certify_tsv;
+    let (p, text, rows) = created(COPY);
+    assert!(
+        text.contains(
+            "CoCreateInstance(0x140002030 /* IID_ID3D11Device */, NULL, CLSCTX_INPROC_SERVER, 0x140002020 /* IID_ID3D11Device */, &"
+        ),
+        "{text}"
+    );
+    assert!(
+        rows.contains(
+            "CoCreateInstance(0x140002030 /* IID_ID3D11Device */, 0, 1, 0x140002020 /* IID_ID3D11Device */, &"
+        ),
+        "{rows}"
+    );
+    assert!(
+        !text.contains("&IID_") && !rows.contains("&IID_"),
+        "{text}{rows}"
+    );
+    let a = Analysis::compute(&p);
+    let page = certify_tsv(&p, &a, &Overlay::default(), "0x140001000").expect("a page");
+    assert!(page.contains("\ntext\t64 of 64 inputs agree"), "{page}");
+}
+
+/// An IID's bytes in a section no one may read are no fact of the file:
+/// the address the function returns names no interface.
+#[test]
+fn an_iid_no_one_may_read_is_not_named() {
+    let mut code = Vec::new();
+    rip(&mut code, &[0x48, 0x8d, 0x05], UNREADABLE_IID); // ASM: lea rax,[rip+UNREADABLE_IID]
+    code.push(0xc3); // ASM: ret
+    let text = decompiled(&pe64(&code, "ole32.dll!CoCreateInstance"), 0x1_4000_1000);
+    assert!(text.contains("0x140004010"), "{text}");
+    assert!(!text.contains("IID_"), "{text}");
+}
+
+/// The bytes of a PE's headers are no section: an IID's bytes there name
+/// no interface.
+#[test]
+fn an_iid_in_the_headers_is_not_named() {
+    let code = [
+        0xb8, 0x40, 0x00, 0x40, 0x00, // ASM: mov eax,0x400040
+        0xc3, // ASM: ret
+    ];
+    let mut bytes = vec![0u8; 0x2000];
+    bytes[0x40..0x50].copy_from_slice(&D3D11_DEVICE);
+    bytes[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+    let mut p = Program::raw(
+        bytes,
+        Arch::X86,
+        0x40_0000,
+        Some(0x40_1000),
+        vec![Section::mapped(
+            ".text", 0x40_1000, 0x1000, 0x1000, false, true,
+        )],
+    );
+    p.format = BinaryFormat::Pe;
+    assert!(p.in_headers(0x40_0040));
+    let text = decompiled(&p, 0x40_1000);
+    assert!(text.contains("0x400040"), "{text}");
+    assert!(!text.contains("IID_"), "{text}");
 }
 
 /// certify reads `return &IID_ID3D11Device;` as the IID's address, which

@@ -6,70 +6,119 @@ use crate::analysis::naming;
 use crate::analysis::sdk::{self, Guid};
 use crate::strings::{cstr_text_at, wide_run_start, wstr_text_at};
 
-/// Returns the GUID at `addr` when the file holds its 16 bytes inside one
-/// readable section that is neither writable nor executable, where a GUID
-/// constant lives.
+/// Returns the GUID at `addr` when its 16 bytes are a fact of the file:
+/// they lie in one section that is readable and not writable (code
+/// counts), so no run changes them. The headers are no section.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
 /// * `addr` - Address of the 16 bytes.
+#[must_use]
 pub(super) fn guid_at(program: &Program, addr: u64) -> Option<Guid> {
     program
         .section_at(addr)
-        .filter(|s| s.readable && !s.writable && !s.executable)?;
-    guid_bytes(program, addr)
-}
-
-/// Returns the 16 bytes at `addr` as a GUID in whatever section holds them.
-///
-/// It serves matching against a known GUID: an exact match is evidence
-/// anywhere (merged `.rdata` in `.text`, an IID in `.data`).
-///
-/// # Arguments
-///
-/// * `program` - The loaded image.
-/// * `addr` - Address of the 16 bytes.
-fn guid_bytes(program: &Program, addr: u64) -> Option<Guid> {
+        .filter(|s| s.readable && !s.writable)?;
     Guid::from_bytes(program.read_va(addr, 16)?)
 }
 
-/// Returns `&IID_<Name>` when `addr` holds the IID of an SDK COM
-/// interface, in any section ([`guid_bytes`]).
+/// Returns the identifier the text names an SDK COM interface's IID by,
+/// `IID_ID3D11Device`, for the text and for the reader of the text alike.
 ///
 /// # Arguments
 ///
-/// * `program` - The loaded image.
-/// * `addr` - The constant.
-pub(super) fn iid_name(program: &Program, addr: u64) -> Option<String> {
-    iid_interface(program, addr).map(|i| format!("&IID_{}", i.name))
+/// * `interface` - The interface's name.
+#[must_use]
+pub(super) fn iid_identifier(interface: &str) -> String {
+    format!("IID_{interface}")
 }
 
-/// Returns the SDK COM interface whose IID `addr` holds, in any section
-/// ([`guid_bytes`]).
-///
-/// # Arguments
-///
-/// * `program` - The loaded image.
-/// * `addr` - The constant.
-pub(super) fn iid_interface(program: &Program, addr: u64) -> Option<&'static sdk::Interface> {
-    sdk::interface_of_iid(&guid_bytes(program, addr)?)
+/// The addresses the code refers to that hold an SDK COM interface's IID
+/// as a fact ([`guid_at`]), each with its interface.
+pub(super) struct IidHomes {
+    /// Each home's interface, by the home's address.
+    by_addr: BTreeMap<u64, &'static sdk::Interface>,
+    /// How many homes hold each interface's IID, by the interface's name.
+    homes: BTreeMap<&'static str, usize>,
 }
 
-/// Returns a GUID argument with the GUID it points at beside it,
-/// `0x1800c0f10 /* {BCDE0395-E52F-467C-8E3D-C4579291692E} */`.
+impl IidHomes {
+    /// Returns the interface whose IID `addr` holds, when `addr` is a home.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The constant.
+    #[must_use]
+    pub(super) fn at(&self, addr: u64) -> Option<&'static sdk::Interface> {
+        self.by_addr.get(&addr).copied()
+    }
+
+    /// Returns the interface whose IID `addr` holds, when `addr` is the one
+    /// home of that IID, so the identifier names one address.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The constant.
+    #[must_use]
+    pub(super) fn sole(&self, addr: u64) -> Option<&'static sdk::Interface> {
+        self.at(addr)
+            .filter(|i| self.homes.get(i.name).copied() == Some(1))
+    }
+
+    /// Returns each sole home ([`IidHomes::sole`]) with its interface, in
+    /// address order.
+    pub(super) fn sole_homes(&self) -> impl Iterator<Item = (u64, &'static sdk::Interface)> {
+        self.by_addr
+            .iter()
+            .filter(|(_, i)| self.homes.get(i.name).copied() == Some(1))
+            .map(|(&at, &i)| (at, i))
+    }
+}
+
+/// Returns the IID homes of a program, built once per analysis from the
+/// addresses its code refers to and kept in its memo.
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `analysis` - Its analysis, for the references and the memo.
+pub(super) fn iid_homes(program: &Program, analysis: &Analysis) -> std::sync::Arc<IidHomes> {
+    analysis.derived.get_or_build("iid_homes", (), || {
+        let by_addr: BTreeMap<u64, &'static sdk::Interface> = analysis
+            .xrefs
+            .keys()
+            .filter_map(|&at| Some((at, sdk::interface_of_iid(&guid_at(program, at)?)?)))
+            .collect();
+        let mut homes = BTreeMap::new();
+        for i in by_addr.values() {
+            *homes.entry(i.name).or_insert(0usize) += 1;
+        }
+        IidHomes { by_addr, homes }
+    })
+}
+
+/// Returns a GUID argument with what it points at beside it.
+///
+/// That is the IID's identifier for an IID home ([`IidHomes`]) the text
+/// does not name by it, `0x140002020 /* IID_ID3D11Device */`, else the
+/// GUID, `0x1800c0f10 /* {BCDE0395-E52F-467C-8E3D-C4579291692E} */`.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Its analysis, for the IID homes.
 /// * `addr` - The argument's value.
 ///
 /// # Returns
 ///
-/// The text, or `None` when the 16 bytes are not read-only data
-/// ([`guid_at`]).
-pub(super) fn spelled_guid(program: &Program, addr: u64) -> Option<String> {
-    Some(format!("{addr:#x} /* {} */", guid_at(program, addr)?))
+/// The text, or `None` when the 16 bytes are no fact ([`guid_at`]).
+#[must_use]
+pub(super) fn spelled_guid(program: &Program, analysis: &Analysis, addr: u64) -> Option<String> {
+    let comment = match iid_homes(program, analysis).at(addr) {
+        Some(i) => iid_identifier(i.name),
+        None => guid_at(program, addr)?.to_string(),
+    };
+    Some(format!("{addr:#x} /* {comment} */"))
 }
 
 /// Renders the literal at `addr` compactly.

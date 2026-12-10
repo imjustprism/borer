@@ -10,7 +10,7 @@
 //! an object nothing shows the interface of keeps `vtable[k]`.
 
 use super::*;
-use crate::analysis::decompile::literal::{iid_interface, spelled_guid};
+use crate::analysis::decompile::literal::{iid_homes, spelled_guid};
 use crate::analysis::sdk::{self, Method, Out};
 
 impl Exec<'_, '_> {
@@ -68,8 +68,8 @@ impl Exec<'_, '_> {
                 for (_, out) in &m.outs {
                     if let Out::ByIid(j) = *out
                         && let Some(arg) = args.get_mut(j)
-                        && let Some(text) =
-                            arg_value(arg).and_then(|v| spelled_guid(self.ctx.program, v))
+                        && let Some(text) = arg_value(arg)
+                            .and_then(|v| spelled_guid(self.ctx.program, self.ctx.analysis, v))
                     {
                         *arg = text;
                     }
@@ -222,7 +222,8 @@ impl Exec<'_, '_> {
         }
     }
 
-    /// Returns the interface whose IID an argument is the address of.
+    /// Returns the interface whose IID an argument is the address of, an
+    /// IID home ([`iid_homes`]).
     ///
     /// # Arguments
     ///
@@ -231,6 +232,8 @@ impl Exec<'_, '_> {
         let Expr::Const(addr) = *arg else {
             return None;
         };
-        iid_interface(self.ctx.program, addr).map(|i| i.name)
+        iid_homes(self.ctx.program, self.ctx.analysis)
+            .at(addr)
+            .map(|i| i.name)
     }
 }

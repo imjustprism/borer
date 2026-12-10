@@ -340,9 +340,10 @@ impl Exec<'_, '_> {
     /// A parameter that takes a constant group names its value by the group
     /// ([`typelib::render`]), at the width the parameter's type passes; a
     /// pointer parameter passed zero is `NULL`, a `REFIID` or `GUID *`
-    /// passed an address in read-only data keeps the address and spells
-    /// the GUID in a comment ([`spelled_guid`]; an SDK IID is already
-    /// `&IID_<Name>`), and a signed one passed a
+    /// passed an address in a read-only section keeps the address and
+    /// names the IID or spells the GUID in a comment ([`spelled_guid`]; an
+    /// SDK IID at its one home is already `&IID_<Name>`), and a signed one
+    /// passed a
     /// small negative value at its width is that negative number (`-1` for
     /// an `int` set as `0xffffffff`). Only bare numbers change:
     /// an expression, a string or a named global stays as it was. The value
@@ -375,7 +376,7 @@ impl Exec<'_, '_> {
                 (Some(g), _) => typelib::render(g, v, pass.map_or(word, |p| p.bits(word)).max(8)),
                 (None, Some(Pass::Pointer)) if v == 0 => Some("NULL".to_owned()),
                 (None, Some(Pass::Pointer)) if sdk::guid_pointer(param.ty) => {
-                    spelled_guid(self.ctx.program, v)
+                    spelled_guid(self.ctx.program, self.ctx.analysis, v)
                 }
                 (None, Some(Pass::Int { bits, signed: true })) => negative(v, bits),
                 (None, _) => None,

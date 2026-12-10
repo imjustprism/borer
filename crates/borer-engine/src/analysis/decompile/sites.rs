@@ -170,7 +170,7 @@ pub(crate) fn call_sites(
             };
             let mut args = positioned(&c, conv, bitness, &names);
             let decl = target.and_then(|t| import_decl(analysis, &imports, program.format, t));
-            spell_guids(program, decl, bitness, &mut args);
+            spell_guids(program, analysis, decl, bitness, &mut args);
             out.push(CallSite {
                 at: e.at,
                 target,
@@ -262,17 +262,24 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
 }
 
 /// Spells the GUID beside each bare address a call passes for a GUID
-/// parameter ([`crate::analysis::sdk::guid_pointer`]) of its declaration, as the text does
-/// ([`spelled_guid`]).
+/// parameter ([`crate::analysis::sdk::guid_pointer`]) of its declaration,
+/// as the text does ([`spelled_guid`]).
 ///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
+/// * `analysis` - Its analysis, for the IID homes.
 /// * `decl` - The declaration of the import the call reaches, if any.
 /// * `bitness` - 32 or 64, which lays the parameters out
 ///   ([`param_positions`]).
 /// * `args` - The arguments by position.
-fn spell_guids(program: &Program, decl: Option<&'static Decl>, bitness: u32, args: &mut [CallArg]) {
+fn spell_guids(
+    program: &Program,
+    analysis: &Analysis,
+    decl: Option<&'static Decl>,
+    bitness: u32,
+    args: &mut [CallArg],
+) {
     let Some(decl) = decl else {
         return;
     };
@@ -280,7 +287,7 @@ fn spell_guids(program: &Program, decl: Option<&'static Decl>, bitness: u32, arg
         if let Some(arg) = args.get_mut(at)
             && crate::analysis::sdk::guid_pointer(param.ty)
             && arg.text.starts_with("0x")
-            && let Some(text) = arg.value.and_then(|v| spelled_guid(program, v))
+            && let Some(text) = arg.value.and_then(|v| spelled_guid(program, analysis, v))
         {
             arg.text = text;
         }
