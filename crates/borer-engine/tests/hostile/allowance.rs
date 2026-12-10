@@ -780,6 +780,25 @@ fn chained_unwind_entries_are_counted_as_they_are_read() {
     assert_eq!(p.headers.table_allowance.exceptions, 160);
 }
 
+/// Returns a PE32+ of `.text`, `.rdata` and a `.pdata` of 1,000 x64 entries.
+///
+/// `.rdata` holds `rdata`, the directory of `slot` at its start; entry `k`
+/// names the function at `0x1000 + 2k`, one byte long.
+fn beside_pdata(rdata: Vec<u8>, slot: usize) -> Vec<u8> {
+    let at = RDATA + u32::try_from(rdata.len()).expect("fits");
+    let mut pdata = vec![0u8; 12_000];
+    for k in 0..1_000 {
+        let begin = 0x1000 + 2 * u32::try_from(k).expect("fits");
+        put32(&mut pdata, 12 * k, begin);
+        put32(&mut pdata, 12 * k + 4, begin + 1);
+    }
+    let secs = [
+        Sec::sound(".text", 0x1000, text(), CODE),
+        Sec::sound(".rdata", RDATA, rdata, DATA),
+        Sec::sound(".pdata", at, pdata, DATA),
+    ];
+    pe(&secs, &[(slot, RDATA, 40), (EXCEPTION_DIR, at, 12_000)])
+}
 /// An import table past the allowance beside an exception table is called
 /// implausible against the allowance before the exception table's share,
 /// and its note names only what shrank that allowance.
@@ -798,22 +817,43 @@ fn an_implausible_import_note_names_the_limit_it_was_judged_by() {
     for at in (thunks..rdata.len()).step_by(8) {
         put64(&mut rdata, at, u64::from(rva(hint)));
     }
-    let mut pdata = vec![0u8; 12_000];
-    for k in 0..1_000 {
-        let begin = 0x1000 + 2 * u32::try_from(k).expect("fits");
-        put32(&mut pdata, 12 * k, begin);
-        put32(&mut pdata, 12 * k + 4, begin + 1);
-    }
-    let secs = [
-        Sec::sound(".text", 0x1000, text(), CODE),
-        Sec::sound(".rdata", RDATA, rdata, DATA),
-        Sec::sound(".pdata", 0x1_2000, pdata, DATA),
-    ];
-    let dirs = [(IMPORT_DIR, RDATA, 40), (EXCEPTION_DIR, 0x1_2000, 12_000)];
-    let p = load(pe(&secs, &dirs));
+    let p = load(beside_pdata(rdata, IMPORT_DIR));
     assert_eq!(p.function_ranges.len(), 1_000);
     assert_eq!(p.headers.implausible_imports, Some(3_961));
     let note = "import table implausible (3961+ descriptors and entries, past the limit of 3960, one symbol per 20 file bytes (3968), less 8 for the section rows, shared by the import, delay-load and export tables): not read";
+    let summary = p.summary();
+    assert!(summary.contains(note), "{summary}");
+    assert!(!summary.contains("for the exception table"), "{summary}");
+}
+
+/// An export table past the allowance beside an exception table is called
+/// implausible against the allowance before the exception table's share,
+/// and its note names only what shrank that allowance.
+///
+/// The note named the exception table's share among what shrank the
+/// allowance it printed, which that share had not shrunk.
+#[test]
+fn an_implausible_export_note_names_the_allowance_it_was_judged_by() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x4000];
+    put32(&mut rdata, 20, 4_000);
+    put32(&mut rdata, 28, RDATA + 0x100);
+    for k in 0..4_000 {
+        put32(&mut rdata, 0x100 + 4 * k, 0x1000);
+    }
+    let mut b = beside_pdata(rdata, EXPORT_DIR);
+    put16(&mut b, PE_AT + 22, 0x2022);
+    assert_eq!(b.len(), 30_208);
+    let p = load(b);
+    assert_eq!(p.function_ranges.len(), 1_000);
+    assert_eq!(
+        p.headers.implausible_exports,
+        Some(ExportsUnread::Symbols {
+            wanted: 4_000,
+            allowance: 1_502
+        })
+    );
+    let note = "export table implausible (4000 symbols, past the 1502 of one symbol per 20 file bytes (1510), less 8 for the section rows, shared by the import, delay-load and export tables): not read";
     let summary = p.summary();
     assert!(summary.contains(note), "{summary}");
     assert!(!summary.contains("for the exception table"), "{summary}");
