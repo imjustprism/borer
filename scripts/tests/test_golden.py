@@ -95,6 +95,26 @@ class Check(unittest.TestCase):
             self.run_check(self.corpus), (1, "compared 2 of 3 binaries (skipped msvcrt32)")
         )
 
+    def test_a_missing_pdb_beside_the_recorded_binary_exits_1_and_is_named(self) -> None:
+        (self.corpus / "notepad.pdb").unlink()
+        self.assertEqual(
+            self.run_check(self.corpus), (1, "compared 2 of 3 binaries (failed notepad)")
+        )
+
+    def test_another_pdb_beside_the_recorded_binary_exits_1_and_is_named(self) -> None:
+        (self.corpus / "notepad.pdb").write_bytes(b"another pdb")
+        self.assertEqual(
+            self.run_check(self.corpus), (1, "compared 2 of 3 binaries (failed notepad)")
+        )
+
+    def test_a_skip_and_a_pdb_failure_are_both_named(self) -> None:
+        (self.corpus / "notepad.pdb").unlink()
+        (self.corpus / "msvcrt32.dll").unlink()
+        self.assertEqual(
+            self.run_check(self.corpus),
+            (1, "compared 1 of 3 binaries (skipped msvcrt32; failed notepad)"),
+        )
+
     def test_a_missing_baseline_file_exits_1_and_names_it(self) -> None:
         self.baseline.unlink()
         self.assertEqual(

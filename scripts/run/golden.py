@@ -320,14 +320,16 @@ def corpus_files() -> list[Path]:
     return [p for t in selected([]) for p in (t.binary, t.pdb) if p]
 
 
-def tally(folder: Path, total: int, compared: int, skipped: list[str]) -> str:
+def tally(folder: Path, total: int, compared: int, skipped: list[str], refused: list[str]) -> str:
     """The last line of a `check`: how many of the `total` binaries it
     compared, and either that `folder` holds no corpus or which tags it
-    skipped."""
+    skipped and which it refused over their PDB."""
     line = f"{TALLY}{compared} of {total} binaries"
     if not folder.is_dir():
         return f"{line} (no corpus at {folder})"
-    return f"{line} (skipped {', '.join(skipped)})" if skipped else line
+    pairs = (("skipped", skipped), ("failed", refused))
+    why = [f"{word} {', '.join(tags)}" for word, tags in pairs if tags]
+    return f"{line} ({'; '.join(why)})" if why else line
 
 
 def record(exe: str, args: list[str]) -> int:
@@ -379,6 +381,7 @@ def check(exe: str, args: list[str]) -> int:
     failed = 0
     targets = selected(args)
     skipped: list[str] = []
+    refused: list[str] = []
     compared = 0
     for target in targets:
         tag, binary = target.tag, target.binary
@@ -399,6 +402,7 @@ def check(exe: str, args: list[str]) -> int:
         problem = pdb_problem(exe, target, row.pdb)
         if problem:
             failed += 1
+            refused.append(tag)
             print(problem)
             continue
         compared += 1
@@ -434,7 +438,7 @@ def check(exe: str, args: list[str]) -> int:
                 lineterm="",
             )
             print("\n".join(f"    {d}" for d in diff))
-    print(tally(corpus_dir(), len(targets), compared, skipped))
+    print(tally(corpus_dir(), len(targets), compared, skipped, refused))
     return 1 if failed else SKIPPED if skipped else 0
 
 
