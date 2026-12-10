@@ -658,6 +658,80 @@ fn an_arm64_exception_table_is_charged_to_the_tables_allowance() {
     );
 }
 
+/// Returns a PE32+ of `.text`, a `.pdata` of `entries` x64 entries and
+/// `rows` section rows each named `/4`, beside the copy of the file.
+///
+/// The rows map no file bytes, nested so that every row is open in the
+/// section index at once, and a string table names them 256 `A`s.
+///
+/// Entry `k` names the function at `0x1000 + 2k`, one byte long, whose
+/// unwind info `09 00 00 00` registers a handler. A hidden export entry
+/// over the headers a `.hdr` row maps makes the readers take the copy.
+fn pdata_beside_rows(rows: u32, entries: usize) -> Vec<u8> {
+    let mut pdata = vec![0u8; entries * 12 + 8];
+    let unwind = PDATA_AT + u32::try_from(entries * 12).expect("fits");
+    for k in 0..entries {
+        let begin = 0x1000 + 2 * u32::try_from(k).expect("fits");
+        put32(&mut pdata, k * 12, begin);
+        put32(&mut pdata, k * 12 + 4, begin + 1);
+        put32(&mut pdata, k * 12 + 8, unwind);
+    }
+    pdata[entries * 12] = 9;
+    put32(&mut pdata, entries * 12 + 4, 0x1000);
+    let stated = u32::try_from(entries * 12).expect("fits");
+    let mut secs = vec![
+        Sec::sound(".text", 0x1000, text(), CODE),
+        Sec::sound(".pdata", PDATA_AT, pdata, DATA),
+        Sec::sound(".hdr", 0x40_0000, vec![0u8; 0x200], DATA),
+    ];
+    let start = 0x0100_0000;
+    secs.extend((0..rows).map(|k| Sec {
+        name: "/4",
+        rva: start + 0x10 * k,
+        data: Vec::new(),
+        vsize: 0x10 * (2 * rows - 2 * k),
+        raw_size: Some(0),
+        chars: DATA,
+    }));
+    let dirs = [
+        (EXCEPTION_DIR, PDATA_AT, stated),
+        (EXPORT_DIR, u32::from_le_bytes(*b"K.dl"), u32::from(b'l')),
+    ];
+    let mut b = pe(&secs, &dirs);
+    put32(&mut b, PE_AT + 24 + OPTIONAL + 2 * 40 + 20, 0);
+    let at = u32::try_from(b.len()).expect("fits");
+    put32(&mut b, PE_AT + 12, at);
+    b.extend(261u32.to_le_bytes());
+    b.extend([b'A'; 256]);
+    b.push(0);
+    b
+}
+
+/// An x64 exception table of 200,000 entries beside 40,003 nested named
+/// section rows and the copy of the file loads within the heap bar, its
+/// first entries read and the cut named.
+///
+/// The rows and the copy spend most of the allowance the file grants, and
+/// the table's entries were kept whole past the rest: 32,352,617 bytes held
+/// for the 4,002,053-byte file, 8.08 per file byte.
+#[test]
+fn exception_entries_past_what_the_rows_leave_are_cut_within_the_heap_bar() {
+    let _serial = serial();
+    let b = pdata_beside_rows(40_000, 200_000);
+    assert_eq!(b.len(), 4_002_053);
+    let p = within_the_heap_bar(b);
+    assert_eq!(p.sections.len(), 40_003);
+    assert_eq!(p.function_ranges.len(), 136_223);
+    assert_eq!(p.headers.exception_handlers.len(), 136_223);
+    assert_eq!(p.headers.table_allowance.exceptions, 46_571);
+    let note = "the exception table holds 200000 entries; the first 136223 are read, the most a file of 4002053 bytes holds within the heap bar beside its section rows";
+    assert!(
+        p.headers.lenient.iter().any(|w| w == note),
+        "{:?}",
+        p.headers.lenient
+    );
+}
+
 /// An x64 exception table of one function and 1,170 chunks whose unwind
 /// info is chained, `21 00 00 00` and the function's entry, reserves one
 /// extent an entry.

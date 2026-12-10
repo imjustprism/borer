@@ -1062,8 +1062,10 @@ impl Tls {
 /// starved saying so; the TLS callbacks take what is left and
 /// [`TLS_FLOOR`] more.
 ///
-/// The exception directory is read first ([`pdata`]), and the heap its
-/// tables hold is taken from the allowance before any table reads; a table
+/// The exception directory is read first ([`pdata`]), its entries only as
+/// far as the allowance the section rows and the copy of the file leave
+/// holds them, a note naming the entries past it ([`UnwindsCut`]), and the
+/// heap its tables hold is taken from the allowance before any table reads; a table
 /// that would have fit without that share is named as starved, not
 /// implausible ([`refused`]).
 ///
@@ -1095,19 +1097,25 @@ pub(super) fn pe_symbols(
     names: &mut crate::text::Names,
     symbols: &mut Vec<Symbol>,
 ) -> PeTables {
-    let unwinds = pdata(pe, bytes, pe.image_base, sections);
     let layout = Layout::new(pe, bytes, pe.image_base, sections);
     let copied = if hidden.copy { bytes.len() } else { 0 };
     let rows = pe.sections.len().saturating_mul(ROW_HEAP);
     let first = symbols.len();
-    let whole = TableAllowance {
+    let tables_alone = TableAllowance {
         file: from_usize(bytes.len() / SYMBOL_BYTES),
         rows: from_usize(rows / ENTRY_HEAP),
         copy: from_usize(copied / ENTRY_HEAP),
+        exceptions: 0,
+    };
+    let alone = tables_alone.symbols();
+    let budget = usize::try_from(alone).map_or(usize::MAX, |n| n.saturating_mul(ENTRY_HEAP));
+    let unwinds = pdata(pe, bytes, &layout, budget);
+    let cut = unwinds.cut;
+    let whole = TableAllowance {
         exceptions: from_usize(unwinds.heap() / ENTRY_HEAP),
+        ..tables_alone
     };
     let allowance = whole.symbols();
-    let alone = whole.before_exceptions();
     let left = |symbols: &[Symbol], tables: &PeTables| {
         let spent = symbols.len().saturating_sub(first) + tables.modules.len();
         allowance.saturating_sub(from_usize(spent))
@@ -1145,6 +1153,7 @@ pub(super) fn pe_symbols(
         tables.refused_exports = read_exports(pe, bytes, &layout, names, symbols, (room, alone));
     }
     tables.libraries = libraries(bytes, &tables.modules, names);
+    tables.notes.extend(cut.map(|c| c.note(bytes.len())));
     tables.notes.extend(damage.line());
     for h in hidden.hidden().filter(|h| h.tangle == Tangle::Mapped) {
         tables.notes.push(format!(
@@ -1579,6 +1588,107 @@ pub(super) struct Unwinds {
     /// The extents that are no function start, sorted: x64 chunks whose
     /// unwind info is chained, ARM64 fragments.
     pub(super) chunks: Extents,
+    /// The entries past the heap bar that were not read; `None` when every
+    /// entry was.
+    pub(super) cut: Option<UnwindsCut>,
+}
+
+/// An exception directory read only to its first entries, the most whose
+/// tables fit the heap the section rows and the copy of the file leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UnwindsCut {
+    /// The entries the directory holds.
+    stated: usize,
+    /// The entries read: the first ones.
+    kept: usize,
+}
+
+impl UnwindsCut {
+    /// Returns the summary's note on the entries not read.
+    ///
+    /// # Arguments
+    ///
+    /// * `len` - The file's length in bytes.
+    pub(super) fn note(self, len: usize) -> String {
+        format!(
+            "the exception table holds {} entries; the first {} are read, the most a file of {len} bytes holds within the heap bar beside its section rows",
+            self.stated, self.kept
+        )
+    }
+}
+
+/// What one exception entry adds to the tables, decided once from the
+/// entry alone ([`x64_kind`], [`arm64_kind`]), so that the count that
+/// reserves the tables and the read that fills them agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A function start that registers no handler.
+    Function,
+    /// A function start whose unwind info names a handler.
+    Handler,
+    /// An extent that is no function start.
+    Chunk,
+}
+
+impl Kind {
+    /// Returns the heap bytes the tables reserve for an entry of the kind.
+    fn heap(self) -> usize {
+        match self {
+            Self::Function | Self::Chunk => EXTENT_HEAP,
+            Self::Handler => EXTENT_HEAP + HANDLER_HEAP,
+        }
+    }
+}
+
+/// The entries of an exception directory read and what each table
+/// reserves for them ([`count`]).
+#[derive(Debug, Default)]
+struct Counted {
+    /// The leading entries read, those of no kind among them.
+    kept: usize,
+    /// The entries the directory holds.
+    stated: usize,
+    /// The functions the read entries may yield.
+    functions: usize,
+    /// The handlers the read entries may yield.
+    handlers: usize,
+    /// The chunks the read entries may yield.
+    chunks: usize,
+    /// The heap bytes the read entries reserve ([`Kind::heap`]).
+    heap: usize,
+}
+
+/// Returns how many leading entries fit `budget` heap bytes, and what the
+/// tables reserve for them.
+///
+/// # Arguments
+///
+/// * `kinds` - Each entry's kind in table order, `None` for one that adds
+///   nothing.
+/// * `budget` - The heap bytes the tables may hold.
+fn count(kinds: impl Iterator<Item = Option<Kind>>, budget: usize) -> Counted {
+    let mut c = Counted::default();
+    let mut full = false;
+    for kind in kinds {
+        c.stated = c.stated.saturating_add(1);
+        let heap = c.heap.saturating_add(kind.map_or(0, Kind::heap));
+        full |= heap > budget;
+        if full {
+            continue;
+        }
+        c.heap = heap;
+        c.kept = c.kept.saturating_add(1);
+        let (functions, handlers, chunks) = match kind {
+            Some(Kind::Function) => (1, 0, 0),
+            Some(Kind::Handler) => (1, 1, 0),
+            Some(Kind::Chunk) => (0, 0, 1),
+            None => (0, 0, 0),
+        };
+        c.functions = c.functions.saturating_add(functions);
+        c.handlers = c.handlers.saturating_add(handlers);
+        c.chunks = c.chunks.saturating_add(chunks);
+    }
+    c
 }
 
 impl Unwinds {
@@ -1603,53 +1713,6 @@ enum Unwound {
     Chunk((u64, u64)),
 }
 
-/// What one exception entry adds to the tables, decided once from the
-/// entry alone ([`x64_kind`], [`arm64_kind`]), so that the count that
-/// reserves the tables and the read that fills them agree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// A function start that registers no handler.
-    Function,
-    /// A function start whose unwind info names a handler.
-    Handler,
-    /// An extent that is no function start.
-    Chunk,
-}
-
-/// What each table reserves for an exception directory's entries
-/// ([`count`]).
-#[derive(Debug, Default)]
-struct Counted {
-    /// The functions the entries may yield.
-    functions: usize,
-    /// The handlers the entries may yield.
-    handlers: usize,
-    /// The chunks the entries may yield.
-    chunks: usize,
-}
-
-/// Returns what the tables reserve for the entries of `kinds`.
-///
-/// # Arguments
-///
-/// * `kinds` - Each entry's kind in table order, `None` for one that adds
-///   nothing.
-fn count(kinds: impl Iterator<Item = Option<Kind>>) -> Counted {
-    let mut c = Counted::default();
-    for kind in kinds {
-        let (functions, handlers, chunks) = match kind {
-            Some(Kind::Function) => (1, 0, 0),
-            Some(Kind::Handler) => (1, 1, 0),
-            Some(Kind::Chunk) => (0, 0, 1),
-            None => (0, 0, 0),
-        };
-        c.functions = c.functions.saturating_add(functions);
-        c.handlers = c.handlers.saturating_add(handlers);
-        c.chunks = c.chunks.saturating_add(chunks);
-    }
-    c
-}
-
 /// Returns the tables of the entries `entries` yields, each reserved for
 /// the most of its kind [`count`] counted.
 ///
@@ -1658,13 +1721,18 @@ fn count(kinds: impl Iterator<Item = Option<Kind>>) -> Counted {
 ///
 /// # Arguments
 ///
-/// * `counted` - What the entries may yield.
-/// * `entries` - The directory's entries.
+/// * `counted` - What the read entries may yield, and how many the
+///   directory holds.
+/// * `entries` - The entries read.
 fn gather(counted: &Counted, entries: impl Iterator<Item = Unwound>) -> Unwinds {
     let mut out = Unwinds {
         functions: Vec::with_capacity(counted.functions),
         handlers: Vec::with_capacity(counted.handlers),
         chunks: Vec::with_capacity(counted.chunks),
+        cut: (counted.kept < counted.stated).then_some(UnwindsCut {
+            stated: counted.stated,
+            kept: counted.kept,
+        }),
     };
     for entry in entries {
         match entry {
@@ -1697,8 +1765,9 @@ fn gather(counted: &Counted, entries: impl Iterator<Item = Unwound>) -> Unwinds 
 /// * `pe` - The parsed image; no exception directory states nothing.
 /// * `bytes` - The file as it was before [`loosen_pe`] changed it
 ///   ([`Loosened::original`]).
-/// * `base` - The image base the addresses are relative to.
-/// * `sections` - borer's sections of the image, in declaration order.
+/// * `layout` - The image's sections in `bytes`.
+/// * `budget` - The heap bytes the tables may hold: the entries past it are
+///   not read ([`count`]).
 ///
 /// # Returns
 ///
@@ -1708,8 +1777,8 @@ fn gather(counted: &Counted, entries: impl Iterator<Item = Unwound>) -> Unwinds 
 pub(super) fn arm64_pdata(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
-    base: u64,
-    sections: &[super::Section],
+    layout: &Layout<'_>,
+    budget: usize,
 ) -> Unwinds {
     use goblin::pe::exception::Arm64UnwindInfo;
     let Some(o) = pe.header.optional_header else {
@@ -1729,7 +1798,7 @@ pub(super) fn arm64_pdata(
     }) else {
         return Unwinds::default();
     };
-    let layout = Layout::new(pe, bytes, base, sections);
+    let base = layout.base;
     let entry = |rf: goblin::pe::exception::Arm64RuntimeFunction| {
         let kind = arm64_kind(rf.flag())?;
         let len = if rf.flag() == goblin::pe::exception::ARM64_PDATA_REF_TO_FULL_XDATA {
@@ -1751,8 +1820,8 @@ pub(super) fn arm64_pdata(
         })
     };
     let rows = || ex.functions_arm64().flatten();
-    let counted = count(rows().map(|rf| arm64_kind(rf.flag())));
-    gather(&counted, rows().filter_map(entry))
+    let counted = count(rows().map(|rf| arm64_kind(rf.flag())), budget);
+    gather(&counted, rows().take(counted.kept).filter_map(entry))
 }
 
 /// Returns what an ARM64 exception entry adds by its flag: a packed
@@ -1785,16 +1854,17 @@ fn arm64_kind(flag: u32) -> Option<Kind> {
 /// * `pe` - The parsed image.
 /// * `bytes` - The file as it was before [`loosen_pe`] changed it
 ///   ([`Loosened::original`]).
-/// * `base` - The image base the addresses are relative to.
-/// * `sections` - borer's sections of the image, in declaration order.
-fn pdata(pe: &goblin::pe::PE<'_>, bytes: &[u8], base: u64, sections: &[super::Section]) -> Unwinds {
+/// * `layout` - The image's sections in `bytes`.
+/// * `budget` - The heap bytes the tables may hold: the entries past it are
+///   not read ([`count`]).
+fn pdata(pe: &goblin::pe::PE<'_>, bytes: &[u8], layout: &Layout<'_>, budget: usize) -> Unwinds {
     use goblin::pe::header::{COFF_MACHINE_ARM64, COFF_MACHINE_X86_64};
     let read = match pe.header.coff_header.machine {
         COFF_MACHINE_X86_64 => x64_pdata,
         COFF_MACHINE_ARM64 => arm64_pdata,
         _ => return Unwinds::default(),
     };
-    caught(|| read(pe, bytes, base, sections)).unwrap_or_default()
+    caught(|| read(pe, bytes, layout, budget)).unwrap_or_default()
 }
 
 /// Returns what an x64 image's exception directory states: its functions,
@@ -1810,8 +1880,9 @@ fn pdata(pe: &goblin::pe::PE<'_>, bytes: &[u8], base: u64, sections: &[super::Se
 /// * `pe` - The parsed image; no exception directory states nothing.
 /// * `bytes` - The file as it was before [`loosen_pe`] changed it
 ///   ([`Loosened::original`]).
-/// * `base` - The image base the addresses are relative to.
-/// * `sections` - borer's sections of the image, in declaration order.
+/// * `layout` - The image's sections in `bytes`.
+/// * `budget` - The heap bytes the tables may hold: the entries past it are
+///   not read ([`count`]).
 ///
 /// # Returns
 ///
@@ -1821,8 +1892,8 @@ fn pdata(pe: &goblin::pe::PE<'_>, bytes: &[u8], base: u64, sections: &[super::Se
 pub(super) fn x64_pdata(
     pe: &goblin::pe::PE<'_>,
     bytes: &[u8],
-    base: u64,
-    sections: &[super::Section],
+    layout: &Layout<'_>,
+    budget: usize,
 ) -> Unwinds {
     use goblin::pe::exception::UnwindHandler::{ExceptionHandler, TerminationHandler};
     use goblin::pe::exception::UnwindInfo;
@@ -1833,7 +1904,7 @@ pub(super) fn x64_pdata(
     else {
         return Unwinds::default();
     };
-    let layout = Layout::new(pe, bytes, base, sections);
+    let base = layout.base;
     let Some(dir) = layout
         .map(table.virtual_address)
         .zip(usize::try_from(table.size).ok())
@@ -1860,7 +1931,7 @@ pub(super) fn x64_pdata(
         Some((at, x64_kind(*bytes.get(at.off)?)))
     };
     let kind = |rf| info(rf).map_or(Kind::Function, |(_, kind)| kind);
-    let counted = count(rows().map(|(rf, _)| Some(kind(rf))));
+    let counted = count(rows().map(|(rf, _)| Some(kind(rf))), budget);
     let entry = |(rf, extent): (_, (u64, u64))| {
         let at = match info(rf) {
             Some((at, Kind::Handler)) => at,
@@ -1886,7 +1957,7 @@ pub(super) fn x64_pdata(
         };
         Unwound::Function(extent, handler)
     };
-    gather(&counted, rows().map(entry))
+    gather(&counted, rows().take(counted.kept).map(entry))
 }
 
 /// Returns what an x64 exception entry adds by its unwind info's first
@@ -1942,7 +2013,7 @@ struct Mapped {
 
 /// How the Windows loader places an image's data in its file: borer's sections, one sorted
 /// index of them, and the alignment a section's raw size rounds up to.
-struct Layout<'s> {
+pub(super) struct Layout<'s> {
     /// borer's sections of the image, in declaration order.
     sections: &'s [super::Section],
     /// The rows of `sections`, built from them ([`super::Program::index_sections`]).
