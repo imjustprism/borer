@@ -85,7 +85,7 @@ impl ExportsUnread {
                 allowance: whole,
             } => format!(
                 "export table implausible ({wanted} symbols, past the {whole} of {}): not read",
-                allowance.why()
+                allowance.alone().why()
             ),
             Self::Starved { wanted, left } => format!(
                 "export table not read: its {wanted} symbols pass the {left} the tables read before it left of the {}",
@@ -119,15 +119,14 @@ impl TableAllowance {
             .saturating_sub(less.saturating_add(self.exceptions))
     }
 
-    /// Returns the symbols the tables may add before the exception table
-    /// takes its share.
+    /// Returns the allowance before the exception table takes its share:
+    /// the one a table is judged implausible against.
     #[must_use]
-    pub fn before_exceptions(self) -> u64 {
+    pub fn alone(self) -> Self {
         Self {
             exceptions: 0,
             ..self
         }
-        .symbols()
     }
 
     /// Returns how a refusal note names the allowance and what shrank it.
@@ -332,12 +331,13 @@ pub struct Headers {
     /// Linked libraries: PE import DLLs or ELF `DT_NEEDED` entries, in file order.
     pub libraries: Vec<String>,
     /// The PE import directory was not read because its descriptors and
-    /// entries reach this count, one past their limit: one symbol per 20
-    /// file bytes, shared with the export and delay-load tables, and at most
-    /// 65,536, more than any module imports. A rewritten or shifted
-    /// directory, whose every word read as an import, or a list of empty
-    /// descriptors. A count below the allowance before the exception
-    /// table's share says that share starved a table that would have fit.
+    /// entries reach this count, one past their limit: the allowance before
+    /// the exception table's share ([`TableAllowance::alone`]), shared with
+    /// the export and delay-load tables, and at most 65,536, more than any
+    /// module imports. A rewritten or shifted directory, whose every word
+    /// read as an import, or a list of empty descriptors. A count at or
+    /// below that allowance says the exception table's share starved a
+    /// table that would have fit.
     pub implausible_imports: Option<u64>,
     /// The PE export directory was not read, and why; `None` when it was
     /// read or the file has none.

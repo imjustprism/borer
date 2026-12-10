@@ -776,3 +776,42 @@ fn chained_unwind_entries_are_counted_as_they_are_read() {
     assert_eq!(chunks[1_169], (IMAGE_BASE + 0x1a24, IMAGE_BASE + 0x1a25));
     assert_eq!(p.headers.table_allowance.exceptions, 160);
 }
+
+/// An import table past the allowance beside an exception table is called
+/// implausible against the allowance before the exception table's share,
+/// and its note names only what shrank that allowance.
+///
+/// The note named the exception table's share among what shrank the limit
+/// it printed, which that share had not shrunk.
+#[test]
+fn an_implausible_import_note_names_the_limit_it_was_judged_by() {
+    let _serial = serial();
+    let mut rdata = vec![0u8; 0x1_0000];
+    let (name, hint, thunks) = (0x40, 0x50, 0x100);
+    let rva = |at: usize| RDATA + u32::try_from(at).expect("fits");
+    descriptor(&mut rdata, 0, rva(thunks), rva(name), rva(thunks));
+    rdata[name..name + 6].copy_from_slice(b"X.dll\0");
+    rdata[hint + 2] = b'B';
+    for at in (thunks..rdata.len()).step_by(8) {
+        put64(&mut rdata, at, u64::from(rva(hint)));
+    }
+    let mut pdata = vec![0u8; 12_000];
+    for k in 0..1_000 {
+        let begin = 0x1000 + 2 * u32::try_from(k).expect("fits");
+        put32(&mut pdata, 12 * k, begin);
+        put32(&mut pdata, 12 * k + 4, begin + 1);
+    }
+    let secs = [
+        Sec::sound(".text", 0x1000, text(), CODE),
+        Sec::sound(".rdata", RDATA, rdata, DATA),
+        Sec::sound(".pdata", 0x1_2000, pdata, DATA),
+    ];
+    let dirs = [(IMPORT_DIR, RDATA, 40), (EXCEPTION_DIR, 0x1_2000, 12_000)];
+    let p = load(pe(&secs, &dirs));
+    assert_eq!(p.function_ranges.len(), 1_000);
+    assert_eq!(p.headers.implausible_imports, Some(3_961));
+    let note = "import table implausible (3961+ descriptors and entries, past the limit of 3960, one symbol per 20 file bytes (3968), less 8 for the section rows, shared by the import, delay-load and export tables): not read";
+    let summary = p.summary();
+    assert!(summary.contains(note), "{summary}");
+    assert!(!summary.contains("for the exception table"), "{summary}");
+}

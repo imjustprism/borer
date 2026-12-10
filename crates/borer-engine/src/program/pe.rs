@@ -1262,17 +1262,19 @@ fn libraries(
 /// # Returns
 ///
 /// The note, saying which limit applied: [`IMPORTS_MAX`] or the
-/// allowance, whichever is less, or, for a limit below the allowance
-/// before the exception table's share, that the tables read before it
-/// starved the table ([`starved`]).
+/// allowance before the exception table's share
+/// ([`TableAllowance::alone`]), whichever is less, or, for a limit below
+/// that allowance, that the tables read before it, the exception table
+/// among them, starved the table ([`starved`]).
 pub(crate) fn refused(table: &str, reached: u64, allowance: &TableAllowance) -> String {
     let limit = reached.saturating_sub(1);
+    let alone = allowance.alone();
     let why = if limit == IMPORTS_MAX {
         "the most a table may name".to_owned()
-    } else if limit < allowance.before_exceptions() {
+    } else if limit < alone.symbols() {
         return starved(table, reached, allowance);
     } else {
-        allowance.why()
+        alone.why()
     };
     format!(
         "{table} implausible ({reached}+ descriptors and entries, past the limit of {limit}, {why}): not read"
