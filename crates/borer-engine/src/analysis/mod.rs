@@ -84,7 +84,7 @@ use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cell::{Cell, Publish};
+use cell::{Cell, Publish, Shared};
 
 use crate::isa::Isa;
 use crate::isa::x86::OpKind;
@@ -629,6 +629,16 @@ impl Default for Derived {
     }
 }
 
+/// Whether a lookup of a cell in [`Derived`] makes the cell when there is
+/// none.
+#[derive(Debug, Clone, Copy)]
+enum Find {
+    /// Only a cell already there.
+    Held,
+    /// The cell there, or a new empty one.
+    OrMade,
+}
+
 /// What a result in [`Derived`] was read under, which says how long it is
 /// kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -802,7 +812,9 @@ impl Derived {
     ///
     /// # Returns
     ///
-    /// The shared result; built afresh and not kept only when a lock was
+    /// The shared result. A result published whole is read whatever the
+    /// caller's cancel flag; with the flag raised and nothing published,
+    /// it is built afresh and not kept, and so it is when a lock was
     /// poisoned by a build that panicked.
     pub fn get_or_build<K, T>(&self, kind: &'static str, key: K, make: impl FnOnce() -> T) -> Arc<T>
     where
@@ -1013,11 +1025,13 @@ impl Derived {
     ///
     /// # Returns
     ///
-    /// The shared result, as for [`Derived::get_or_build`]; built afresh
-    /// and not kept when the caller's cancel flag is raised, and let go
-    /// again when it was raised while this call built it. A thread that
-    /// waited for a build left with nothing to share builds its own, not
-    /// kept: the cancel flag is the builder's, never the waiter's.
+    /// The shared result, as for [`Derived::get_or_build`]. When the
+    /// caller's cancel flag is raised, a result already built is still
+    /// handed out, since only a whole build is kept; one not yet built is
+    /// built afresh and not kept, and no cell is made for it. A build let
+    /// go again when the flag was raised while this call built it. A thread
+    /// that waited for a build left with nothing to share builds its own,
+    /// not kept: the cancel flag is the builder's, never the waiter's.
     fn fetch<K, T>(
         &self,
         kind: &'static str,
@@ -1031,9 +1045,13 @@ impl Derived {
         T: Send + Sync + 'static,
     {
         if crate::cancel::Cancel::raised() {
-            return Arc::new(make());
+            let Some((value, read)) = self.built(kind, scope, key) else {
+                return Arc::new(make());
+            };
+            reads::absorb(&read);
+            return value;
         }
-        let Some(cell) = self.cell(kind, scope, key) else {
+        let Some(cell) = self.cell(kind, scope, key, Find::OrMade) else {
             return Arc::new(make());
         };
         let item = matches!(scope, Scope::Item(_));
@@ -1067,11 +1085,8 @@ impl Derived {
         value
     }
 
-    /// The cell of `kind` read under `scope` for `key`, made empty when there
-    /// is none yet.
-    ///
-    /// Each lock is held only to find or insert, never while a result is
-    /// built.
+    /// The result of `kind` read under `scope` for `key` when a whole build
+    /// has published it, found without making a cell.
     ///
     /// # Arguments
     ///
@@ -1081,22 +1096,62 @@ impl Derived {
     ///
     /// # Returns
     ///
-    /// The cell, or `None` when a lock is poisoned.
-    fn cell<K, T>(&self, kind: &'static str, scope: Scope, key: K) -> Option<Arc<Cell<T>>>
+    /// The result and what its build read of the overlay; `None` when it
+    /// is not built, still being built, or a lock is poisoned.
+    fn built<K, T>(&self, kind: &'static str, scope: Scope, key: K) -> Shared<T>
     where
         K: Hash + Eq + Send + 'static,
         T: Send + Sync + 'static,
     {
+        let cell = self.cell::<K, T>(kind, scope, key, Find::Held)?;
+        cell.value.get()?.clone()
+    }
+
+    /// The cell of `kind` read under `scope` for `key`, made empty when there
+    /// is none yet and `find` says to.
+    ///
+    /// Each lock is held only to find or insert, never while a result is
+    /// built.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind's name.
+    /// * `scope` - What the result is read under.
+    /// * `key` - The key within the kind.
+    /// * `find` - Whether a missing cell is made.
+    ///
+    /// # Returns
+    ///
+    /// The cell, or `None` when a lock is poisoned or, for [`Find::Held`],
+    /// there is no cell.
+    fn cell<K, T>(
+        &self,
+        kind: &'static str,
+        scope: Scope,
+        key: K,
+        find: Find,
+    ) -> Option<Arc<Cell<T>>>
+    where
+        K: Hash + Eq + Send + 'static,
+        T: Send + Sync + 'static,
+    {
+        let id = (kind, TypeId::of::<Cells<K, T>>());
         let cells = {
             let mut kinds = self.kinds.lock().ok()?;
-            let cells = kinds
-                .entry((kind, TypeId::of::<Cells<K, T>>()))
-                .or_insert_with(|| Arc::new(Cells::<K, T>::default()));
+            let cells = match find {
+                Find::Held => kinds.get(&id)?,
+                Find::OrMade => &*kinds
+                    .entry(id)
+                    .or_insert_with(|| Arc::new(Cells::<K, T>::default())),
+            };
             Arc::clone(cells)
         };
         let cells = cells.into_any().downcast::<Cells<K, T>>().ok()?;
         let mut cells = cells.lock().ok()?;
-        Some(Arc::clone(cells.entry((scope, key)).or_default()))
+        match find {
+            Find::Held => cells.get(&(scope, key)).map(Arc::clone),
+            Find::OrMade => Some(Arc::clone(cells.entry((scope, key)).or_default())),
+        }
     }
 
     /// Lets go of the least recently asked for item results when they hold

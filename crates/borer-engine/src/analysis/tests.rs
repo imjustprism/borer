@@ -1,6 +1,8 @@
 //! Tests of the pool the sweeps over functions run on ([`striped_on`]), at
 //! thread counts the tests choose: the order of its results, and what a
 //! panic on one item costs.
+//!
+//! Also what [`Derived`] keeps for a cut request.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -80,4 +82,51 @@ fn a_build_whose_worker_panics_keeps_nothing() {
     let failed = catch_unwind(AssertUnwindSafe(|| count(123)));
     assert!(failed.is_err(), "the panic reaches the request");
     assert_eq!(*count(300), 300, "the build that panicked left a result");
+}
+
+/// A request whose flag is raised reads a result built whole before, and
+/// builds nothing: a cut sweep once built every program-wide result again
+/// for each function it had left.
+///
+/// # Panics
+///
+/// When the cut read builds, or answers other than the built result.
+#[test]
+fn a_cut_request_reads_a_built_result_without_building() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let derived = Derived::default();
+    let made = AtomicUsize::new(0);
+    let seven = || {
+        made.fetch_add(1, Ordering::SeqCst);
+        7
+    };
+    assert_eq!(*derived.get_or_build("k", (), seven), 7);
+    let builds = derived.builds();
+    let cut = crate::cancel::Cancel::new();
+    cut.raise();
+    let again = cut.within(|| derived.get_or_build("k", (), seven));
+    assert_eq!(*again, 7);
+    assert_eq!(made.load(Ordering::SeqCst), 1, "the cut read built again");
+    assert_eq!(derived.builds(), builds);
+}
+
+/// A request whose flag is raised and finds nothing built builds afresh,
+/// keeps nothing, and leaves no cell behind.
+///
+/// # Panics
+///
+/// When the cut build is kept or leaves a cell.
+#[test]
+fn a_cut_request_with_nothing_built_keeps_nothing() {
+    let derived = Derived::default();
+    let cut = crate::cancel::Cancel::new();
+    cut.raise();
+    assert_eq!(*cut.within(|| derived.get_or_build("k", (), || 7)), 7);
+    assert_eq!(derived.held("k"), 0);
+    assert_eq!(derived.builds(), 0);
+    assert_eq!(
+        *derived.get_or_build("k", (), || 8),
+        8,
+        "the cut build was kept"
+    );
 }

@@ -18,17 +18,21 @@ use borer_engine::cancel::Cancel;
 /// finished, answers the other as stopped, and keeps nothing it read after.
 ///
 /// The flag is raised by the test, not by a clock: whatever the request
-/// reads once it is up says it stopped, and the same analysis then answers
-/// every read exactly as a fresh one does.
+/// reads once it is up that nothing built before says it stopped, and the
+/// same analysis then answers every read exactly as a fresh one does. The
+/// first function calls nothing, so its decompile publishes nothing of the
+/// second's.
 #[test]
 fn a_read_past_the_deadline_says_it_stopped_and_keeps_nothing() {
     let p = fixture();
     let a = Analysis::compute(&p);
     let o = Overlay::default();
-    let entries: Vec<u64> = a.functions.iter().map(|f| f.entry).collect();
-    let [first, second, ..] = entries[..] else {
-        panic!("the fixture has two functions")
-    };
+    let leaf = a.functions.iter().find(|f| f.callees.is_empty());
+    let first = leaf
+        .expect("the fixture has a function calling nothing")
+        .entry;
+    let other = a.functions.iter().map(|f| f.entry).find(|&e| e != first);
+    let second = other.expect("the fixture has two functions");
     let flag = Cancel::new();
     let (kept, stopped) = flag.within(|| {
         let kept = decompile(&p, &a, &o, first);
@@ -54,6 +58,32 @@ fn a_read_past_the_deadline_says_it_stopped_and_keeps_nothing() {
         fields_tsv(&p, &fresh, &o, second)
     );
     assert_eq!(enum_tables(&p, &a, &o), enum_tables(&p, &fresh, &o));
+}
+
+/// A function decompiled before the deadline reads after it byte for byte
+/// as before, and the read builds nothing.
+#[test]
+fn a_read_past_the_deadline_hands_out_what_was_built_before() {
+    let p = fixture();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let entry = a
+        .functions
+        .first()
+        .expect("the fixture has a function")
+        .entry;
+    let before = decompile(&p, &a, &o, entry);
+    assert!(before.as_ref().is_some_and(|t| !t.contains("stopped")));
+    let (builds, held) = (a.derived.builds(), a.derived.held("layout_text"));
+    assert!(held > 0, "the decompile was kept");
+    let flag = Cancel::new();
+    let after = flag.within(|| {
+        flag.raise();
+        decompile(&p, &a, &o, entry)
+    });
+    assert_eq!(after, before);
+    assert_eq!(a.derived.builds(), builds);
+    assert_eq!(a.derived.held("layout_text"), held);
 }
 
 /// A result one request's deadline cut short reaches no other request.
