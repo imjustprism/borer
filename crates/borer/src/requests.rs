@@ -14,9 +14,17 @@
 //! says: every other cap is a count. The client's cancel
 //! (`notifications/cancelled`) raises the same flag, and a request it
 //! stops answers nothing: no partial text goes out as an answer.
+//!
+//! A flag only asks the work to stop, and work past its last check runs on
+//! holding its permit, so the gate says so on stderr: when the deadline
+//! passes or the client cancels while the work runs, at each doubling of
+//! the time it runs on after ([`Report`]), and when it ends. The time is
+//! counted in the timer's own sleeps, not read from a clock, and no line
+//! goes into an answer.
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use borer_engine::cancel::Cancel;
@@ -32,6 +40,169 @@ const REQUESTS_MAX: usize = 2;
 /// What a request the client cancelled answers, which rmcp drops.
 const CALLED_OFF: &str = "the client cancelled the request, so it stopped and answers nothing";
 
+/// How a request whose work runs on past its deadline or its cancel is
+/// reported.
+#[derive(Debug, Clone, Copy)]
+struct Report {
+    /// One count of the time the work runs on.
+    tick: Duration,
+    /// Ticks before the first line saying it still runs; each later line
+    /// comes at twice the ticks of the one before.
+    first: u32,
+    /// Where each line goes.
+    say: fn(&str),
+}
+
+impl Report {
+    /// One line a second, the first a minute on, to stderr.
+    const STDERR: Report = Report {
+        tick: Duration::from_secs(1),
+        first: 60,
+        say: say_on_stderr,
+    };
+
+    /// Returns `ticks` of this report in whole seconds.
+    ///
+    /// # Arguments
+    ///
+    /// * `ticks` - Ticks counted.
+    fn secs(self, ticks: u32) -> u64 {
+        self.tick.saturating_mul(ticks).as_secs()
+    }
+}
+
+/// Writes one line to stderr.
+///
+/// # Arguments
+///
+/// * `line` - The line, without its end.
+fn say_on_stderr(line: &str) {
+    eprintln!("{line}");
+}
+
+/// Why a request's work runs on after its flag was raised.
+#[derive(Debug, Clone, Copy)]
+enum Overdue {
+    /// Its deadline, this long, passed.
+    Deadline(Duration),
+    /// The client cancelled it.
+    CalledOff,
+}
+
+impl Overdue {
+    /// Returns what happened, as a line's predicate says it.
+    fn began(self) -> String {
+        match self {
+            Overdue::Deadline(after) => format!("passed its deadline of {} s", after.as_secs()),
+            Overdue::CalledOff => "was cancelled by the client".to_owned(),
+        }
+    }
+
+    /// Returns what a time the work runs on is counted from.
+    fn since(self) -> &'static str {
+        match self {
+            Overdue::Deadline(_) => "past its deadline",
+            Overdue::CalledOff => "after the client cancelled it",
+        }
+    }
+}
+
+/// What the gate knows of one request whose work may run on, shared by its
+/// timer, its watch and the request.
+#[derive(Debug)]
+struct Late {
+    /// The request as its lines name it.
+    name: String,
+    /// Why it runs on, set once by whichever raised its flag first.
+    why: OnceLock<Overdue>,
+    /// Whether it is settled that the work ran on or did not: set by the
+    /// work as it returns, or by the first [`Late::runs_on`] before it
+    /// says anything, whichever comes first.
+    settled: AtomicBool,
+    /// Ticks counted since.
+    ticks: AtomicU32,
+    /// How it is reported.
+    report: Report,
+}
+
+impl Late {
+    /// Returns a record of a request whose work has not yet run on.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The request as its lines name it, on one line.
+    /// * `report` - How it is reported.
+    fn new(name: String, report: Report) -> Self {
+        Late {
+            name,
+            why: OnceLock::new(),
+            settled: AtomicBool::new(false),
+            ticks: AtomicU32::new(0),
+            report,
+        }
+    }
+
+    /// Settles that the work returned before anything said it ran on, so
+    /// nothing will.
+    fn finished(&self) {
+        self.settled.store(true, Ordering::SeqCst);
+    }
+
+    /// Says the work runs on for `why`, then at each doubling of the time
+    /// it runs on; returns at once when the work already returned
+    /// ([`Late::finished`]) or it was said for another reason.
+    ///
+    /// The future never ends: the request aborts it when its work ends.
+    ///
+    /// # Arguments
+    ///
+    /// * `why` - Why the flag was raised.
+    #[expect(
+        clippy::infinite_loop,
+        reason = "the request aborts the ticking when its work ends"
+    )]
+    async fn runs_on(&self, why: Overdue) {
+        if self.settled.swap(true, Ordering::SeqCst) || self.why.set(why).is_err() {
+            return;
+        }
+        let Late { name, report, .. } = self;
+        (report.say)(&format!("borer: {name} {}; its work runs on", why.began()));
+        let mut next = report.first;
+        loop {
+            tokio::time::sleep(report.tick).await;
+            let ticks = self.ticks.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            if ticks >= next {
+                let secs = report.secs(ticks);
+                (report.say)(&format!(
+                    "borer: {name} still runs {secs} s {}",
+                    why.since()
+                ));
+                next = next.saturating_mul(2);
+            }
+        }
+    }
+
+    /// Says the work ended, when it ran on.
+    fn ended(&self) {
+        if let Some(why) = self.why.get() {
+            let secs = self.report.secs(self.ticks.load(Ordering::Relaxed));
+            let name = &self.name;
+            (self.report.say)(&format!("borer: {name} ended {secs} s {}", why.since()));
+        }
+    }
+}
+
+/// Returns a resource read as its stderr lines name it: the URI without its
+/// `!` options. [`Gate::run`] cuts it to one line of at most
+/// [`borer_engine::text::OUTSIDE_MAX`] characters.
+///
+/// # Arguments
+///
+/// * `uri` - The URI read.
+pub(crate) fn uri_name(uri: &str) -> &str {
+    uri.split('!').next().unwrap_or_default()
+}
+
 /// The permits requests run under, and the deadline each is given.
 #[derive(Debug, Clone)]
 pub(crate) struct Gate {
@@ -39,6 +210,8 @@ pub(crate) struct Gate {
     permits: Arc<Semaphore>,
     /// How long a request runs, `None` for no limit.
     deadline: Option<Duration>,
+    /// How a request running on past its deadline or cancel is reported.
+    report: Report,
 }
 
 impl Default for Gate {
@@ -72,6 +245,7 @@ impl Gate {
         Gate {
             permits: Arc::new(Semaphore::new(REQUESTS_MAX)),
             deadline,
+            report: Report::STDERR,
         }
     }
 
@@ -110,8 +284,14 @@ impl Gate {
     /// cancels it; a request the client cancels while it waits for its
     /// permit never runs.
     ///
+    /// When the work is still running as its flag is raised, stderr says
+    /// so, then again at each doubling of the time it runs on, and once
+    /// more when it ends ([`Report`]).
+    ///
     /// # Arguments
     ///
+    /// * `name` - The request as stderr names it, on one line: the tool's
+    ///   name, or the URI read ([`uri_name`]).
     /// * `stop` - Ends when the client cancels the request (the request
     ///   context's token, `RequestContext::ct`).
     /// * `work` - The request.
@@ -127,6 +307,7 @@ impl Gate {
     /// when the work panicked past every guard.
     pub(crate) async fn run<R: Send + 'static>(
         &self,
+        name: &str,
         stop: impl Future<Output = ()> + Send + 'static,
         work: impl FnOnce() -> R + Send + 'static,
     ) -> Result<Ran<R>, ErrorData> {
@@ -139,28 +320,42 @@ impl Gate {
             }
         };
         let cancel = Cancel::new();
+        let late = Arc::new(Late::new(borer_engine::text::one_line(name), self.report));
         let timer = self.deadline.map(|after| {
-            let cancel = cancel.clone();
+            let (cancel, late) = (cancel.clone(), Arc::clone(&late));
             tokio::spawn(async move {
                 tokio::time::sleep(after).await;
                 cancel.raise();
+                late.runs_on(Overdue::Deadline(after)).await;
             })
         });
         let called_off = Cancel::new();
         let watch = {
             let (cancel, called_off) = (cancel.clone(), called_off.clone());
+            let late = Arc::clone(&late);
             tokio::spawn(async move {
                 stop.await;
                 called_off.raise();
                 cancel.raise();
+                late.runs_on(Overdue::CalledOff).await;
             })
         };
-        let flag = cancel.clone();
-        let answer = tokio::task::spawn_blocking(move || flag.within(work)).await;
-        if let Some(timer) = timer {
-            timer.abort();
+        let (flag, done) = (cancel.clone(), Arc::clone(&late));
+        let answer = tokio::task::spawn_blocking(move || {
+            let answer = flag.within(work);
+            done.finished();
+            answer
+        })
+        .await;
+        for task in timer.into_iter().chain([watch]) {
+            task.abort();
+            if let Err(e) = task.await
+                && e.is_panic()
+            {
+                eprintln!("borer: the timer of {} faulted: {e}", late.name);
+            }
         }
-        watch.abort();
+        late.ended();
         if called_off.is_raised() {
             return Err(err_internal(CALLED_OFF));
         }
@@ -204,7 +399,7 @@ mod tests {
         };
         let gate = Gate::with_deadline(Some(Duration::from_millis(50)));
         let ran = gate
-            .run(std::future::pending(), spin())
+            .run("t", std::future::pending(), spin())
             .await
             .expect("the request answers");
         assert_eq!(ran.answer, Stop::Limit(Limit::Time));
@@ -212,7 +407,7 @@ mod tests {
         assert!(ran.cut);
         assert!(gate.note().starts_with("# stopped: time limit"));
         let quick = gate
-            .run(std::future::pending(), || 7)
+            .run("t", std::future::pending(), || 7)
             .await
             .expect("the request answers");
         assert_eq!((quick.answer, quick.cut), (7, false));
@@ -238,7 +433,7 @@ mod tests {
             let _ = cancelled.await;
         };
         let ran = tokio::spawn(async move {
-            gate.run(stop, move || {
+            gate.run("t", stop, move || {
                 let mut emu = Emulator::new(&p, usize::MAX).expect("an emulator");
                 let _ = began.send(());
                 emu.run(0x1000).stop
@@ -270,7 +465,7 @@ mod tests {
             .map(|_| {
                 let (gate, mut freed) = (gate.clone(), freed.clone());
                 tokio::spawn(async move {
-                    gate.run(std::future::pending(), move || {
+                    gate.run("t", std::future::pending(), move || {
                         tokio::runtime::Handle::current()
                             .block_on(freed.wait_for(|f| *f))
                             .map(|_| ())
@@ -285,7 +480,7 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let edit = Arc::clone(&ran);
         let refused = gate
-            .run(std::future::ready(()), move || {
+            .run("t", std::future::ready(()), move || {
                 edit.store(true, Ordering::SeqCst);
             })
             .await
@@ -343,7 +538,7 @@ mod tests {
         let gate = Gate::with_deadline(Some(Duration::ZERO));
         let reader = server.clone();
         let ran = gate
-            .run(std::future::pending(), move || {
+            .run("t", std::future::pending(), move || {
                 while !borer_engine::cancel::Cancel::raised() {
                     std::thread::yield_now();
                 }
@@ -372,6 +567,119 @@ mod tests {
         );
     }
 
+    /// The lines [`report_into`] received.
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Keeps a line of the gate's report in [`SAID`].
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line.
+    ///
+    /// # Panics
+    ///
+    /// When a writer panicked holding [`SAID`].
+    fn report_into(line: &str) {
+        SAID.lock().expect("one test writes").push(line.to_owned());
+    }
+
+    /// Returns the lines [`SAID`] holds about one request, in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The request's name; each test names its own.
+    ///
+    /// # Panics
+    ///
+    /// When a writer panicked holding [`SAID`].
+    fn said_of(name: &str) -> Vec<String> {
+        let head = format!("borer: {name} ");
+        let said = SAID.lock().expect("no writer panicked");
+        said.iter()
+            .filter(|l| l.starts_with(&head))
+            .cloned()
+            .collect()
+    }
+
+    /// Work that returned just before its timer fired is not said to run
+    /// on, nor to end late: the timer finds it settled.
+    ///
+    /// # Panics
+    ///
+    /// When a line is said, or the timer ticks on.
+    #[tokio::test]
+    async fn work_that_returned_before_its_timer_fired_is_not_said_to_run_on() {
+        let report = super::Report {
+            say: report_into,
+            ..super::Report::STDERR
+        };
+        let late = super::Late::new("borer://quick".to_owned(), report);
+        late.finished();
+        let timer = late.runs_on(super::Overdue::Deadline(Duration::ZERO));
+        let returned = tokio::time::timeout(Duration::from_secs(5), timer).await;
+        late.ended();
+        assert!(returned.is_ok(), "the timer returns at once");
+        assert_eq!(said_of("borer://quick"), Vec::<String>::new());
+    }
+
+    /// A request whose work runs on past its deadline is said to on the
+    /// gate's sink: once when the deadline passes, again as it still runs,
+    /// and once when it ends, each line naming the request.
+    ///
+    /// # Panics
+    ///
+    /// When a line is missing, out of place, or names another request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_running_past_its_deadline_is_reported_until_it_ends() {
+        let gate = Gate {
+            report: super::Report {
+                tick: Duration::from_millis(10),
+                first: 2,
+                say: report_into,
+            },
+            ..Gate::with_deadline(Some(Duration::ZERO))
+        };
+        let ran = gate
+            .run("borer://index", std::future::pending(), || {
+                while !borer_engine::cancel::Cancel::raised() {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            })
+            .await
+            .expect("the request answers");
+        assert!(ran.cut);
+        let said = said_of("borer://index");
+        let (first, rest) = said.split_first().expect("a line");
+        let (last, between) = rest.split_last().expect("two lines");
+        assert_eq!(
+            first,
+            "borer: borer://index passed its deadline of 0 s; its work runs on"
+        );
+        assert!(last.starts_with("borer: borer://index ended "), "{said:?}");
+        assert!(last.ends_with(" s past its deadline"), "{said:?}");
+        assert!(between.len() >= 2, "{said:?}");
+        for line in between {
+            assert!(
+                line.starts_with("borer: borer://index still runs "),
+                "{said:?}"
+            );
+        }
+    }
+
+    /// A read is named by its URI without its options.
+    ///
+    /// # Panics
+    ///
+    /// When an option is kept.
+    #[test]
+    fn a_read_is_named_by_its_bare_uri() {
+        assert_eq!(
+            super::uri_name("borer://grep/key!limit=5"),
+            "borer://grep/key"
+        );
+    }
+
     /// A batch whose deadline passed before it decompiled says of each text
     /// that it stopped: the workers it decompiles on carry the request's
     /// flag.
@@ -392,7 +700,7 @@ mod tests {
         let server = server_of(code);
         let gate = Gate::with_deadline(Some(Duration::ZERO));
         let ran = gate
-            .run(std::future::pending(), move || {
+            .run("t", std::future::pending(), move || {
                 while !borer_engine::cancel::Cancel::raised() {
                     std::thread::yield_now();
                 }

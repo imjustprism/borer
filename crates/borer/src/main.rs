@@ -274,7 +274,7 @@ impl ServerHandler for BorerServer {
         let server = self.clone();
         let ran = self
             .gate
-            .run(context.ct.clone().cancelled_owned(), move || {
+            .run(&named.0, context.ct.clone().cancelled_owned(), move || {
                 let before = server.overlay_before(&request.name, request.arguments.as_ref());
                 let call = ToolCallContext::new(&server, request, context);
                 let router = Self::tool_router();
@@ -448,9 +448,10 @@ impl ServerHandler for BorerServer {
     ) -> Result<ReadResourceResponse, ErrorData> {
         let server = self.clone();
         let stop = context.ct.cancelled_owned();
+        let name = requests::uri_name(&request.uri).to_owned();
         let ran = self
             .gate
-            .run(stop, move || server.read_uri(&request.uri))
+            .run(&name, stop, move || server.read_uri(&request.uri))
             .await?;
         let (uri, text) = ran.answer?;
         Ok(ReadResourceResult::new(vec![ResourceContents::text(text, uri)]).into())
