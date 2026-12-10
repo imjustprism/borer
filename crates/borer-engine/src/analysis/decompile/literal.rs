@@ -6,9 +6,10 @@ use crate::analysis::naming;
 use crate::analysis::sdk::{self, Guid};
 use crate::strings::{cstr_text_at, wide_run_start, wstr_text_at};
 
-/// Returns the GUID at `addr` when its 16 bytes are a fact of the file:
-/// they lie in one section that is readable and not writable (code
-/// counts), so no run changes them. The headers are no section.
+/// Returns the 16 bytes the file holds at `addr` as a GUID, when they lie
+/// in one section the image maps readable and not writable.
+///
+/// Code counts; the headers are no section.
 ///
 /// # Arguments
 ///
