@@ -16,6 +16,7 @@ use super::*;
 use crate::analysis::decompile::literal::spelled_guid;
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
+use crate::program::Arch;
 
 /// What a declaration states a callee hands back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,35 +117,51 @@ pub(in crate::analysis::decompile) fn import_decl(
 }
 
 /// Returns each parameter of a declaration with the argument position it
-/// starts at.
+/// starts at, up to the first whose slots the target leaves unknown.
 ///
 /// Those are the positions the text and a call site's arguments use: its
-/// index on a 64-bit target, the stack words before it on a 32-bit one,
-/// where a 64-bit integer or a `double` takes two ([`typelib::words32`]).
+/// index on a 64-bit target, the stack words before it on 32-bit x86,
+/// where a 64-bit integer or a `double` takes two ([`typelib::words32`]),
+/// and its index on ARM32 and RV32 while each parameter fits one
+/// register. A miss beats a false pairing, so no parameter from the first
+/// one of unknown slots on gets a position: a structure passed by value or
+/// a type the library does not know anywhere, a 64-bit or float value on
+/// ARM32 and RV32 (a register pair, or a register no position names), and
+/// every parameter of an unknown architecture.
 ///
 /// # Arguments
 ///
 /// * `decl` - The declaration.
-/// * `bitness` - 32 or 64.
+/// * `arch` - The calling code's architecture.
 /// * `format` - The calling binary's format.
 pub(in crate::analysis::decompile) fn param_positions(
     decl: &'static Decl,
-    bitness: u32,
+    arch: Arch,
     format: BinaryFormat,
 ) -> Vec<(usize, &'static typelib::Param)> {
+    let mut out = Vec::with_capacity(decl.params.len());
     let mut at = 0usize;
-    decl.params
-        .iter()
-        .map(|p| {
-            let here = at;
-            at += if bitness == 32 {
-                typelib::words32(typelib::pass_of(p.ty, 32, format))
-            } else {
-                1
-            };
-            (here, p)
-        })
-        .collect()
+    for p in &decl.params {
+        let slots = match arch {
+            Arch::X86 => {
+                typelib::pass_of(p.ty, 32, format).map(|pass| typelib::words32(Some(pass)))
+            }
+            Arch::X86_64 | Arch::Arm64 | Arch::RiscV64 => {
+                typelib::pass_of(p.ty, 64, format).map(|_| 1)
+            }
+            Arch::Arm | Arch::RiscV32 => match typelib::pass_of(p.ty, 32, format) {
+                Some(Pass::Pointer | Pass::Int { bits: ..=32, .. }) => Some(1),
+                Some(Pass::Int { .. } | Pass::Float(_) | Pass::Void) | None => None,
+            },
+            Arch::Unknown => None,
+        };
+        let Some(slots) = slots else {
+            break;
+        };
+        out.push((at, p));
+        at += slots;
+    }
+    out
 }
 
 /// Reads a library declaration as the arity a call passes.
@@ -364,7 +381,7 @@ impl Exec<'_, '_> {
             return;
         };
         let word = u8::try_from(self.ctx.bitness).unwrap_or(64);
-        for (at, param) in param_positions(decl, self.ctx.bitness, self.ctx.program.format) {
+        for (at, param) in param_positions(decl, self.ctx.program.arch, self.ctx.program.format) {
             let Some(arg) = args.get_mut(at) else {
                 continue;
             };

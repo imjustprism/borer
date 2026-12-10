@@ -416,6 +416,99 @@ fn an_iid_in_the_headers_is_not_named() {
     assert!(!text.contains("IID_"), "{text}");
 }
 
+/// On x86 no parameter after a structure passed by value pairs with a
+/// position.
+///
+/// `AssocCreate`'s `CLSID` passes in four stack words, which nothing in
+/// the library counts: no parameter after it pairs with a
+/// position, so the word that would be its `REFIID` by one word per
+/// parameter (the class's second word) is not spelled.
+#[test]
+fn a_structure_by_value_ends_the_pairing_on_32_bit() {
+    let code = [
+        0x6a, 0x00, // ASM: push 0
+        0x68, 0x30, 0x21, 0x40, 0x00, // ASM: push 0x402130
+        0x6a, 0x00, // ASM: push 0
+        0x6a, 0x00, // ASM: push 0
+        0x68, 0x20, 0x21, 0x40, 0x00, // ASM: push 0x402120
+        0x6a, 0x00, // ASM: push 0
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [AssocCreate]
+        0xc3, // ASM: ret
+    ];
+    let mut data = vec![0u8; 0x140];
+    data[0x120..0x130].copy_from_slice(&UNKNOWN_BYTES);
+    data[0x130..0x140].copy_from_slice(&UNKNOWN_BYTES);
+    let mut p = crate::raw::image(Arch::X86, &code, &data);
+    p.format = BinaryFormat::Pe;
+    p.symbols = vec![Symbol {
+        name: "SHELL32.dll!AssocCreate".to_owned(),
+        addr: 0x402000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x401000);
+    let a = Analysis::compute(&p);
+    let rows = calls_tsv(&p, &a, &Overlay::default(), "AssocCreate").expect("calls");
+    for out in [&text, &rows] {
+        assert!(out.contains("AssocCreate("), "{out}");
+        assert!(!out.contains("/* {"), "{out}");
+    }
+}
+
+/// On ARM32 no parameter from a 64-bit value on pairs with a position.
+///
+/// The value takes a register pair the procedure call standard aligns,
+/// which the positions do not model: `EventWriteTransfer`,
+/// whose `REGHANDLE` comes first, pairs no parameter, so the GUID address
+/// in `r3` is not spelled.
+#[test]
+fn a_64_bit_value_ends_the_pairing_on_arm32() {
+    use borer_engine::isa::a32::{Mode, Modes};
+    let halves = [
+        0xb500, // ASM: push {lr}
+        0x2005, // ASM: movs r0,#5
+        0x2100, // ASM: movs r1,#0
+        0x2200, // ASM: movs r2,#0
+        0xf241, 0x0300, // ASM: movw r3,#0x1000
+        0xf2c0, 0x0301, // ASM: movt r3,#0x1
+        0xf000, 0xf806, // ASM: bl 0x10020
+        0xbd00, // ASM: pop {pc}
+        0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00, // ASM: nop
+        0xf242, 0x0c00, // ASM: movw r12,#0x2000
+        0xf2c0, 0x0c01, // ASM: movt r12,#0x1
+        0xf8dc, 0xf000u16, // ASM: ldr.w pc,[r12]
+    ];
+    let mut bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+    bytes.resize(0x1000, 0);
+    bytes.extend_from_slice(&UNKNOWN_BYTES);
+    bytes.resize(0x2004, 0);
+    let mut p = Program::raw(
+        bytes,
+        Arch::Arm,
+        0,
+        Some(0x1_0000),
+        vec![
+            Section::mapped(".text", 0x1_0000, 0, 0x1000, false, true),
+            Section::mapped(".rdata", 0x1_1000, 0x1000, 0x1000, false, false),
+            Section::mapped(".idata", 0x1_2000, 0x2000, 4, false, false),
+        ],
+    );
+    p.format = BinaryFormat::Pe;
+    p.modes = Modes::from_marks(vec![(0x1_0000, Mode::Thumb)]);
+    p.symbols = vec![Symbol {
+        name: "ADVAPI32.dll!EventWriteTransfer".to_owned(),
+        addr: 0x1_2000,
+        kind: SymbolKind::Import,
+    }];
+    let text = decompiled(&p, 0x1_0000);
+    let a = Analysis::compute(&p);
+    let rows = calls_tsv(&p, &a, &Overlay::default(), "EventWriteTransfer").expect("calls");
+    for out in [&text, &rows] {
+        assert!(out.contains("EventWriteTransfer("), "{out}");
+        assert!(out.contains("0x11000"), "{out}");
+        assert!(!out.contains("/* {"), "{out}");
+    }
+}
+
 /// certify reads `return &IID_ID3D11Device;` as the IID's address, which
 /// the code returns: `rip`-relative on x64, an immediate on x86.
 #[test]

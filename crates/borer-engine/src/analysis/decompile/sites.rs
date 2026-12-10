@@ -170,7 +170,7 @@ pub(crate) fn call_sites(
             };
             let mut args = positioned(&c, conv, bitness, &names);
             let decl = target.and_then(|t| import_decl(analysis, &imports, program.format, t));
-            spell_guids(program, analysis, decl, bitness, &mut args);
+            spell_guids(program, analysis, decl, &mut args);
             out.push(CallSite {
                 at: e.at,
                 target,
@@ -267,23 +267,21 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
 ///
 /// # Arguments
 ///
-/// * `program` - The loaded image.
+/// * `program` - The loaded image, whose architecture lays the parameters
+///   out ([`param_positions`]).
 /// * `analysis` - Its analysis, for the IID homes.
 /// * `decl` - The declaration of the import the call reaches, if any.
-/// * `bitness` - 32 or 64, which lays the parameters out
-///   ([`param_positions`]).
 /// * `args` - The arguments by position.
 fn spell_guids(
     program: &Program,
     analysis: &Analysis,
     decl: Option<&'static Decl>,
-    bitness: u32,
     args: &mut [CallArg],
 ) {
     let Some(decl) = decl else {
         return;
     };
-    for (at, param) in param_positions(decl, bitness, program.format) {
+    for (at, param) in param_positions(decl, program.arch, program.format) {
         if let Some(arg) = args.get_mut(at)
             && crate::analysis::sdk::guid_pointer(param.ty)
             && arg.text.starts_with("0x")
