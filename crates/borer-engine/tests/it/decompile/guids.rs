@@ -306,6 +306,7 @@ fn an_sdk_guid_pointer_is_a_guid_parameter() {
 /// # Arguments
 ///
 /// * `class` - The address passed as the class.
+#[expect(clippy::expect_used, reason = "a test helper: no rows fails the test")]
 fn created(class: u64) -> (Program, String, String) {
     let mut code = vec![
         0x48, 0x83, 0xec, 0x38, // ASM: sub rsp,0x38
@@ -320,17 +321,14 @@ fn created(class: u64) -> (Program, String, String) {
     let p = pe64(&code, "ole32.dll!CoCreateInstance");
     let text = decompiled(&p, 0x1_4000_1000);
     let a = Analysis::compute(&p);
-    let rows = calls_tsv(&p, &a, &Overlay::default(), "CoCreateInstance").unwrap_or_else(|e| e);
+    let rows = calls_tsv(&p, &a, &Overlay::default(), "CoCreateInstance").expect("calls");
     (p, text, rows)
 }
 
-/// Only a GUID in a readable section no run writes is spelled.
-///
-/// The same bytes in writable data or in a section no one may read stay a bare
-/// address, in the text and in the calls rows, while code, which no run
-/// writes either, spells them.
+/// A GUID in writable data or in a section no one may read stays a bare
+/// address, in the text and in the calls rows.
 #[test]
-fn a_guid_outside_read_only_data_is_not_spelled() {
+fn a_guid_in_writable_or_unreadable_memory_is_not_spelled() {
     for class in [IN_DATA, UNREADABLE] {
         let (_, text, rows) = created(class);
         for out in [&text, &rows] {
@@ -338,6 +336,12 @@ fn a_guid_outside_read_only_data_is_not_spelled() {
             assert!(!out.contains("/* {12345678"), "{class:#x}: {out}");
         }
     }
+}
+
+/// A GUID in code, which the image maps readable and not writable, is
+/// spelled, in the text and in the calls rows.
+#[test]
+fn a_guid_in_code_is_spelled() {
     let (_, text, rows) = created(IN_CODE);
     for out in [&text, &rows] {
         assert!(
