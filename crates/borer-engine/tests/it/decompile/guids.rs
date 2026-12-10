@@ -531,9 +531,10 @@ fn a_64_bit_value_takes_a_register_pair_on_arm32() {
     let text = decompiled(&p, 0x1_0000);
     let a = Analysis::compute(&p);
     let rows = calls_tsv(&p, &a, &Overlay::default(), "EventWriteTransfer").expect("calls");
-    assert!(text.contains("EventWriteTransfer(5, "), "{text}");
     assert!(
-        text.contains(", 0x11000 /* {12345678-9ABC-DEF0-1122-334455667788} */)"),
+        text.contains(
+            "EventWriteTransfer(5, NULL, NULL, 0x11000 /* {12345678-9ABC-DEF0-1122-334455667788} */)"
+        ),
         "{text}"
     );
     assert!(
