@@ -858,3 +858,40 @@ fn an_implausible_export_note_names_the_allowance_it_was_judged_by() {
     assert!(summary.contains(note), "{summary}");
     assert!(!summary.contains("for the exception table"), "{summary}");
 }
+
+/// An x64 entry whose unwind info is chained, `21 00 00 00`, but whose
+/// chained entry runs past the end of the file is a chunk, as its flag
+/// says and as Windows reads it, not a function start.
+///
+/// The unwind info was parsed whole to tell a chunk, and a parse cut short
+/// by the end of the file left the entry a function.
+#[test]
+fn a_chained_unwind_entry_past_the_file_is_a_chunk() {
+    let _serial = serial();
+    let mut xdata = vec![0u8; 0x200];
+    xdata[0] = 1;
+    xdata[0x1fc] = 0x21;
+    let mut pdata = vec![0u8; 24];
+    put32(&mut pdata, 0, 0x1000);
+    put32(&mut pdata, 4, 0x1006);
+    put32(&mut pdata, 8, 0x3000);
+    put32(&mut pdata, 12, 0x1100);
+    put32(&mut pdata, 16, 0x1101);
+    put32(&mut pdata, 20, 0x31fc);
+    let secs = [
+        Sec::sound(".text", 0x1000, text(), CODE),
+        Sec::sound(".pdata", 0x2000, pdata, DATA),
+        Sec::sound(".xdata", 0x3000, xdata, DATA),
+    ];
+    let b = pe(&secs, &[(EXCEPTION_DIR, 0x2000, 24)]);
+    assert_eq!(b.len(), 0xa00);
+    let p = load(b);
+    assert_eq!(
+        p.function_ranges,
+        [(IMAGE_BASE + 0x1000, IMAGE_BASE + 0x1006)]
+    );
+    assert_eq!(
+        p.headers.chained_chunks,
+        [(IMAGE_BASE + 0x1100, IMAGE_BASE + 0x1101)]
+    );
+}
