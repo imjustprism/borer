@@ -52,8 +52,9 @@ class Check(unittest.TestCase):
         golden.write_baseline(self.baseline, rows)
         self.texts = {tag: list(records) for tag, records in TEXTS.items()}
 
-    def run_check(self, corpus: Path) -> tuple[int, str]:
-        """Runs `check` over `corpus` and returns its exit status and last line."""
+    def run_check(self, corpus: Path, *args: str) -> tuple[int, str]:
+        """Runs `check` over `corpus` with `args` and returns its exit status
+        and last line."""
         out = io.StringIO()
         with (
             mock.patch.dict(os.environ, {"BORER_GOLDEN_CORPUS": str(corpus)}),
@@ -61,7 +62,7 @@ class Check(unittest.TestCase):
             mock.patch.object(golden, "unapplied", lambda _exe, _t: None),
             contextlib.redirect_stdout(out),
         ):
-            code = golden.check("borer", ["--baseline", str(self.baseline), "--quiet"])
+            code = golden.check("borer", ["--baseline", str(self.baseline), "--quiet", *args])
         return code, out.getvalue().splitlines()[-1]
 
     def test_the_skip_status_is_three(self) -> None:
@@ -92,6 +93,20 @@ class Check(unittest.TestCase):
         self.texts["notepad"] = []
         self.assertEqual(
             self.run_check(self.corpus), (1, "compared 2 of 3 binaries (skipped msvcrt32)")
+        )
+
+    def test_an_unknown_only_tag_is_refused_with_the_known_tags(self) -> None:
+        args = ["--baseline", str(self.baseline), "--only", "notpad,sqlite3"]
+        with self.assertRaises(SystemExit) as refused:
+            golden.check("borer", args)
+        self.assertEqual(
+            refused.exception.code,
+            "--only notpad: no corpus binary has that tag; the tags are notepad, msvcrt32, sqlite3",
+        )
+
+    def test_a_known_only_tag_checks_that_binary(self) -> None:
+        self.assertEqual(
+            self.run_check(self.corpus, "--only", "sqlite3"), (0, "compared 1 of 1 binaries")
         )
 
     def test_the_corpus_files_are_every_binary_and_pdb(self) -> None:

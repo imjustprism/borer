@@ -292,9 +292,16 @@ def option(args: list[str], name: str) -> str | None:
 
 
 def selected(args: list[str]) -> list[Target]:
-    """The corpus binaries to run, filtered by --only."""
+    """The corpus binaries to run, filtered by --only; a tag `CORPUS` does not
+    name is refused with the known tags."""
     only = option(args, "--only")
     keep = set(only.split(",")) if only else None
+    tags = [t for t, _, _ in CORPUS]
+    if unknown := sorted((keep or set()) - set(tags)):
+        raise SystemExit(
+            f"--only {','.join(unknown)}: no corpus binary has that tag; "
+            f"the tags are {', '.join(tags)}"
+        )
     folder = corpus_dir()
     return [
         Target(t, folder / f, folder / p if p else None)
