@@ -13,7 +13,8 @@
 //! [`declared_at`], which the lifter's result, argument naming and GUID
 //! spelling, the call sites read back from a text (`sites`) and the
 //! unit's `extern` line ask, and
-//! [`prototype_at`], which the x86 and ARM32 lifters and the
+//! [`prototype_at`], which the lifters of every target (x86, ARM32,
+//! ARM64, RISC-V), the signature discovery (`params`) and the
 //! `borer://calls` rows ask for the arity, who pops and a variable list.
 //! A pack row that states no convention keeps the library's pops, and one
 //! no library knows leaves who pops to the code after each call.

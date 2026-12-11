@@ -13,12 +13,15 @@
 //! ([`Proto::parse`]) and applies to the import whose symbol is
 //! `<module>!<name>`, the module in any case and the name exactly. The
 //! decompiler reads it as it reads a prototype stated at the import, and
-//! says there which of its readers do ([`crate::analysis::decompile`]).
+//! says there which of its readers do (the lifter's `stated` module).
 //!
 //! Precedence, strongest first: a prototype the project states
-//! (`set_type`) at the import's thunk or slot; a pack's row for the
-//! import; the built-in tables (a mangled name's own prototype, the SDK
-//! arity table, the type library). A row replaces the library's row
+//! (`set_type`) at the import's slot, else at its thunks when they agree;
+//! a pack's row for the import; the built-in tables (a mangled name's own
+//! prototype, the SDK arity table, the type library). Thunks whose
+//! prototypes differ state nothing, and suppress the pack's row too: the
+//! project said something of the import, only not one thing. A row
+//! replaces the library's row
 //! whole, its constant groups and GUID typing with it. Of two rows for
 //! one import the first in pack load order stands and the later one is
 //! refused, naming both lines.
