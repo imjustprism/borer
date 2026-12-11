@@ -359,11 +359,7 @@ impl BorerServer {
     pub(crate) fn packs_text(&self) -> Result<String, ErrorData> {
         self.with_analysis(Feature::Discover, |p, a, _| {
             let mut out = borer::packs::listing(p, &self.packs, borer::packs::auto_enabled());
-            out.push_str(&borer_engine::analysis::sigs::pack_names_tsv(&a.pack_names));
-            out.push_str(&borer_engine::analysis::libnames::library_names_tsv(
-                &a.library_names,
-            ));
-            out.push_str(&borer_engine::script::pack_scripts_tsv(&a.pack_scripts));
+            out.push_str(&borer::packs::found(p, a));
             Ok(out)
         })
     }

@@ -4,11 +4,11 @@
 use std::fmt::Write as _;
 
 use anyhow::{Context as _, bail};
-use borer_engine::analysis::{Analysis, libnames, sigs};
+use borer_engine::analysis::Analysis;
 use borer_engine::pack::{Pack, Packs};
 use borer_engine::program::{Feature, Program};
 use borer_engine::text::short_path;
-use borer_engine::{libsets, libsig, script};
+use borer_engine::{libsets, libsig};
 
 use super::args::{arg, path_arg};
 
@@ -239,11 +239,13 @@ pub(super) fn packs_report(program: &Program, named: &Packs, auto: bool) -> Stri
     let names = !loaded.list("names", "fn").is_empty()
         || !loaded.list("names", "lib").is_empty()
         || !libsets::for_program(program).is_empty();
-    if (scripts || names) && program.arch.supports(Feature::Discover) {
+    let imports = loaded
+        .packs
+        .iter()
+        .any(|p| p.entries.iter().any(|e| e.section == "imports"));
+    if (scripts || names || imports) && program.arch.supports(Feature::Discover) {
         let a = Analysis::compute_with(program, loaded);
-        out.push_str(&sigs::pack_names_tsv(&a.pack_names));
-        out.push_str(&libnames::library_names_tsv(&a.library_names));
-        out.push_str(&script::pack_scripts_tsv(&a.pack_scripts));
+        out.push_str(&borer::packs::found(program, &a));
     }
     out
 }

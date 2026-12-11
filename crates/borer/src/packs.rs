@@ -43,6 +43,28 @@ pub fn for_program(program: &Program, named: &Packs, auto: bool) -> (Arc<Packs>,
     (Arc::new(packs), notes)
 }
 
+/// What the packs an analysis ran with found in a program: the functions
+/// their `[names]` lines named, what their `[imports]` lines state, the
+/// library functions linked and what each script ran to.
+///
+/// # Arguments
+///
+/// * `program` - The program.
+/// * `a` - Its analysis, with the packs it ran with.
+#[must_use]
+pub fn found(program: &Program, a: &borer_engine::analysis::Analysis) -> String {
+    use borer_engine::analysis::{libnames, packimports, sigs};
+    let mut out = sigs::pack_names_tsv(&a.pack_names);
+    out.push_str(&packimports::pack_imports_tsv(
+        &a.pack_imports,
+        program,
+        &a.packs,
+    ));
+    out.push_str(&libnames::library_names_tsv(&a.library_names));
+    out.push_str(&borer_engine::script::pack_scripts_tsv(&a.pack_scripts));
+    out
+}
+
 /// The packs borer knows of and how each fits a program, as a table: the
 /// ones the user named, then every pack in the pack directories.
 ///

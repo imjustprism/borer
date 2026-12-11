@@ -89,6 +89,7 @@ mod noise;
 mod objc;
 mod offers;
 mod opcodes;
+mod packs;
 mod param_types;
 mod progress;
 mod project;

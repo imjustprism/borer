@@ -220,6 +220,14 @@ pub const KEYS: &[Key] = &[
         meaning: "a script file, relative to the pack's own file, that runs after the analysis; the names it proposes go on functions borer left unnamed or named by vtable slot",
     },
     Key {
+        section: "imports",
+        key: "proto",
+        list: true,
+        extends: false,
+        defaults: &[],
+        meaning: "`<module>!<name> <C prototype>`: what the import takes and returns, read as `set_type` reads a prototype; the module matches in any case; it replaces the built-in library's row for the import, and changes who pops only when it states a convention (`WINAPI`, `__cdecl`); a prototype stated in the project wins over it; the first row for an import stands",
+    },
+    Key {
         section: "match",
         key: "string",
         list: true,

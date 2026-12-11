@@ -241,7 +241,7 @@ pub(crate) fn prototype_at(
                     .map(|d| library_prototype(d, bitness, format))
             })
     });
-    match raw.and(stated_import(analysis, overlay, reached)) {
+    match raw.and_then(|r| stated_import(analysis, overlay, r, reached)) {
         Some(p) => stated_prototype(p, &overlay.types, bitness, format, base),
         None => base,
     }

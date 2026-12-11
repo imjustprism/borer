@@ -185,9 +185,11 @@ impl<'a> Declared<'a> {
     }
 }
 
-/// Returns what declares the import a call reaches: a prototype the
-/// project states at the thunk or slot reached ([`stated_import`]), else
-/// the type library's row for the import's name.
+/// Returns what declares the import a call reaches.
+///
+/// That is a prototype the project states at the thunk or slot reached,
+/// else a pack's row for the import ([`stated_import`]), else the type
+/// library's row for the import's name.
 ///
 /// # Arguments
 ///
@@ -212,13 +214,14 @@ pub(crate) fn declared_at<'a>(
     reached: u64,
 ) -> Option<Declared<'a>> {
     let raw = import_raw(analysis, names, reached)?;
-    match stated_import(analysis, overlay, reached) {
+    match stated_import(analysis, overlay, raw, reached) {
         Some(p) => Some(Declared::Stated(p)),
         None => typelib::declared(crate::analysis::bare_name(raw), format).map(Declared::Library),
     }
 }
 
-/// Returns the prototype the project states at an import's thunk or slot.
+/// Returns the prototype stated for an import: the project's at its
+/// thunk or slot, else a pack's row for it.
 ///
 /// A prototype at the entry of a function of the program's own is that
 /// function's, not an import's, so only a slot (in no function) or a thunk
@@ -226,12 +229,15 @@ pub(crate) fn declared_at<'a>(
 ///
 /// # Arguments
 ///
-/// * `analysis` - The analysis, for the function at `reached`.
+/// * `analysis` - The analysis, for the function at `reached` and the
+///   packs' rows.
 /// * `overlay` - The overlay holding the prototypes.
+/// * `raw` - The import's symbol name ([`import_raw`]).
 /// * `reached` - The thunk's entry or the slot.
 pub(in crate::analysis::decompile) fn stated_import<'a>(
-    analysis: &crate::analysis::Analysis,
+    analysis: &'a crate::analysis::Analysis,
     overlay: &'a crate::analysis::Overlay,
+    raw: &str,
     reached: u64,
 ) -> Option<&'a Proto> {
     analysis
@@ -239,6 +245,7 @@ pub(in crate::analysis::decompile) fn stated_import<'a>(
         .is_none_or(|f| f.thunk.is_some())
         .then(|| overlay.prototypes.get(&reached))
         .flatten()
+        .or_else(|| analysis.pack_imports.proto(raw))
 }
 
 /// Returns what declares the import a call in the function being lifted

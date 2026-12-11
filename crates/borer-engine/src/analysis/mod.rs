@@ -46,6 +46,7 @@ mod naming;
 pub mod objc;
 pub mod opcodes;
 mod owner;
+pub mod packimports;
 pub mod ports;
 pub mod project;
 pub mod protocol;
@@ -1334,6 +1335,9 @@ pub struct Analysis {
     /// What the packs' `[names]` lines found: the functions they named, and
     /// the names whose signature matched no entry or several.
     pub pack_names: sigs::PackNames,
+    /// What the packs' `[imports]` lines state for the program's imports,
+    /// and the lines refused ([`packimports`]).
+    pub pack_imports: packimports::PackImports,
     /// What the packs' `[names]` `lib` lines found: the library functions
     /// the program links, by name.
     pub library_names: libnames::LibraryNames,
@@ -1470,6 +1474,7 @@ pub(crate) const COMPUTE_PHASES: &[&str] = &[
     "analysis crypto",
     "analysis refs_by_function",
     "analysis sigs",
+    "analysis pack imports",
     "analysis libnames",
     "analysis recognize",
     "analysis scripts",
@@ -1582,6 +1587,8 @@ impl Analysis {
         sigs::apply_pack_names(&mut analysis, &mut pack_names);
         analysis.pack_names = pack_names;
         ended("analysis sigs")?;
+        analysis.pack_imports = packimports::PackImports::fit(program, &analysis.packs);
+        ended("analysis pack imports")?;
         let mut library_names = libnames::find_library_names(program, &analysis);
         libnames::apply_library_names(&mut analysis, &mut library_names);
         analysis.library_names = library_names;
@@ -2355,9 +2362,9 @@ pub(crate) fn is_code_va(program: &Program, va: u64) -> bool {
         })
 }
 
-/// Strips the `dll!` prefix from an import name.
+/// Splits an import name into its module and the name in it, `DLL!name`.
 ///
-/// The prefix ends at the first `!`, and only when what precedes it is a
+/// The module ends at the first `!`, and only when what precedes it is a
 /// module name: a demangled `QString::operator!=` carries a `!` of its
 /// own, and splitting at the last one left `=`.
 ///
@@ -2367,18 +2374,25 @@ pub(crate) fn is_code_va(program: &Program, va: u64) -> bool {
 ///
 /// # Returns
 ///
+/// The module and the rest, or `None` when the name has no module prefix.
+#[must_use]
+pub fn split_module(name: &str) -> Option<(&str, &str)> {
+    name.split_once('!').filter(|(module, _)| {
+        !module.is_empty() && !module.contains("::") && !module.contains(['(', ' ', '<'])
+    })
+}
+
+/// Strips the `dll!` prefix from an import name ([`split_module`]).
+///
+/// # Arguments
+///
+/// * `name` - A symbol name, possibly `DLL!name`.
+///
+/// # Returns
+///
 /// The part after the module prefix, or the whole name when there is none.
 pub fn bare_name(name: &str) -> &str {
-    match name.split_once('!') {
-        Some((module, rest))
-            if !module.is_empty()
-                && !module.contains("::")
-                && !module.contains(['(', ' ', '<']) =>
-        {
-            rest
-        }
-        _ => name,
-    }
+    split_module(name).map_or(name, |(_, rest)| rest)
 }
 
 impl Analysis {
