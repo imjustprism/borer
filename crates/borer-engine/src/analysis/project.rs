@@ -1069,6 +1069,28 @@ impl Project {
     }
 }
 
+/// Most left-out annotations a load names before counting the rest.
+const LEFT_OUT_SHOWN: usize = 8;
+
+/// Returns the one line that says what a load left out, `skipped 12
+/// (showing 8 of 12): prototype at 0x401000 (...), ...`: the first
+/// [`LEFT_OUT_SHOWN`] named, all counted.
+///
+/// # Arguments
+///
+/// * `total` - How many annotations were left out.
+/// * `left_out` - The first of them, one entry each, in order; any past
+///   [`LEFT_OUT_SHOWN`] are not named.
+#[must_use]
+pub fn skipped_line(total: usize, left_out: &[String]) -> String {
+    let shown = left_out.len().min(LEFT_OUT_SHOWN);
+    let named: Vec<&str> = left_out.iter().take(shown).map(String::as_str).collect();
+    format!(
+        "skipped {total} (showing {shown} of {total}): {}",
+        named.join(", ")
+    )
+}
+
 /// What [`admit`] made of a project file: the plan that puts its
 /// annotations in place of the overlay's, and the answer that says it.
 ///
@@ -1155,8 +1177,6 @@ pub fn admit(
     file: &Project,
     force: bool,
 ) -> anyhow::Result<Admitted> {
-    /// Most left-out annotations the answer names before counting the rest.
-    const LEFT_OUT_SHOWN: usize = 8;
     let identity = file.identify(program);
     let foreign = matches!(identity, Identity::Other | Identity::OtherPath);
     let saved_for = short_path(&file.program);
@@ -1200,12 +1220,7 @@ pub fn admit(
         loaded.applied.len()
     );
     if skipped > 0 {
-        let shown = left_out.len().min(LEFT_OUT_SHOWN);
-        let _ = writeln!(
-            said,
-            "# skipped {skipped} (showing {shown} of {skipped}): {}",
-            left_out[..shown].join(", ")
-        );
+        let _ = writeln!(said, "# {}", skipped_line(skipped, &left_out));
     }
     said.push_str(&skipped_classes(&unsettled, gone));
     if foreign {
@@ -1365,8 +1380,23 @@ pub fn skipped_classes(unsettled: &super::stated::Unsettled, gone: (usize, usize
 mod tests {
     use std::io::Write as _;
 
-    use super::{BoundedJson, PROJECT_MAX, Project};
+    use super::{BoundedJson, PROJECT_MAX, Project, skipped_line};
     use crate::cancel::Cancel;
+
+    /// Ten prototypes left out of a load are said in one line, the first
+    /// eight named and all ten counted.
+    #[test]
+    fn a_load_says_what_it_left_out_in_one_line() {
+        let left_out: Vec<String> = (0..10).map(|i| format!("prototype at {i:#x}")).collect();
+        assert_eq!(
+            skipped_line(left_out.len(), &left_out),
+            "skipped 10 (showing 8 of 10): prototype at 0x0, prototype at 0x1, prototype at 0x2, prototype at 0x3, prototype at 0x4, prototype at 0x5, prototype at 0x6, prototype at 0x7"
+        );
+        assert_eq!(
+            skipped_line(1, &left_out[..1]),
+            "skipped 1 (showing 1 of 1): prototype at 0x0"
+        );
+    }
 
     /// [`BoundedJson`] aborts past `cap` when asked, never allocates past
     /// `cap`, and counts the full stream length on reuse.

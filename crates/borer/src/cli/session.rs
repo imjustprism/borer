@@ -147,8 +147,11 @@ fn overlay_at_width(
     program: &Program,
 ) -> anyhow::Result<Overlay> {
     let (overlay, skipped) = pf.to_overlay().map_err(anyhow::Error::msg)?;
-    for note in skipped {
-        eprintln!("borer: skipped {note}");
+    if !skipped.is_empty() {
+        eprintln!(
+            "borer: {}",
+            borer_engine::analysis::project::skipped_line(skipped.len(), &skipped)
+        );
     }
     let word: u64 = if program.is_64 { 8 } else { 4 };
     borer_engine::analysis::utypes::laid_at(&overlay.types, word).map_err(|e| {
