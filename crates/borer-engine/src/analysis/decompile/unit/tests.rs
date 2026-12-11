@@ -1,9 +1,9 @@
 //! Tests of the translation-unit closure.
 
 use super::{
-    Caller, Index, Item, call_arities, code_of, declarable, declare_globals, implementation_named,
-    library_items, own_prototype, param, parse_proto, plain_type, platform_declarations,
-    undeclared_words, words,
+    ALIASES_MAX, Caller, Declared, Index, Item, call_arities, code_of, declarable, declare_globals,
+    implementation_named, library_items, own_prototype, param, parse_proto, plain_type,
+    platform_declarations, undeclared_words, words,
 };
 
 /// A parameter whose last character outside a name is wider than a byte
@@ -196,7 +196,7 @@ fn the_library_s_data_and_types_are_declared() {
         &BTreeMap::new(),
         &ix,
         "f",
-        &BTreeMap::new(),
+        &mut BTreeMap::new(),
     );
     cir::print_items(&items, &mut out);
     assert_eq!(
@@ -210,7 +210,7 @@ fn the_library_s_data_and_types_are_declared() {
             &BTreeMap::new(),
             &ix,
             "f",
-            &BTreeMap::new()
+            &mut BTreeMap::new()
         )
         .is_empty()
     );
@@ -236,7 +236,7 @@ fn the_library_s_constants_are_defined() {
         &BTreeMap::new(),
         &Index::default(),
         "f",
-        &BTreeMap::new(),
+        &mut BTreeMap::new(),
     );
     cir::print_items(&items, &mut out);
     assert_eq!(
@@ -280,7 +280,7 @@ fn the_debug_typedefs_a_text_spells_are_defined() {
         &typedefs,
         &Index::default(),
         "f",
-        &BTreeMap::new(),
+        &mut BTreeMap::new(),
     );
     cir::print_items(&items, &mut out);
     assert_eq!(
@@ -307,7 +307,7 @@ fn the_thread_block_is_declared_on_linux() {
         &BTreeMap::new(),
         &Index::default(),
         "f",
-        &BTreeMap::new(),
+        &mut BTreeMap::new(),
     );
     cir::print_items(&items, &mut out);
     assert_eq!(out, "#define fs (*(uint64_t __seg_fs *)0)\n");
@@ -318,7 +318,7 @@ fn the_thread_block_is_declared_on_linux() {
             &BTreeMap::new(),
             &Index::default(),
             "f",
-            &BTreeMap::new()
+            &mut BTreeMap::new()
         )
         .is_empty()
     );
@@ -469,4 +469,140 @@ fn a_warning_claims_only_what_the_text_shows() {
             "{discarded}"
         );
     }
+}
+
+/// Returns the items [`library_items`] gives `text`, printed, and the
+/// names of the stated declarations it keeps.
+///
+/// # Arguments
+///
+/// * `text` - The decompilation, of a function named `f`.
+/// * `stated` - Each declaration's name and the type words its stated
+///   prototype spells.
+///
+/// # Panics
+///
+/// When a name makes no prototype.
+fn stated_items(text: &str, stated: &[(&str, Vec<String>)]) -> (String, Vec<String>) {
+    let mut decls: BTreeMap<String, Declared> = stated
+        .iter()
+        .map(|(name, ws)| {
+            let proto = parse_proto(&format!("int {name}(void *p)"), name).expect("reads");
+            let words = ws.clone();
+            let d = Declared {
+                proto,
+                body: None,
+                words,
+            };
+            ((*name).to_owned(), d)
+        })
+        .collect();
+    let items = library_items(
+        text,
+        BinaryFormat::Pe,
+        &BTreeMap::new(),
+        &Index::default(),
+        "f",
+        &mut decls,
+    );
+    let mut out = String::new();
+    cir::print_items(&items, &mut out);
+    (out, decls.into_keys().collect())
+}
+
+/// Returns `ws` as owned words.
+///
+/// # Arguments
+///
+/// * `ws` - The words.
+fn owned(ws: &[&str]) -> Vec<String> {
+    ws.iter().map(|w| (*w).to_owned()).collect()
+}
+
+/// `int Foo(Foo *p)` is not declared: `#define Foo struct Foo` would
+/// rewrite the call to `Foo` too.
+///
+/// # Panics
+///
+/// When the alias or the declaration is kept.
+#[test]
+fn a_type_named_as_its_import_is_not_aliased() {
+    let text = "// signature: void f(void)\n\nFoo(1);\n";
+    let (out, kept) = stated_items(text, &[("Foo", owned(&["Foo"]))]);
+    assert_eq!(out, "");
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// A type word that is a keyword of a later C standard, `inline *`, is
+/// not aliased and its declaration is dropped.
+///
+/// # Panics
+///
+/// When the alias or the declaration is kept.
+#[test]
+fn a_later_keyword_is_not_aliased() {
+    let text = "// signature: void f(void)\n\nFoo(1);\n";
+    let (out, kept) = stated_items(text, &[("Foo", owned(&["inline"]))]);
+    assert_eq!(out, "");
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// `register *` names C89's storage class, which a prototype's parameter
+/// may carry but no type is: not aliased, the declaration dropped.
+///
+/// # Panics
+///
+/// When the alias or the declaration is kept.
+#[test]
+fn register_is_not_aliased() {
+    let text = "// signature: void f(void)\n\nFoo(1);\n";
+    let (out, kept) = stated_items(text, &[("Foo", owned(&["register"]))]);
+    assert_eq!(out, "");
+    assert!(kept.is_empty(), "{kept:?}");
+}
+
+/// A type word the text calls as a function, the C library's `memcpy` or
+/// the import `Sleep`, is not aliased; a declaration that needs no such
+/// word is kept with its alias.
+///
+/// # Panics
+///
+/// When a refused alias or declaration is kept, or the other is lost.
+#[test]
+fn a_word_the_text_calls_is_not_aliased() {
+    let text =
+        "// signature: void f(void)\n\nmemcpy(a, b, 4);\nSleep(1);\nFoo(1);\nBar(2);\nBaz(3);\n";
+    let (out, kept) = stated_items(
+        text,
+        &[
+            ("Foo", owned(&["memcpy"])),
+            ("Bar", owned(&["Sleep"])),
+            ("Baz", owned(&["QUX"])),
+        ],
+    );
+    assert_eq!(out, "#define QUX struct QUX\n");
+    assert_eq!(kept, ["Baz"]);
+}
+
+/// [`ALIASES_MAX`] counts the aliases the unit writes, not every type word
+/// it reads, and a declaration whose alias the cap cuts is dropped.
+///
+/// The text spells three types no alias defines; `Foo` needs exactly the
+/// cap's aliases, and `Bar` one more, which sorts after them.
+///
+/// # Panics
+///
+/// When the cap counts words it writes nothing for, or a cut
+/// declaration is kept.
+#[test]
+fn the_alias_cap_counts_written_aliases() {
+    let text = "// signature: void f(int a1, char *a2)\nuint32_t x;\n\nFoo(1);\nBar(2);\n";
+    let many: Vec<String> = (0..ALIASES_MAX).map(|i| format!("T{i:02}")).collect();
+    let (out, kept) = stated_items(text, &[("Foo", many.clone()), ("Bar", owned(&["Z"]))]);
+    let expected: String = many
+        .iter()
+        .map(|w| format!("#define {w} struct {w}\n"))
+        .collect();
+    assert_eq!(out, expected);
+    assert_eq!(kept, ["Foo"]);
 }

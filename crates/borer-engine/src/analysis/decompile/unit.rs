@@ -328,6 +328,14 @@ pub(super) fn close(
     let calls = identifier_arities(text, |w| decls.contains_key(w));
     decls.retain(|name, d| called_as_declared(text, &calls, name, &d.proto));
     retype_callees(&mut decls, text, (program, analysis, overlay, entry));
+    let mut items = library_items(
+        text,
+        program.format,
+        &program.debug_typedefs,
+        &ix,
+        &own,
+        &mut decls,
+    );
     let own_proto = text
         .lines()
         .find_map(|l| l.strip_prefix("// signature: "))
@@ -337,14 +345,6 @@ pub(super) fn close(
             .iter()
             .all(|e| decls.contains_key(e) || (*e == own && own_proto.is_some()))
     });
-    let mut items = library_items(
-        text,
-        program.format,
-        &program.debug_typedefs,
-        &ix,
-        &own,
-        &decls,
-    );
     if tables.iter().any(|t| t.entries.contains(&own))
         && let Some(p) = &own_proto
     {
@@ -426,6 +426,14 @@ pub(super) fn close(
 /// function's prototype, so a `FILE *stream` parameter needs `FILE`. A
 /// type name is read only where a type stands ([`typed_words`]).
 ///
+/// A word a stated prototype spells is no alias when it is a keyword of
+/// some C standard (`register`, `inline`) or a name the text uses for
+/// something else (the function itself, a function or import it calls,
+/// an object it reads): the `#define` would rewrite every use. The
+/// declaration needing it is dropped from `decls`, as is one needing an
+/// alias [`ALIASES_MAX`] cuts, so no `extern` spells a type the unit
+/// leaves undefined.
+///
 /// # Arguments
 ///
 /// * `text` - The decompilation.
@@ -434,7 +442,8 @@ pub(super) fn close(
 /// * `ix` - The program's names: an object must be data or an import.
 /// * `own` - The function's own name.
 /// * `decls` - The functions the unit declares, with the type names
-///   their stated prototypes spell.
+///   their stated prototypes spell; those the unit cannot spell are
+///   removed.
 ///
 /// # Returns
 ///
@@ -446,11 +455,24 @@ fn library_items(
     typedefs: &BTreeMap<String, String>,
     ix: &Index,
     own: &str,
-    decls: &BTreeMap<String, Declared>,
+    decls: &mut BTreeMap<String, Declared>,
 ) -> Vec<Item> {
     let (types, declared) = typed_words(text);
     let declared: BTreeSet<String> = declared.into_iter().collect();
     let used = words(text);
+    let typed: BTreeSet<&str> = types.iter().map(String::as_str).collect();
+    let other: BTreeSet<&str> = used
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !typed.contains(w))
+        .collect();
+    let refused = |w: &str| {
+        cir::KEYWORDS.contains(&w)
+            || cir::LATER_KEYWORDS.contains(&w)
+            || w == own
+            || other.contains(w)
+    };
+    decls.retain(|_, d| !d.words.iter().any(|w| refused(w)));
     let objects: Vec<(&String, &'static str)> = used
         .iter()
         .filter(|w| {
@@ -465,30 +487,37 @@ fn library_items(
         .values()
         .flat_map(|d| d.words.iter().map(String::as_str))
         .collect();
-    let mut named: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut aliased: BTreeSet<String> = BTreeSet::new();
     let mut items: Vec<Item> = Vec::new();
     let mut pending: Vec<String> = types
-        .into_iter()
+        .iter()
+        .cloned()
         .chain(objects.iter().flat_map(|(_, t)| words(t)))
         .chain(stated.iter().map(|w| (*w).to_owned()))
         .collect();
     pending.reverse();
     while let Some(w) = pending.pop() {
-        if named.contains(&w) || declared.contains(&w) || named.len() >= ALIASES_MAX {
+        if declared.contains(&w) || aliased.len() >= ALIASES_MAX || !seen.insert(w.clone()) {
             continue;
         }
-        named.push(w);
-        let Some(w) = named.last() else { continue };
-        if let Some(t) = crate::analysis::typelib::type_definition(w, format) {
-            items.push(Item::Alias(CTy::parse(t), Name::of(w)));
-        } else if let Some(t) = typedefs.get(w).filter(|_| !standard_type(w)) {
+        let ty = if let Some(t) = crate::analysis::typelib::type_definition(&w, format) {
+            Some(CTy::parse(t))
+        } else if let Some(t) = typedefs.get(&w).filter(|_| !standard_type(&w)) {
             let t = if t.starts_with("enum ") { "int" } else { t };
-            items.push(Item::Alias(CTy::Named(t.to_owned()), Name::of(w)));
             pending.extend(untagged(words(t)).into_iter().rev());
-        } else if stated.contains(w.as_str()) {
-            items.push(Item::Alias(CTy::Named(format!("struct {w}")), Name::of(w)));
+            Some(CTy::Named(t.to_owned()))
+        } else {
+            stated
+                .contains(w.as_str())
+                .then(|| CTy::Named(format!("struct {w}")))
+        };
+        if let Some(ty) = ty {
+            items.push(Item::Alias(ty, Name::of(&w)));
+            aliased.insert(w);
         }
     }
+    decls.retain(|_, d| d.words.iter().all(|w| aliased.contains(w)));
     if used.iter().any(|w| w == "nullptr") {
         items.push(Item::Nullptr);
     }
