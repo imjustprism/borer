@@ -3,16 +3,19 @@
 //! is known wrong in it and what to read next.
 //!
 //! The tool, the `borer://decompile` resource and the command line answer
-//! with [`answer`]; the index stores the form
-//! [`decompile_shown_all`](super::decompile_shown_all) makes, without the
-//! repair search, and the batch counts the lines of [`answer_header`].
+//! with [`answer`]; the index stores the form [`decompile_shown_all`]
+//! makes, without the repair search, and the batch counts the lines of
+//! [`answer_header`].
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use super::replay::TextCheck;
-use super::{Kept, Origins, checked_header, decompile_named, origin, skeleton, stack, warn};
+use super::{
+    Kept, Origins, checked_header, decompile_named, decompile_witnessed, finished, name_fields,
+    origin, render_all, replay, skeleton, stack, unless_cut, warn,
+};
 use crate::analysis::{
     Analysis, NameSource, Overlay, decompiled_kept, name_of, referenced_signatures, render,
 };
@@ -185,7 +188,7 @@ fn answered(
 /// known wrong in the text ([`warnings`]), then a `// next:` line per
 /// resource the function's facts point at ([`render::next_steps`]). The
 /// index stores the answer without the signature notes
-/// ([`decompile_shown_all`](super::decompile_shown_all)).
+/// ([`decompile_shown_all`]).
 ///
 /// # Arguments
 ///
@@ -224,7 +227,7 @@ pub fn answer_header(
 /// What the lines under an answer's first line are read from: the two forms
 /// a function's header takes.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum HeaderFrom<'a> {
+enum HeaderFrom<'a> {
     /// A `decompile` answer: the memoized check and text under the names in
     /// force, and the repair search's note ([`answer_header`] takes it).
     Answer(Option<&'a str>),
@@ -253,7 +256,7 @@ pub(super) enum HeaderFrom<'a> {
 /// # Returns
 ///
 /// The lines without a final newline, or `None` when there are none.
-pub(super) fn header_lines(
+fn header_lines(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
@@ -348,6 +351,80 @@ fn signature_notes(
                 .map(|s| format!("// signatures referenced: {s}")),
         )
         .collect()
+}
+
+/// Returns each function's index form: the text
+/// [`decompile_named_all`](super::decompile_named_all) renders, with its
+/// check, warning and next lines under its first line, made without the
+/// repair search.
+///
+/// Each worker replays a function once, from the decompilation it just
+/// made, and renders the lines from that check and the text made from the
+/// same decompilation: no check is rebuilt from the memo, whatever the memo
+/// keeps. Neither the check nor the next lines enter the memo, since
+/// nothing reads a sweep's back.
+///
+/// # Arguments
+///
+/// * `program` - The loaded binary.
+/// * `analysis` - Its analysis.
+/// * `overlay` - Names and comments to apply.
+/// * `entries` - Function entries, in any order.
+///
+/// # Returns
+///
+/// One result per entry, in the order of `entries`; `None` where the
+/// function does not decompile or the request was cut before the entry was
+/// taken, and the stopped line ([`unless_cut`]) for one cut while it ran.
+pub fn decompile_shown_all(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    entries: &[u64],
+) -> Vec<Option<String>> {
+    render_all(program, analysis, overlay, entries, decompile_shown_afresh)
+}
+
+/// Returns one function's index form ([`decompile_shown_all`]), checked
+/// from the decompilation its text is made from.
+///
+/// With no repair search, a function the check flags gets no note and
+/// keeps the text the decompiler wrote ([`render::answered_flagged`]).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results the function comes from.
+/// * `overlay` - User names and comments.
+/// * `entry` - The function's entry address.
+///
+/// # Returns
+///
+/// The index form, the stopped line once cut, or `None` when the function
+/// does not decompile, naming its fields fails or leaves no text.
+fn decompile_shown_afresh(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    entry: u64,
+) -> Option<String> {
+    let d = decompile_witnessed(program, analysis, overlay, entry)?;
+    unless_cut(entry, || {
+        let check = d.take_witness().and_then(|w| {
+            crate::timing::timed(crate::timing::Step::Replay, || {
+                replay::check_decompiled(program, analysis, overlay, entry, (&d, &w))
+            })
+        });
+        let text = name_fields(program, analysis, overlay, entry, &d.text)
+            .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
+            .filter(|text| !text.is_empty())?;
+        let from = HeaderFrom::Held {
+            check: check.as_ref(),
+            text: &text,
+        };
+        let header = header_lines(program, analysis, overlay, entry, from);
+        Some(with_header(&text, header.as_deref()))
+    })
 }
 
 /// Returns a text with the lines of [`answer_header`] put under its first
