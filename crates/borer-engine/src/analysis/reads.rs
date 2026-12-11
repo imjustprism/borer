@@ -751,7 +751,7 @@ pub(crate) fn unnoted<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// A thread it spawns takes them to note its reads into, to stop with, to
 /// report to and to spread as few threads as on, and brings back whether it
-/// saw the flag raised ([`Handle::rejoin`]).
+/// saw the flag raised ([`Handle::scope`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Handle {
     /// The build whose read-set the spawned thread notes into.
@@ -770,9 +770,10 @@ pub(crate) struct Handle {
 impl Handle {
     /// Runs `f` with a handle on this thread's build, cancel flag, progress
     /// and worker cap, for `f` to give the threads it spawns and joins;
-    /// after `f`, this thread has seen the flag raised when one of them did
-    /// ([`crate::cancel::Cancel::seen`]), so a build or a caller that takes
-    /// what its threads made is kept or not as if it had made it itself
+    /// once `f` returns or unwinds, this thread has seen the flag raised
+    /// when one of them did ([`crate::cancel::Cancel::seen`]), so a build
+    /// or a caller that takes what its threads made, or catches their
+    /// panic, is kept or not as if it had made it itself
     /// ([`crate::analysis::Derived`]).
     ///
     /// # Arguments
@@ -784,15 +785,30 @@ impl Handle {
     ///
     /// What `f` returned.
     pub(crate) fn scope<R>(f: impl FnOnce(&Self) -> R) -> R {
-        let here = Self::here();
-        let out = f(&here);
-        here.rejoin();
-        out
+        /// Marks this thread when dropped, on return and on unwind alike.
+        struct Rejoin(Handle);
+        impl Drop for Rejoin {
+            /// Marks this thread as having seen the cancel flag raised
+            /// when a thread that entered the handle saw it.
+            fn drop(&mut self) {
+                if self.0.seen.load(Ordering::Relaxed) {
+                    crate::cancel::Cancel::mark_seen();
+                }
+            }
+        }
+        let here = Rejoin(Self::here());
+        f(&here.0)
     }
 
-    /// Returns the build running on this thread, if any, the cancel flag,
-    /// the progress and the worker cap in force on it, and whether this
-    /// thread has seen that flag raised.
+    /// Returns a handle on the build running on this thread, if any, the
+    /// cancel flag, the progress and the worker cap in force on it, and
+    /// whether this thread has seen that flag raised.
+    ///
+    /// # Returns
+    ///
+    /// The handle; its build, flag, progress and cap are `None` where none
+    /// is in force, and its mark is this thread's
+    /// ([`crate::cancel::Cancel::seen`]).
     fn here() -> Self {
         Self {
             frame: FRAMES.with(|frames| frames.borrow().last().cloned()),
@@ -849,14 +865,6 @@ impl Handle {
                 })
             })
         })
-    }
-
-    /// Marks this thread as having seen the cancel flag raised when a
-    /// thread that entered this handle saw it; called once they are joined.
-    fn rejoin(&self) {
-        if self.seen.load(Ordering::Relaxed) {
-            crate::cancel::Cancel::mark_seen();
-        }
     }
 }
 

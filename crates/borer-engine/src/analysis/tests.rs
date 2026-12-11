@@ -552,6 +552,25 @@ fn a_build_whose_worker_panicked_after_the_cut_is_not_kept() {
     });
 }
 
+/// A build that caught the panic of a sweep whose worker polled the cut is
+/// not kept, though the sweep unwound before it returned.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_that_caught_a_cut_sweep_s_panic_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        let items: Vec<u64> = (0..8).collect();
+        let make = || {
+            let polls = |(): &(), &x: &u64| assert!(x != 0 || !crate::cancel::Cancel::raised());
+            let sweep = || striped_on(4, &items, || (), polls);
+            catch_unwind(AssertUnwindSafe(sweep)).map_or("caught", |_| "whole")
+        };
+        assert_eq!(*d.get_or_build("p", (), make), "caught");
+    });
+}
+
 /// Builds on the threads of a caller that saw the cut are not kept, though
 /// they poll nothing themselves.
 ///
