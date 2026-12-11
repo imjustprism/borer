@@ -588,8 +588,9 @@ pub fn decompile_named_all(
 /// its stripe, and the sweep waited the whole stripe longer.
 ///
 /// Each worker has a decompile's stack and runs its decompiles in place
-/// ([`stack::worker`]). What no worker took is rendered on this thread:
-/// all of it with one core, one function, or no thread to be had.
+/// ([`stack::worker`]), one even with one core, so no decompile or warning
+/// line of a sweep starts a thread of its own. What no worker took is
+/// rendered on this thread: all of it when no thread is to be had.
 ///
 /// A sweep outlives one bad function: a render that panics leaves that
 /// function without a text, as one that does not decompile does, and
@@ -643,7 +644,7 @@ fn render_all<T: Send + Clone>(
     };
     let mut stripes: Vec<Vec<(usize, Option<T>)>> = super::reads::Handle::scope(|here| {
         std::thread::scope(|scope| {
-            let made = (0..workers).filter(|_| workers > 1).filter_map(|_| {
+            let made = (0..workers).filter_map(|_| {
                 let (here, take) = (here.clone(), &take);
                 stack::worker(scope, move || here.enter(take))
             });

@@ -131,6 +131,31 @@ mod tests {
         }
     }
 
+    /// Renders an entry as whether it ran on a thread with a decompile's
+    /// stack to lend ([`super::ROOMY`]).
+    fn on_a_worker(_: &Program, _: &Analysis, _: &Overlay, _: u64) -> Option<bool> {
+        Some(super::ROOMY.get())
+    }
+
+    /// A sweep capped to one thread still renders on a worker, so its
+    /// decompiles run in place instead of each on a thread of its own.
+    ///
+    /// It once rendered on the calling thread, where every decompile and
+    /// every warning line started a thread with a decompile's stack.
+    ///
+    /// # Panics
+    ///
+    /// When a function was rendered off a worker.
+    #[test]
+    fn a_one_thread_sweep_renders_on_a_worker() {
+        let p = Program::raw(Vec::new(), Arch::X86_64, 0, None, Vec::new());
+        let (a, o) = (Analysis::default(), Overlay::default());
+        let batch: Vec<u64> = (0..8).collect();
+        let one = crate::progress::Workers(std::num::NonZeroUsize::MIN);
+        let got = one.within(|| super::super::render_all(&p, &a, &o, &batch, on_a_worker));
+        assert_eq!(got, vec![Some(true); batch.len()]);
+    }
+
     /// Renders [`counted`] ran.
     static RENDERED_FROM_START: AtomicUsize = AtomicUsize::new(0);
 
