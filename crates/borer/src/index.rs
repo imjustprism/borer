@@ -400,6 +400,12 @@ pub fn program_key(bytes: &[u8]) -> u64 {
 /// * `analysis` - Its analysis.
 /// * `overlay` - Names applied to the text; the default overlay keeps the
 ///   index valid for every session.
+///
+/// # Returns
+///
+/// The index; once the cancel flag in force is raised, it takes no further
+/// function, so a build cut while the functions were decompiled indexes
+/// none, which [`borer_engine::cancel::Cancel::whole`] refuses to keep.
 #[must_use]
 pub fn build(program: &Program, analysis: &Analysis, overlay: &Overlay) -> CodeIndex {
     let entries: Vec<u64> = analysis.functions.iter().map(|f| f.entry).collect();
@@ -407,17 +413,17 @@ pub fn build(program: &Program, analysis: &Analysis, overlay: &Overlay) -> CodeI
     let functions: Vec<IndexedFunction> = entries
         .iter()
         .zip(texts)
+        .take_while(|_| !borer_engine::cancel::Cancel::raised())
         .map(|(&entry, text)| IndexedFunction {
             entry,
             name: name_of(analysis, overlay, entry),
             text: shown(program, analysis, overlay, entry, text.as_deref()).unwrap_or_default(),
         })
         .collect();
-    let postings = trigram_postings(&functions);
     CodeIndex {
         key: index_key(program, &analysis.packs),
+        postings: trigram_postings(&functions),
         functions,
-        postings,
     }
 }
 

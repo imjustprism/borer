@@ -130,3 +130,39 @@ fn an_index_build_checks_from_the_batch_decompilation() {
     let header = checked_header(&program, &analysis, &overlay, 0x1000).expect("a check line");
     assert!(index.functions[0].text.contains(&header), "{header}");
 }
+
+/// A build cut before it decompiles indexes no function and does none of
+/// the per-function work, and the analysis then builds the index a fresh
+/// one does.
+///
+/// # Panics
+///
+/// When the cut build indexed a function or built a memoized result, or
+/// the next build differs from a fresh one.
+#[test]
+fn a_cut_index_build_does_no_per_function_work() {
+    use borer::index::build;
+    use borer_engine::analysis::{Analysis, Overlay};
+    use borer_engine::cancel::Cancel;
+    // ASM: mov eax,42; ret
+    let code = vec![0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3];
+    let text = Section::mapped(".text", 0x1000, 0, 6, false, true);
+    let program = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+    let (analysis, overlay) = (Analysis::compute(&program), Overlay::default());
+    let before = analysis.derived.builds();
+    let flag = Cancel::new();
+    flag.raise();
+    let cut = flag.within(|| build(&program, &analysis, &overlay));
+    assert_eq!(cut.functions.len(), 0, "a cut build indexed a function");
+    assert_eq!(
+        analysis.derived.builds(),
+        before,
+        "a cut build did per-function work"
+    );
+    let whole = build(&program, &analysis, &overlay);
+    assert_eq!(whole.functions.len(), 1);
+    assert_eq!(
+        whole,
+        build(&program, &Analysis::compute(&program), &overlay)
+    );
+}
