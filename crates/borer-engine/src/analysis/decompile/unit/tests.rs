@@ -547,6 +547,23 @@ fn a_later_keyword_is_not_aliased() {
     assert!(kept.is_empty(), "{kept:?}");
 }
 
+/// A type word that is the function's own name, `f *`, is not aliased.
+///
+/// `#define f struct f` would rewrite the unit's own definition. Its
+/// declaration is dropped; one needing another word is kept. The text has
+/// no signature line, which would otherwise declare `f` itself.
+///
+/// # Panics
+///
+/// When the refused alias or declaration is kept, or the other is lost.
+#[test]
+fn the_function_s_own_name_is_not_aliased() {
+    let text = "Foo(1);\nBar(2);\n";
+    let (out, kept) = stated_items(text, &[("Foo", owned(&["f"])), ("Bar", owned(&["QUX"]))]);
+    assert_eq!(out, "#define QUX struct QUX\n");
+    assert_eq!(kept, ["Bar"]);
+}
+
 /// `register *` names C89's storage class, which a prototype's parameter
 /// may carry but no type is: not aliased, the declaration dropped.
 ///
