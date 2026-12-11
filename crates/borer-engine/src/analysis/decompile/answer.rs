@@ -426,7 +426,7 @@ pub fn decompile_shown_all(
 /// # Returns
 ///
 /// The index form, the stopped line once cut, or `None` when the function
-/// does not decompile, naming its fields fails or leaves no text.
+/// does not decompile or naming its fields fails.
 fn decompile_shown_afresh(
     program: &Program,
     analysis: &Analysis,
@@ -441,8 +441,7 @@ fn decompile_shown_afresh(
             })
         });
         let text = name_fields(program, analysis, overlay, entry, &d.text)
-            .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
-            .filter(|text| !text.is_empty())?;
+            .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))?;
         let from = HeaderFrom::Held {
             check: check.as_ref(),
             text: &text,
