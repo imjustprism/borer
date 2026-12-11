@@ -755,9 +755,25 @@ pub(in crate::analysis::decompile) enum Popped {
     /// the `ret` with the stack pointer known, where it must stand at the
     /// return address.
     Shown,
+    /// The `ret` is reached as for [`Popped::Shown`], but a later call on
+    /// the way pops what its prototype states, not what its own code
+    /// proves: the count rests on that claim as much as on this call's.
+    Shared,
     /// Nothing after the call shows it; the count is read for want of
     /// evidence.
     Assumed,
+}
+
+impl Popped {
+    /// Returns how a count the `ret` shows stands.
+    ///
+    /// # Arguments
+    ///
+    /// * `shared` - Whether a later call on the way pops a count its own
+    ///   code does not prove.
+    pub(super) const fn at_ret(shared: bool) -> Self {
+        if shared { Self::Shared } else { Self::Shown }
+    }
 }
 
 impl Exec<'_, '_> {
@@ -772,10 +788,15 @@ impl Exec<'_, '_> {
     /// ([`Call::contradicted`]), so no block it sits in claims agreement
     /// with the binary. Where the code shows nothing, the stated pop
     /// stands. A library declaration and a function's own `ret` are not
-    /// checked. The calling function's own signature is still discovered
-    /// with the stated pop ([`stated_pop`] in `params`), so where the call
-    /// is contradicted the signature may count parameters the text does not
-    /// read.
+    /// checked. The `ret` blames this call only when its pop is the one
+    /// claim the stack there rests on: the call is in the function's entry
+    /// block, no call before it in the block and none after it on the way
+    /// to the `ret` pops a count its callee's own code does not prove
+    /// ([`Popped::Shared`]). Elsewhere the blame cannot be pinned this
+    /// cheaply, so the stated pop stands. The calling function's own
+    /// signature is still discovered with the stated pop ([`stated_pop`]
+    /// in `params`), so where the call is contradicted the signature may
+    /// count parameters the text does not read.
     ///
     /// # Arguments
     ///
@@ -795,11 +816,13 @@ impl Exec<'_, '_> {
         reached: Option<u64>,
     ) -> (Option<u32>, Option<u32>) {
         let stated = stated_pop(self.ctx, target, reached);
+        let x86 = self.ctx.bitness == 32;
+        let proved = x86 && self.pop_proved(target);
+        let alone = self.entry && !self.pop_unproved;
+        self.pop_unproved |= !proved;
         let claimed = stated.is_some()
-            && self.ctx.bitness == 32
-            && target
-                .and_then(|t| self.ctx.analysis.function(t))
-                .is_none_or(|f| function_pop(self.ctx, f, TAIL_DEPTH).is_none())
+            && x86
+            && !proved
             && matches!(
                 callee_declared(self.ctx, reached),
                 Some(Declared::Stated(_))
@@ -808,7 +831,7 @@ impl Exec<'_, '_> {
         let word = u32::try_from(self.ctx.conv.word).unwrap_or(4);
         match (stated, after) {
             (Some(bytes), Some((args, popped, Popped::Shown)))
-                if popped.saturating_mul(word) != bytes =>
+                if alone && popped.saturating_mul(word) != bytes =>
             {
                 self.stated_contradicted = true;
                 self.set_args_pushed(args);
@@ -821,6 +844,18 @@ impl Exec<'_, '_> {
             }
             (None, None) => (None, None),
         }
+    }
+
+    /// Tells whether a callee's own code proves what it pops: it is a
+    /// function of the program whose `ret` says ([`function_pop`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The callee's entry, when the call names it.
+    pub(super) fn pop_proved(&self, target: Option<u64>) -> bool {
+        target
+            .and_then(|t| self.ctx.analysis.function(t))
+            .is_some_and(|f| function_pop(self.ctx, f, TAIL_DEPTH).is_some())
     }
 
     /// Notes the type a declared callee whose result the text binds

@@ -713,3 +713,74 @@ fn a_stated_pop_the_code_agrees_with_stands() {
         }
     }
 }
+
+/// Returns the checked header of the entry of `code`, which calls
+/// `fake.dll!Foo` at [`SLOT`] and `fake.dll!Bar` at the next slot, with
+/// the pack rows `stated`.
+///
+/// # Arguments
+///
+/// * `code` - The 32-bit x86 caller.
+/// * `stated` - The `proto` rows.
+fn two_imports_header(code: &[u8], stated: &[&str]) -> String {
+    let mut p = image(Arch::X86, code, "fake.dll!Foo");
+    p.symbols.push(Symbol {
+        name: "fake.dll!Bar".to_owned(),
+        addr: SLOT + 4,
+        kind: SymbolKind::Import,
+    });
+    let a = Analysis::compute_with(&p, Arc::new(packs(&[&rows(stated)])));
+    checked_header(&p, &a, &Overlay::default(), ENTRY).expect("checks")
+}
+
+/// A truthful stated pop is not blamed for another stated call's wrong
+/// one.
+///
+/// `push 1; call [Foo]; push 2; call [Bar]; ret`, where `Foo` is
+/// stated `__stdcall` of one `int` and pops it, and `Bar` is stated
+/// `__stdcall` of two but pops one word, as the `ret` shows. The stack at
+/// the `ret` rests on both stated pops, so no call is marked.
+#[test]
+fn a_stated_pop_is_not_blamed_for_a_later_stated_call() {
+    let code = [
+        0x6a, 0x01, // ASM: push 1
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x6a, 0x02, // ASM: push 2
+        0xff, 0x15, 0x04, 0x20, 0x40, 0x00, // ASM: call [0x402004]
+        0xc3, // ASM: ret
+    ];
+    let header = two_imports_header(
+        &code,
+        &[
+            "proto fake.dll!Foo int __stdcall Foo(int a)",
+            "proto fake.dll!Bar int __stdcall Bar(int a, int b)",
+        ],
+    );
+    assert!(!header.contains("contradicted"), "{header}");
+}
+
+/// A truthful stated pop is not blamed for an earlier call whose pop was
+/// guessed.
+///
+/// `push 1; call [Bar]; ` 47 `nop`s `; push 2; call [Foo];
+/// add esp,4; ret`, gcc's deferred cleanup of `Bar`'s word. `Bar` states
+/// nothing and the `ret` lies past what the code after it is followed for,
+/// so its pop is guessed as its pushed word; `Foo` is stated `__stdcall`
+/// of one `int` and pops it. The stack at the `ret` rests on the guess, so
+/// no call is marked.
+#[test]
+fn a_stated_pop_is_not_blamed_for_an_earlier_guessed_call() {
+    let mut code = vec![
+        0x6a, 0x01, // ASM: push 1
+        0xff, 0x15, 0x04, 0x20, 0x40, 0x00, // ASM: call [0x402004]
+    ];
+    code.extend([0x90; 47]); // ASM: nop
+    code.extend([
+        0x6a, 0x02, // ASM: push 2
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x83, 0xc4, 0x04, // ASM: add esp,4
+        0xc3, // ASM: ret
+    ]);
+    let header = two_imports_header(&code, &["proto fake.dll!Foo int __stdcall Foo(int a)"]);
+    assert!(!header.contains("contradicted"), "{header}");
+}

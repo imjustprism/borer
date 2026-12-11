@@ -844,7 +844,8 @@ impl Exec<'_, '_> {
     /// `(arguments, popped, how)` in words: the pushed words that are the
     /// call's, how many of them it pops, and whether the code shows that
     /// count ([`Popped::Shown`]: the `ret` reached with the stack pointer
-    /// known) or it is read for want of evidence: a cleanup before a
+    /// known; [`Popped::Shared`] when a later call's unproved pop is in the
+    /// count too) or it is read for want of evidence: a cleanup before a
     /// branch may release a frame or an earlier call's words.
     pub(super) fn stack_after(&mut self, instr: &Instruction) -> (u32, u32, Popped) {
         /// Most instructions followed after the call.
@@ -855,7 +856,7 @@ impl Exec<'_, '_> {
         let word = u32::try_from(self.ctx.conv.word).unwrap_or(4).max(1);
         let (mut pushed, mut stated, mut cleaned) = (0u32, 0u32, 0u32);
         let mut moved_by: i64 = 0;
-        let mut guessed = false;
+        let (mut guessed, mut unproved) = (false, false);
         let take = |n: u32, pushed: &mut u32| {
             let beyond = n.saturating_sub(*pushed);
             *pushed = pushed.saturating_sub(n);
@@ -872,14 +873,11 @@ impl Exec<'_, '_> {
                 .then(|| u32::try_from(i.try_immediate(1).ok()?).ok())
                 .flatten()
                 .filter(|n| *n < ADJUST_MAX);
-            let scratch = matches!(
-                i.op0_register(),
-                Register::EAX | Register::ECX | Register::EDX
-            );
             match (i.flow_control(), i.mnemonic(), adjust) {
                 (FlowControl::Call | FlowControl::IndirectCall, _, _) => {
                     let target = near_target(&i);
                     let reached = target.or_else(|| static_target(&i));
+                    unproved |= !self.pop_proved(target);
                     match stated_pop(self.ctx, target, reached) {
                         Some(0) => {
                             let wants = self.callee_stack_args(reached).unwrap_or(0);
@@ -904,7 +902,10 @@ impl Exec<'_, '_> {
                 }
                 (FlowControl::Next, Mnemonic::Pop, _) if moved > 0 => {
                     let beyond = take(moved.unsigned_abs() / word, &mut pushed);
-                    if scratch {
+                    if matches!(
+                        i.op0_register(),
+                        Register::EAX | Register::ECX | Register::EDX
+                    ) {
                         cleaned += beyond;
                     }
                     moved_by += i64::from(moved);
@@ -933,8 +934,8 @@ impl Exec<'_, '_> {
                         .filter(|bytes| bytes % word == 0)
                         .map(|bytes| bytes / word)
                         .filter(|popped| *popped <= args);
-                    return exact
-                        .map_or((args, args, Popped::Assumed), |p| (args, p, Popped::Shown));
+                    let how = Popped::at_ret(unproved);
+                    return exact.map_or((args, args, Popped::Assumed), |p| (args, p, how));
                 }
                 (FlowControl::ConditionalBranch | FlowControl::IndirectBranch, _, _) => break,
                 _ => {
