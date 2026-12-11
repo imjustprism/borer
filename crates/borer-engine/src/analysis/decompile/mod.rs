@@ -587,10 +587,12 @@ pub fn decompile_named_all(
 /// moment a worker starts it; striped by position, one could start last in
 /// its stripe, and the sweep waited the whole stripe longer.
 ///
-/// Each worker has a decompile's stack and runs its decompiles in place
-/// ([`stack::worker`]), one even with one core, so no decompile or warning
-/// line of a sweep starts a thread of its own. What no worker took is
-/// rendered on this thread: all of it when no thread is to be had.
+/// Each worker has a decompile's stack and runs the decompile it renders
+/// and that function's warning line in place ([`stack::worker`]), one
+/// even with one core, so neither starts a thread of its own; work a
+/// render fans out further (a class's methods, voted on in stripes) may
+/// still. What no worker took is rendered on this thread: all of it when
+/// no thread is to be had.
 ///
 /// A sweep outlives one bad function: a render that panics leaves that
 /// function without a text, as one that does not decompile does, and

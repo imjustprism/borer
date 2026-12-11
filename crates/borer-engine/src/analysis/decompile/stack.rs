@@ -107,8 +107,10 @@ mod tests {
     }
 
     /// A render that panics costs a sweep that one function's text and no
-    /// other's, on the calling thread (a batch of one) and on workers
-    /// alike.
+    /// other's, with one worker (a batch of one) and with many alike.
+    ///
+    /// The calling thread renders only what no worker took, when none
+    /// spawns.
     ///
     /// The worker it panicked on was once left out, with every text that
     /// worker had rendered, while a batch of one raised.

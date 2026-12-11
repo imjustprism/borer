@@ -6,6 +6,7 @@
 )]
 
 use borer::index::index_key;
+use borer_engine::analysis::decompile::checked_header;
 use borer_engine::pack::Packs;
 use borer_engine::program::{Arch, Program, Section};
 
@@ -78,7 +79,7 @@ fn the_index_stores_the_warning_the_decompile_answer_shows() {
         analysis.derived.builds() > filled,
         "the index decompiled the body again for its header"
     );
-    let mut header: Vec<String> = decompile::checked_header(&program, &analysis, &overlay, 0x1000)
+    let mut header: Vec<String> = checked_header(&program, &analysis, &overlay, 0x1000)
         .into_iter()
         .chain(
             analysis
@@ -135,9 +136,11 @@ fn leaves() -> Program {
     program
 }
 
-/// An index build decompiles and checks each function once, in its sweep,
-/// whatever the memo keeps: under a memo of a few kilobytes it builds what
-/// it builds under the default budget, and the same index.
+/// An index build rebuilds nothing from the memo, whatever the memo keeps.
+///
+/// It checks each function once, in its sweep: on functions that read no
+/// other, a memo of a few kilobytes builds what the default budget builds,
+/// and the same index.
 ///
 /// The build once kept each check in the memo and read it back for the
 /// header after the sweep, in address order; a check the memo had let go
@@ -149,7 +152,7 @@ fn leaves() -> Program {
 ///
 /// When the build under the small memo builds more, or indexes otherwise.
 #[test]
-fn an_index_build_decompiles_each_function_once_whatever_the_memo_keeps() {
+fn an_index_build_rebuilds_nothing_whatever_the_memo_keeps() {
     use borer::index::build;
     use borer_engine::analysis::{Analysis, Overlay};
     let (program, overlay) = (leaves(), Overlay::default());
@@ -169,17 +172,19 @@ fn an_index_build_decompiles_each_function_once_whatever_the_memo_keeps() {
     assert_eq!(small, whole);
 }
 
-/// An index build keeps no check of its own in the memo, and each stored
-/// check line is the check a `decompile` answer prints.
+/// An index build keeps no check of its own in the memo.
+///
+/// Each stored check line is the memoized check under the index's names
+/// ([`checked_header`] under the empty overlay), which the answer prints
+/// for a function the check does not flag.
 ///
 /// # Panics
 ///
-/// When the build left a check in the memo, or a stored text lacks the
-/// answer's check line.
+/// When the build left a check in the memo, or a stored text lacks that
+/// check line.
 #[test]
 fn an_index_build_keeps_no_check_and_stores_the_answer_check() {
     use borer::index::build;
-    use borer_engine::analysis::decompile::checked_header;
     use borer_engine::analysis::{Analysis, Overlay};
     let program = leaves();
     let (analysis, overlay) = (Analysis::compute(&program), Overlay::default());
