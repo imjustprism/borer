@@ -282,8 +282,12 @@ enum Project<'a> {
 /// Returns what the project states for the import a call reaches, the
 /// same whether the call goes through the slot or a thunk of it.
 ///
-/// The prototype at the slot wins; else the one the slot's thunks agree
-/// on. A prototype at the entry of a function of the program's own is
+/// The prototype at the slot wins, even over thunks that state another:
+/// the slot is the import itself, a thunk only a way to it. Else the one
+/// the slot's thunks agree on ([`same_shape`]), printed with the names
+/// the lowest thunk gives; thunks that differ leave no one of them the
+/// user's meaning, so they state nothing. A prototype at the entry of a
+/// function of the program's own is
 /// that function's, not an import's, so such a function reaches no slot.
 /// The answer for a slot is worked out once per `memo` ([`slot_stated`]).
 ///
@@ -362,12 +366,30 @@ fn agreed<'a>(stated: impl Iterator<Item = &'a Proto>) -> Project<'a> {
     let mut found = None;
     for p in stated {
         match found {
-            Some(q) if p != q => return Project::Ambiguous,
+            Some(q) if !same_shape(p, q) => return Project::Ambiguous,
             Some(_) => {}
             None => found = Some(p),
         }
     }
     found.map_or(Project::Unstated, Project::Stated)
+}
+
+/// Tells whether two prototypes state the same call.
+///
+/// The return type, the convention, variadic and each parameter's type
+/// decide. Parameter names do not change what a call passes, so they do
+/// not; a convention stated against one left out still differs.
+///
+/// # Arguments
+///
+/// * `p` - One prototype.
+/// * `q` - The other.
+fn same_shape(p: &Proto, q: &Proto) -> bool {
+    p.ret == q.ret
+        && p.conv == q.conv
+        && p.variadic == q.variadic
+        && p.params.len() == q.params.len()
+        && p.params.iter().zip(&q.params).all(|(a, b)| a.ty == b.ty)
 }
 
 /// Returns the prototype stated for an import: the project's

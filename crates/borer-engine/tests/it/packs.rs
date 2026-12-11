@@ -494,6 +494,26 @@ fn a_prototype_at_the_thunk_is_the_import_s_at_both_call_shapes() {
 /// thunk's prototype or the pack's row, every call would pass nothing.
 #[test]
 fn thunks_that_disagree_state_nothing_for_their_import() {
+    let (stated, bare) = two_thunks(
+        ["int Foo(void)", "int Foo(int a, int b, int c)"],
+        &["proto fake.dll!Foo int Foo(void)"],
+    );
+    assert!(bare.contains("Foo(1"), "{bare}");
+    assert!(!stated.contains("extern "), "{stated}");
+    assert_eq!(stated, bare);
+}
+
+/// Returns the text of the caller in
+/// [`thunks_that_disagree_state_nothing_for_their_import`] with `protos`
+/// stated at its two thunks and the pack `rows`, and its text with nothing
+/// stated.
+///
+/// # Arguments
+///
+/// * `protos` - The prototypes at the first thunk, 0x401020, and the
+///   second, 0x401030.
+/// * `stated` - The pack's rows.
+fn two_thunks(protos: [&str; 2], stated: &[&str]) -> (String, String) {
     let caller = [
         0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
         0xb9, 0x01, 0x00, 0x00, 0x00, // ASM: mov ecx,1
@@ -506,17 +526,57 @@ fn thunks_that_disagree_state_nothing_for_their_import() {
     let first = [0xff, 0x25, 0xda, 0x0f, 0x00, 0x00]; // ASM: jmp [rip+0xfda]
     let second = [0xff, 0x25, 0xca, 0x0f, 0x00, 0x00]; // ASM: jmp [rip+0xfca]
     let p = thunked(Arch::X86_64, &caller, &[&first[..], &second[..]]);
-    let row = rows(&["proto fake.dll!Foo int Foo(void)"]);
     let mut o = Overlay::default();
-    o.prototypes
-        .insert(0x40_1020, Proto::parse("int Foo(void)").expect("reads"));
-    o.prototypes.insert(
-        0x40_1030,
-        Proto::parse("int Foo(int a, int b, int c)").expect("reads"),
-    );
-    let (_, stated) = text(&p, packs(&[&row]), &o);
+    for (at, proto) in [0x40_1020, 0x40_1030].into_iter().zip(protos) {
+        o.prototypes.insert(at, Proto::parse(proto).expect("reads"));
+    }
+    let (_, text_stated) = text(&p, packs(&[&rows(stated)]), &o);
     let (_, bare) = text(&p, packs(&[]), &Overlay::default());
-    assert!(bare.contains("Foo(1"), "{bare}");
+    (text_stated, bare)
+}
+
+/// Two thunks whose prototypes differ only in parameter names state the
+/// same call, and the unit names the parameter as the lower thunk does.
+///
+/// `push 1; call [slot]; push 2; call thunk1; push 3; call thunk2; add
+/// esp,12; ret` on 32-bit x86, the thunks stating `int __cdecl Foo(int
+/// a)` and `int __cdecl Foo(int b)`.
+#[test]
+fn thunks_that_differ_in_names_only_agree() {
+    let caller = [
+        0x6a, 0x01, // ASM: push 1
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x6a, 0x02, // ASM: push 2
+        0xe8, 0x11, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x6a, 0x03, // ASM: push 3
+        0xe8, 0x1a, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x83, 0xc4, 0x0c, // ASM: add esp,12
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86, &caller, &[&X86_THUNK[..], &X86_THUNK[..]]);
+    let mut o = Overlay::default();
+    for (at, proto) in [
+        (0x40_1020, "int __cdecl Foo(int a)"),
+        (0x40_1030, "int __cdecl Foo(int b)"),
+    ] {
+        o.prototypes.insert(at, Proto::parse(proto).expect("reads"));
+    }
+    let (_, text) = text(&p, packs(&[]), &o);
+    for line in [
+        "extern int Foo(int a);",
+        "Foo(1);",
+        "Foo(2);",
+        "return Foo(3);",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
+}
+
+/// A convention one thunk states and the other leaves out differs: the
+/// two state nothing.
+#[test]
+fn a_stated_convention_against_an_omitted_one_differs() {
+    let (stated, bare) = two_thunks(["int __stdcall Foo(int a)", "int Foo(int a)"], &[]);
     assert!(!stated.contains("extern "), "{stated}");
     assert_eq!(stated, bare);
 }
