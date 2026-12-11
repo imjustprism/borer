@@ -5,9 +5,25 @@
 //! entry or at the thunk or slot of an import, else the type library's
 //! declaration of an import ([`crate::analysis::typelib`]), say what the
 //! call hands back and, for an import, what its constant arguments name.
-//! Every reader of an import's declaration asks [`declared_at`], and every
-//! reader of its arity and who pops asks [`prototype_at`], both keyed by
-//! the address the call reaches.
+//!
+//! An import has one stated prototype: the project's at its slot, else at
+//! its thunks when they agree, else a pack's row for it
+//! ([`crate::analysis::packimports`]); thunks that disagree state nothing.
+//! Two resolvers read it, both keyed by the address the call reaches:
+//! [`declared_at`], which the lifter's result, argument naming and GUID
+//! spelling, the call sites read back from a text (`sites`) and the
+//! unit's `extern` line ask, and
+//! [`prototype_at`], which the x86 and ARM32 lifters and the
+//! `borer://calls` rows ask for the arity, who pops and a variable list.
+//! A pack row that states no convention keeps the library's pops, and one
+//! no library knows leaves who pops to the code after each call.
+//!
+//! Other readers still read an import's declaration by its bare name from
+//! the built-in library, and so see neither a project's nor a pack's
+//! prototype: the types inferred from a callee's parameters
+//! (`types::infer`), field names (`fields`), the callee rewrites of the
+//! finishing passes (`finish::callee`), the evidence lines (`evidence`),
+//! the view's hover (`view::peek`) and the emulator's import stubs.
 //!
 //! A call's shape is otherwise read from the code: the registers set before
 //! it, the registers read after it. A declaration is a claim about the

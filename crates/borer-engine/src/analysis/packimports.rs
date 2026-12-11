@@ -11,15 +11,9 @@
 //!
 //! A `proto` line is read by the prototype reader `set_type` uses
 //! ([`Proto::parse`]) and applies to the import whose symbol is
-//! `<module>!<name>`, the module in any case and the name exactly. It sets
-//! what a call to the import passes, who pops, what it returns, the
-//! `borer://calls` rows and the unit's `extern` line, as a prototype
-//! stated at the import does ([`crate::analysis::decompile`]). Who pops
-//! changes only when the line states a convention: `void Sleep(uint32_t
-//! ms)` keeps the library's `__stdcall`, and a row no library knows
-//! leaves it to the code after each call. Types inferred from a callee's
-//! parameters, field names, the view's hover and the emulator's stubs
-//! still read the built-in library by the import's bare name.
+//! `<module>!<name>`, the module in any case and the name exactly. The
+//! decompiler reads it as it reads a prototype stated at the import, and
+//! says there which of its readers do ([`crate::analysis::decompile`]).
 //!
 //! Precedence, strongest first: a prototype the project states
 //! (`set_type`) at the import's thunk or slot; a pack's row for the
