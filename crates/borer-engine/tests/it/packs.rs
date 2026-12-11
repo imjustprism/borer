@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use borer_engine::analysis::decompile::decompile;
+use borer_engine::analysis::decompile::{checked_header, decompile};
 use borer_engine::analysis::packimports::{
     LINE_MAX, PackImports, ROWS_MAX, Refusal, pack_imports_tsv,
 };
@@ -212,16 +212,8 @@ fn a_row_reads_the_project_s_types() {
     );
 }
 
-/// A struct a row passes by value counts one stack word, as it does for a
-/// prototype `set_type` states and an SDK row: its size is not read.
-///
-/// So the 12-byte `S` makes the callee pop 4 of the 8 bytes pushed, and
-/// the function reads its return address where its first argument is.
-/// This pins today's behaviour; counting a struct by its size is a
-/// separate fix.
-#[test]
-fn a_struct_passed_by_value_counts_one_word() {
-    let p = image(Arch::X86, &TWO_PUSHES, "fake.dll!Foo");
+/// An overlay holding one user type, the 12-byte structure `S`.
+fn twelve_byte_s() -> Overlay {
     let mut o = Overlay::default();
     o.types.insert(
         "S".to_owned(),
@@ -230,11 +222,29 @@ fn a_struct_passed_by_value_counts_one_word() {
             fields: std::collections::BTreeMap::new(),
         }),
     );
+    o
+}
+
+/// A struct a row passes by value counts one stack word at the call.
+///
+/// It does so for a prototype `set_type` states and an SDK row too: its
+/// size is not read, so the call shows one argument. Counting a struct by
+/// its size is a separate fix.
+///
+/// Since borer cannot size the 12-byte `S`, the row's `__stdcall` states
+/// no pop: the code after the call decides, and its `ret` shows the callee
+/// popped both pushed words, so the function returns its first stack
+/// argument. That no mark is set is pinned by
+/// `only_a_sized_pop_is_contradicted`.
+#[test]
+fn a_struct_passed_by_value_counts_one_word() {
+    let p = image(Arch::X86, &TWO_PUSHES, "fake.dll!Foo");
+    let o = twelve_byte_s();
     let row = rows(&["proto fake.dll!Foo int __stdcall Foo(S s)"]);
     let (_, text) = text(&p, packs(&[&row]), &o);
     assert_eq!(
         text,
-        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000()\nuint32_t retaddr;\n\nFoo(1);\nreturn retaddr;\n"
+        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000()\nuint32_t arg_0;\n\nFoo(1);\nreturn arg_0;\n"
     );
 }
 
@@ -595,4 +605,93 @@ fn a_prototype_of_a_wide_value_states_nothing_on_arm32() {
     assert!(one.contains("Foo(5)"), "{one}");
     assert!(!bare.contains("Foo(5)"), "{bare}");
     assert_eq!(at_thunk(Some("int Foo(int a, int64_t b)")), bare);
+}
+
+/// `push 2; push 1; call [slot]; add esp,8; mov eax,[esp+4]; ret` on
+/// 32-bit x86: the caller pops the two words it pushed.
+const CLEANED: [u8; 18] = [
+    0x6a, 0x02, // ASM: push 2
+    0x6a, 0x01, // ASM: push 1
+    0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+    0x83, 0xc4, 0x08, // ASM: add esp,8
+    0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+    0xc3, // ASM: ret
+];
+
+/// Returns the text and the checked header of the entry of `code`, which
+/// calls `fake.dll!Foo`, with `proto` stated for the import by a pack row
+/// and, separately, by the project at the slot.
+///
+/// # Arguments
+///
+/// * `code` - The 32-bit x86 caller.
+/// * `proto` - The prototype, as C.
+fn stated_both_ways(code: &[u8], proto: &str) -> [(String, String); 2] {
+    let p = image(Arch::X86, code, "fake.dll!Foo");
+    let row = rows(&[&format!("proto fake.dll!Foo {proto}")]);
+    let by_pack = Analysis::compute_with(&p, Arc::new(packs(&[&row])));
+    let mut stating = Overlay::default();
+    stating
+        .prototypes
+        .insert(SLOT, Proto::parse(proto).expect("reads"));
+    let by_project = Analysis::compute(&p);
+    [(by_pack, Overlay::default()), (by_project, stating)].map(|(a, o)| {
+        (
+            decompile(&p, &a, &o, ENTRY).expect("decompiles"),
+            checked_header(&p, &a, &o, ENTRY).expect("checks"),
+        )
+    })
+}
+
+/// A stated `__stdcall` the code contradicts gives way to the code.
+///
+/// The caller cleans up the words after the call itself, so the function
+/// returns its own first argument, as the code's stack says, and the call
+/// says the declaration is contradicted, so its block claims no agreement
+/// with the binary. Read as stated, the callee would pop the words the caller then
+/// pops again, and the function would return its third argument.
+#[test]
+fn a_stated_pop_the_cleanup_contradicts_gives_way_to_the_code() {
+    for (text, header) in stated_both_ways(&CLEANED, "int __stdcall Foo(int a, int b)") {
+        assert!(text.contains("\nreturn a1;\n"), "{text}");
+        assert!(header.contains("declaration contradicted"), "{header}");
+    }
+}
+
+/// A callee-pops row whose parameters are all sized words and whose pop
+/// the code contradicts is marked; one passing a structure by value, whose
+/// size borer does not know, states no pop and is not.
+///
+/// `push 2; push 1; call [slot]; mov eax,[esp+4]; ret` on 32-bit x86: the
+/// `ret` shows the callee popped 8 bytes. `int __stdcall Foo(int a)` says
+/// 4; `int __stdcall Foo(S s)` with the 12-byte `S` says nothing.
+#[test]
+fn only_a_sized_pop_is_contradicted() {
+    let p = image(Arch::X86, &TWO_PUSHES, "fake.dll!Foo");
+    let o = twelve_byte_s();
+    let header = |proto: &str| {
+        let row = rows(&[&format!("proto fake.dll!Foo {proto}")]);
+        let a = Analysis::compute_with(&p, Arc::new(packs(&[&row])));
+        checked_header(&p, &a, &o, ENTRY).expect("checks")
+    };
+    let sized = header("int __stdcall Foo(int a)");
+    assert!(sized.contains("declaration contradicted"), "{sized}");
+    let unsized_ = header("int __stdcall Foo(S s)");
+    assert!(!unsized_.contains("contradicted"), "{unsized_}");
+}
+
+/// A stated convention the code agrees with is not contradicted: a
+/// `__cdecl` whose caller cleans up, and a `__stdcall` whose caller does
+/// not, both return the function's first argument with no mark.
+#[test]
+fn a_stated_pop_the_code_agrees_with_stands() {
+    for (code, proto) in [
+        (&CLEANED[..], "int __cdecl Foo(int a, int b)"),
+        (&TWO_PUSHES[..], "int __stdcall Foo(int a, int b)"),
+    ] {
+        for (text, header) in stated_both_ways(code, proto) {
+            assert!(text.contains("\nreturn a1;\n"), "{text}");
+            assert!(!header.contains("contradicted"), "{header}");
+        }
+    }
 }

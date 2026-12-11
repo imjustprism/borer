@@ -468,7 +468,11 @@ pub(in crate::analysis::decompile) fn library_prototype(
 ///
 /// Who pops is the stated convention's (the caller for a variadic list),
 /// else `base`'s, else [`Pops::Unstated`]: a convention nobody states
-/// stays unknown. A stated `__thiscall` or `__fastcall`, whose register
+/// stays unknown. A callee that pops states how much only when every
+/// parameter's size is known: one passed by a value borer cannot size (a
+/// structure or union, whose pass is `None`) leaves the pop
+/// [`Pops::Unstated`], for the code after the call to decide, while the
+/// arity still counts it one word. A stated `__thiscall` or `__fastcall`, whose register
 /// parameters a [`Prototype`] does not represent, and a `base` taking
 /// `this` (a C++ method's mangled name) keep `base`.
 ///
@@ -507,6 +511,10 @@ pub(in crate::analysis::decompile) fn stated_prototype(
         .iter()
         .map(|p| p.ty.pass(types, word, format))
         .collect();
+    let pops = match pops {
+        Pops::Callee if passes.contains(&None) => Pops::Unstated,
+        Pops::Callee | Pops::Caller | Pops::Unstated => pops,
+    };
     Some(passed(&passes, bitness, pops, stated.variadic))
 }
 
@@ -641,7 +649,82 @@ fn negative(v: u64, bits: u8) -> Option<String> {
     (v & top != 0 && magnitude <= NEGATIVE_MAX).then(|| format!("-{magnitude}"))
 }
 
+/// Whether the code after a call shows how many words it popped
+/// ([`Exec::stack_after`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::analysis::decompile) enum Popped {
+    /// The code shows it: the straight-line code after the call reaches
+    /// the `ret` with the stack pointer known, where it must stand at the
+    /// return address.
+    Shown,
+    /// Nothing after the call shows it; the count is read for want of
+    /// evidence.
+    Assumed,
+}
+
 impl Exec<'_, '_> {
+    /// Returns what a call pops: the bytes its callee is stated to pop
+    /// ([`stated_pop`]), else the words the code after it shows
+    /// ([`Exec::stack_after`]), whose arguments it records.
+    ///
+    /// A prototype stated for an import, by the project or a pack, is a
+    /// claim the code can contradict. Where the code after the call shows
+    /// another count ([`Popped::Shown`]), the code decides the stack and
+    /// the call says the declaration is contradicted
+    /// ([`Call::contradicted`]), so no block it sits in claims agreement
+    /// with the binary. Where the code shows nothing, the stated pop
+    /// stands. A library declaration and a function's own `ret` are not
+    /// checked. The calling function's own signature is still discovered
+    /// with the stated pop ([`stated_pop`] in `params`), so where the call
+    /// is contradicted the signature may count parameters the text does not
+    /// read.
+    ///
+    /// # Arguments
+    ///
+    /// * `instr` - The call.
+    /// * `target` - The callee's entry, when the call names it.
+    /// * `reached` - The callee's entry or the import slot the call goes
+    ///   through.
+    ///
+    /// # Returns
+    ///
+    /// `(stated, read)`: the bytes the callee is stated to pop, or else the
+    /// words the code reads it popping.
+    pub(super) fn call_pops(
+        &mut self,
+        instr: &Instruction,
+        target: Option<u64>,
+        reached: Option<u64>,
+    ) -> (Option<u32>, Option<u32>) {
+        let stated = stated_pop(self.ctx, target, reached);
+        let claimed = stated.is_some()
+            && self.ctx.bitness == 32
+            && target
+                .and_then(|t| self.ctx.analysis.function(t))
+                .is_none_or(|f| function_pop(self.ctx, f, TAIL_DEPTH).is_none())
+            && matches!(
+                callee_declared(self.ctx, reached),
+                Some(Declared::Stated(_))
+            );
+        let after = (stated.is_none() || claimed).then(|| self.stack_after(instr));
+        let word = u32::try_from(self.ctx.conv.word).unwrap_or(4);
+        match (stated, after) {
+            (Some(bytes), Some((args, popped, Popped::Shown)))
+                if popped.saturating_mul(word) != bytes =>
+            {
+                self.stated_contradicted = true;
+                self.set_args_pushed(args);
+                (None, Some(popped))
+            }
+            (Some(bytes), _) => (Some(bytes), None),
+            (None, Some((args, popped, _))) => {
+                self.set_args_pushed(args);
+                (None, Some(popped))
+            }
+            (None, None) => (None, None),
+        }
+    }
+
     /// Notes the type a declared callee whose result the text binds
     /// returns (its stated prototype's, else what declares the import it
     /// reaches), when the type is as wide as the word and no float: the

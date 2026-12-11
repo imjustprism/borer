@@ -841,9 +841,12 @@ impl Exec<'_, '_> {
     ///
     /// # Returns
     ///
-    /// `(arguments, popped)` in words: the pushed words that are the
-    /// call's, and how many of them it pops.
-    pub(super) fn stack_after(&mut self, instr: &Instruction) -> (u32, u32) {
+    /// `(arguments, popped, how)` in words: the pushed words that are the
+    /// call's, how many of them it pops, and whether the code shows that
+    /// count ([`Popped::Shown`]: the `ret` reached with the stack pointer
+    /// known) or it is read for want of evidence: a cleanup before a
+    /// branch may release a frame or an earlier call's words.
+    pub(super) fn stack_after(&mut self, instr: &Instruction) -> (u32, u32, Popped) {
         /// Most instructions followed after the call.
         const WINDOW: usize = 48;
         /// Largest `add esp`/`sub esp` read as moving arguments: a frame
@@ -930,17 +933,18 @@ impl Exec<'_, '_> {
                         .filter(|bytes| bytes % word == 0)
                         .map(|bytes| bytes / word)
                         .filter(|popped| *popped <= args);
-                    return (args, exact.unwrap_or(args));
+                    return exact
+                        .map_or((args, args, Popped::Assumed), |p| (args, p, Popped::Shown));
                 }
                 (FlowControl::ConditionalBranch | FlowControl::IndirectBranch, _, _) => break,
                 _ => {
                     let args = self.args_pushed().saturating_sub(stated);
-                    return (args, args);
+                    return (args, args, Popped::Assumed);
                 }
             }
         }
         let args = self.args_pushed().saturating_sub(stated);
-        (args, args.saturating_sub(cleaned))
+        (args, args.saturating_sub(cleaned), Popped::Assumed)
     }
 
     /// Returns the direct target of a call or jump.
@@ -2011,20 +2015,15 @@ impl Exec<'_, '_> {
         let reached = target
             .or_else(|| Self::import_slot(instr))
             .or_else(|| self.register_import(instr));
-        let stated = stated_pop(self.ctx, target, reached);
-        let unstated = stated.is_none().then(|| {
-            let (args, popped) = self.stack_after(instr);
-            self.set_args_pushed(args);
-            popped
-        });
+        let (stated, unstated) = self.call_pops(instr, target, reached);
         let cdecl = target
             .filter(|_| self.bitness() == 32 && stated == Some(0) && !self.bodyless(target))
             .and_then(|t| callee_shape(self.ctx, t))
             .is_some_and(|s| s.conv.args.is_empty());
         self.cleaned = cdecl
             .then(|| self.stack_after(instr))
-            .filter(|(args, popped)| *popped == 0 && *args > 0)
-            .map(|(args, _)| args);
+            .filter(|(args, popped, _)| *popped == 0 && *args > 0)
+            .map(|(args, ..)| args);
         self.call_through = direct
             .is_none()
             .then(|| self.through_register(instr))
