@@ -9,7 +9,7 @@
 use crate::common::fixture;
 
 use borer_engine::analysis::classes::fields_tsv;
-use borer_engine::analysis::decompile::{decompile, decompile_named, enum_tables};
+use borer_engine::analysis::decompile::{choice_points, decompile, decompile_named, enum_tables};
 use borer_engine::analysis::render::function_summary;
 use borer_engine::analysis::{Analysis, Derived, Overlay};
 use borer_engine::cancel::Cancel;
@@ -150,6 +150,38 @@ fn a_cut_decompile_answers_only_the_stopped_line() {
             assert_eq!(decompile(&p, &a, &o, e).as_ref(), Some(&stopped));
             assert_eq!(decompile_named(&p, &a, &o, e).as_ref(), Some(&stopped));
         }
+    });
+}
+
+/// A function whose decompilation is built already, uncut, still answers
+/// the stopped line under a raised flag, plain and named: the finishing
+/// passes over the built body are cut too.
+#[test]
+fn a_cut_decompile_whose_item_is_built_answers_the_stopped_line() {
+    let p = fixture();
+    let o = Overlay::default();
+    let fresh = Analysis::compute(&p);
+    let entries = fresh.functions.iter().map(|f| f.entry);
+    let longest = entries.max_by_key(|&e| decompile(&p, &fresh, &o, e).map_or(0, |t| t.len()));
+    let e = longest.expect("the fixture has a function");
+    assert!(
+        decompile(&p, &fresh, &o, e).is_some_and(|t| t.lines().count() > 3),
+        "the function has a body"
+    );
+    let a = Analysis::compute(&p);
+    assert_eq!(
+        choice_points(&p, &a, &o, e),
+        choice_points(&p, &fresh, &o, e)
+    );
+    let flag = Cancel::new();
+    flag.raise();
+    let stopped = format!(
+        "// stopped: time limit: the request's deadline passed before the function at {e:#x} finished decompiling
+"
+    );
+    flag.within(|| {
+        assert_eq!(decompile(&p, &a, &o, e), Some(stopped.clone()));
+        assert_eq!(decompile_named(&p, &a, &o, e), Some(stopped));
     });
 }
 
