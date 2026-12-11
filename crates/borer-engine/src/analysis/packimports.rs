@@ -257,6 +257,13 @@ impl PackImports {
                 Err(why) => refused.push(source, e.line, why),
             }
         }
+        if stated.is_empty() {
+            return Self {
+                by_raw: BTreeMap::new(),
+                rows: 0,
+                refused,
+            };
+        }
         let by_raw = program
             .symbols
             .iter()

@@ -327,6 +327,22 @@ fn each_malformed_row_is_refused_by_its_cause() {
     assert_eq!(calls(&p, &a, "Foo"), ["Foo(1)"]);
 }
 
+/// Packs whose every `proto` row is refused state nothing for the
+/// program, and the report still counts and lists the refusals.
+#[test]
+fn packs_with_only_refused_rows_report_them() {
+    let p = image(Arch::X86_64, &FOO_CALLER, "fake.dll!Foo");
+    let text = rows(&["proto Foo int Foo(int a)"]);
+    let a = Analysis::compute_with(&p, Arc::new(packs(&[&text])));
+    assert_eq!(a.pack_imports.proto("fake.dll!Foo"), None);
+    assert_eq!(
+        pack_imports_tsv(&a.pack_imports, &p, &a.packs),
+        "# pack imports: 0 proto rows, 0 match an import of this program; 1 refused\nline\trefused\nplat.borer:3\tno <module>!<name> before the prototype\n# showing 1 of 1\n"
+    );
+    let a = Analysis::compute_with(&p, Arc::new(packs(&[])));
+    assert_eq!(pack_imports_tsv(&a.pack_imports, &p, &a.packs), "");
+}
+
 /// Rows past [`ROWS_MAX`] are refused unread, and the report lists the
 /// first sixteen refused lines of however many.
 #[test]
