@@ -67,12 +67,13 @@ pub fn next_steps(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> Arc<Vec
 /// Returns the next steps the rules give over a text the caller already
 /// decompiled, built afresh.
 ///
-/// [`next_steps`] memoizes the steps over the plain text ([`decompile`]);
-/// the index reads them over the text with its fields named, so a rule
-/// that reads the text (the layout step) can fire on one and not the
-/// other. The index renders each function once and never asks again, so
-/// they are not memoized: a cell keyed by the whole text would hold every
-/// text the sweep made.
+/// [`next_steps`] memoizes the steps over the laid-out text with its fields
+/// unnamed ([`decompile`]); the index reads them over the text with its
+/// fields named, and the rules that read the text can then differ
+/// ([`decompile_shown_all`](crate::analysis::decompile::decompile_shown_all)
+/// lists how). The index renders each function once and never asks again,
+/// so they are not memoized: a cell keyed by the whole text would hold
+/// every text the sweep made.
 ///
 /// # Arguments
 ///

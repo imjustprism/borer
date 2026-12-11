@@ -187,8 +187,8 @@ fn answered(
 /// it did ([`render::INCOMPLETE_NOTE`]), the `// warn:` line naming what is
 /// known wrong in the text ([`warnings`]), then a `// next:` line per
 /// resource the function's facts point at ([`render::next_steps`]). The
-/// index stores the answer without the signature notes
-/// ([`decompile_shown_all`]).
+/// index stores another form ([`decompile_shown_all`], which lists how it
+/// differs).
 ///
 /// # Arguments
 ///
@@ -241,9 +241,12 @@ enum HeaderFrom<'a> {
     },
 }
 
-/// Returns [`answer_header`]'s lines but the signature notes: the check
-/// line, the note that the analysis ran out of budget, the warning and the
-/// next steps.
+/// Returns the lines under a function's first line but the signature notes.
+///
+/// They are the check line, the note that the analysis ran out of budget,
+/// the warning and the next steps, as `from` reads them: for an answer,
+/// [`answer_header`]'s lines but the signature notes; for the index, its
+/// own ([`decompile_shown_all`]).
 ///
 /// # Arguments
 ///
@@ -363,6 +366,28 @@ fn signature_notes(
 /// same decompilation: no check is rebuilt from the memo, whatever the memo
 /// keeps. Neither the check nor the next lines enter the memo, since
 /// nothing reads a sweep's back.
+///
+/// The form differs from the [`answer`] under the same names in these
+/// ways, and only these:
+///
+/// * a function the check flags has no repair note on its `// warn:` line
+///   and keeps the text the decompiler wrote, where the answer shows the
+///   rendering the repair search picked ([`render::answered_flagged`]);
+/// * the notes on the signature strings the function references
+///   ([`answer_header`]) are left out, so the lines after them are
+///   numbered lower;
+/// * its `// next:` lines read the text with its fields named, where the
+///   answer's read the laid-out text with them unnamed
+///   ([`decompile`](super::decompile)): the layout step can fire on one
+///   and not the other, and so can the switch step, since a parameter an
+///   assert names is renamed only in the named text, and `switch (a2)`
+///   reads `switch (reader)` there, which the step does not take for an
+///   argument. A different count of `// next:` lines moves every line
+///   after them, so a line number `grep` gives can name another line of
+///   the answer.
+///
+/// The index is built under the empty overlay, so it differs further from
+/// an answer under a session's names: see the callers that say so.
 ///
 /// # Arguments
 ///
