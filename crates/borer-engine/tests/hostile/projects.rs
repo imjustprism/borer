@@ -179,7 +179,7 @@ fn a_declaration_over_a_project_of_deep_structs_ends() {
         types,
         ..Project::default()
     };
-    let overlay: Overlay = project.to_overlay().expect("a chain of structs loads");
+    let overlay: Overlay = project.to_overlay().expect("a chain of structs loads").0;
     let read = in_time(move || {
         cdecl::parse("struct B { S0 x; };", &overlay.types, X64).map(|d| d.types.len())
     });
@@ -198,7 +198,7 @@ fn a_project_of_large_arrays_writes_a_small_reclass_project() {
         types: [("Big".to_owned(), big)].into(),
         ..Project::default()
     };
-    let overlay = project.to_overlay().expect("a struct of arrays loads");
+    let overlay = project.to_overlay().expect("a struct of arrays loads").0;
     let text = Section::mapped(".text", 0x1000, 0, 0x10, false, true);
     let p = Program::raw(vec![0xc3; 0x10], Arch::X86_64, 0, Some(0x1000), vec![text]);
     let a = Analysis::compute(&p);

@@ -380,7 +380,7 @@ fn a_project_s_enum_loads_its_values_in_value_order() {
         types: [("State".to_owned(), state)].into(),
         ..Project::default()
     };
-    let overlay = project.to_overlay().expect("the enum loads");
+    let overlay = project.to_overlay().expect("the enum loads").0;
     let Some(UserType::Enum(e)) = overlay.types.get("State") else {
         panic!("State is no enum");
     };

@@ -279,7 +279,8 @@ impl Proto {
     ///
     /// When the text or its spelling is longer than
     /// [`utypes::SPELLING_MAX`], or the text has no parameter list, no
-    /// return type, a type the grammar does not read or stacking more than
+    /// return type, a type the grammar does not read (a C keyword that forms
+    /// no type is a [`KeywordType`]) or stacking more than
     /// [`utypes::PTR_DEPTH_MAX`] pointers, a function-pointer parameter, a
     /// register-level convention, two parameters of one name, a name a
     /// decompiled text cannot carry, `...` before the last parameter, or
@@ -864,8 +865,10 @@ fn tokens(text: &str) -> anyhow::Result<Vec<Tok>> {
 /// # Errors
 ///
 /// When no word leads, a word follows a pointer (`char * const` reads,
-/// `char * x y` does not), a word is not an identifier or identifiers
-/// joined by `::`, or the pointers pass [`utypes::PTR_DEPTH_MAX`].
+/// `char * x y` does not), a word is a C keyword that forms no type
+/// ([`KeywordType`]; `register` is read and kept), a word is not an
+/// identifier or identifiers joined by `::`, or the pointers pass
+/// [`utypes::PTR_DEPTH_MAX`].
 fn type_of(toks: &[Tok], text: &str) -> anyhow::Result<CType> {
     let shown = || crate::text::quoted(text);
     let mut words: Vec<&str> = Vec::new();
@@ -886,6 +889,16 @@ fn type_of(toks: &[Tok], text: &str) -> anyhow::Result<CType> {
     }
     if words.is_empty() || words.iter().all(|w| matches!(*w, "const" | "volatile")) {
         return Err(anyhow::anyhow!("{} states no type", shown()));
+    }
+    if let Some(word) = words
+        .iter()
+        .find(|w| utypes::KEYWORDS.contains(w) && !TYPE_KEYWORDS.contains(w) && **w != "register")
+    {
+        return Err(KeywordType {
+            word: (*word).to_owned(),
+            shown: shown(),
+        }
+        .into());
     }
     if let Some(bad) = words
         .iter()
@@ -927,24 +940,40 @@ fn is_qualified(word: &str) -> bool {
 ///
 /// * `word` - The word.
 fn is_type_word(word: &str) -> bool {
-    matches!(
-        word,
-        "const"
-            | "volatile"
-            | "struct"
-            | "union"
-            | "enum"
-            | "unsigned"
-            | "signed"
-            | "short"
-            | "long"
-            | "int"
-            | "char"
-            | "void"
-            | "float"
-            | "double"
-    ) || typelib::pass_of(word, 64, BinaryFormat::Pe).is_some()
+    TYPE_KEYWORDS.contains(&word) || typelib::pass_of(word, 64, BinaryFormat::Pe).is_some()
 }
+
+/// The C keywords that form a type.
+const TYPE_KEYWORDS: [&str; 14] = [
+    "const", "volatile", "struct", "union", "enum", "unsigned", "signed", "short", "long", "int",
+    "char", "void", "float", "double",
+];
+
+/// A C keyword that forms no type written where a type word stands:
+/// `int f(goto x)`, `int f(return *p)`.
+///
+/// The one refusal of [`Proto::parse`] with a type of its own, so a reader
+/// of prototypes saved before it was refused can tell it from the rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeywordType {
+    /// The keyword.
+    pub word: String,
+    /// The declaration it stands in, quoted for the message.
+    shown: String,
+}
+
+impl std::fmt::Display for KeywordType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is a C keyword, not a type word, in {}",
+            crate::text::quoted(&self.word),
+            self.shown
+        )
+    }
+}
+
+impl std::error::Error for KeywordType {}
 
 /// Tells whether the last token before `(` is the function's optional name
 /// rather than the return type's own word.
@@ -1040,7 +1069,7 @@ fn check_name(name: &str, text: &str) -> anyhow::Result<()> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{CType, CallConv, Proto, Var, VarKey};
+    use super::{CType, CallConv, KeywordType, Proto, Var, VarKey};
     use crate::analysis::typelib::Pass;
     use crate::analysis::utypes::{TypeExpr, UserType, build_enum, build_struct};
     use crate::program::BinaryFormat;
@@ -1092,6 +1121,39 @@ mod tests {
         assert!(err("int f(int $x)").contains("no type or name"));
         let many = format!("int f({})", vec!["int"; 40].join(", "));
         assert!(err(&many).contains("most"));
+    }
+
+    /// A C keyword that forms no type is refused where a type word stands,
+    /// naming the word; the keywords that form one, `register`, and a
+    /// storage class before the declaration still read.
+    #[test]
+    fn a_keyword_is_no_type_word() {
+        let refused = |t: &str| {
+            let e = Proto::parse(t).expect_err(t);
+            e.downcast_ref::<KeywordType>()
+                .map(|k| (k.word.clone(), e.to_string()))
+                .expect(t)
+        };
+        let (word, said) = refused("int f(goto x)");
+        assert_eq!(word, "goto");
+        assert_eq!(
+            said,
+            "'goto' is a C keyword, not a type word, in 'int f(goto x)'"
+        );
+        assert_eq!(refused("int f(return *p)").0, "return");
+        assert_eq!(refused("sizeof f(int a)").0, "sizeof");
+        let kept = Proto::parse("int f(register int x)").expect("register");
+        assert_eq!(kept.params[0].ty.spell(), "register int");
+        assert_eq!(kept.params[0].name, "x");
+        let wide = Proto::parse("unsigned long long f(void)").expect("unsigned long long");
+        assert_eq!(
+            wide.ret.map(|t| t.spell()).as_deref(),
+            Some("unsigned long long")
+        );
+        let tagged = Proto::parse("struct S *f(void)").expect("struct S *");
+        assert_eq!(tagged.ret.map(|t| t.spell()).as_deref(), Some("struct S *"));
+        let ext = Proto::parse("extern int f(int a)").expect("extern");
+        assert_eq!(ext.spell(), "int (int a)");
     }
 
     /// A namespace-qualified class is one type word and spells back.

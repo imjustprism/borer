@@ -129,6 +129,14 @@ pub(crate) fn short_enough(what: &str, text: &str) -> anyhow::Result<()> {
     ))
 }
 
+/// The C keywords, which no identifier the text prints may spell.
+pub(crate) const KEYWORDS: [&str; 32] = [
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
+    "enum", "extern", "float", "for", "goto", "if", "int", "long", "register", "return", "short",
+    "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
+    "volatile", "while",
+];
+
 /// Tells whether `text` is an identifier a name may take: a letter or `_`
 /// first, then letters, digits or `_`, at most [`crate::text::OUTSIDE_MAX`]
 /// of them.

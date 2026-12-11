@@ -181,7 +181,7 @@ fn stated_fields_round_trip_through_json() {
     });
     std::fs::write(&path, typed.to_string()).expect("the project is writable");
     let loaded = ProjectFile::load(&path.to_string_lossy())
-        .and_then(|pf| pf.to_overlay())
+        .and_then(|pf| pf.to_overlay().map(|(o, _)| o))
         .expect("loads");
     let spelled: Vec<(u64, String)> = loaded
         .fields
@@ -199,7 +199,8 @@ fn stated_fields_round_trip_through_json() {
     );
     let again = ProjectFile::from_overlay("bin", None, &loaded)
         .to_overlay()
-        .expect("loads");
+        .expect("loads")
+        .0;
     assert_eq!(again.fingerprint(), loaded.fingerprint());
     assert_ne!(loaded.fingerprint(), Overlay::default().fingerprint());
     let plain = serde_json::to_string(&ProjectFile::from_overlay("bin", None, &Overlay::default()))
@@ -217,7 +218,7 @@ fn a_hostile_project_refuses_its_stated_fields() {
             serde_json::json!({"program": "b", "names": {}, "comments": {}, "fields": fields});
         serde_json::from_value::<ProjectFile>(file)
             .map_err(|e| e.to_string())
-            .and_then(|pf| pf.to_overlay())
+            .and_then(|pf| pf.to_overlay().map(|(o, _)| o))
     };
     for (fields, says) in [
         (

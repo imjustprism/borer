@@ -35,7 +35,7 @@ fn overlay_round_trip_through_json() {
     let loaded = ProjectFile::load(path).unwrap();
     assert_eq!(loaded.program, "D:/some/binary.exe");
     assert_eq!(loaded.sha256, Some(identity(b"abc")));
-    let restored = loaded.to_overlay().unwrap();
+    let restored = loaded.to_overlay().unwrap().0;
     assert_eq!(restored.names, o.names);
     assert_eq!(restored.comments, o.comments);
 }
@@ -50,7 +50,7 @@ fn empty_overlay_round_trip() {
     pf.save(path.to_str().unwrap(), borer::output::Existing::Replace)
         .unwrap();
     let loaded = ProjectFile::load(path.to_str().unwrap()).unwrap();
-    assert!(loaded.to_overlay().unwrap().names.is_empty());
+    assert!(loaded.to_overlay().unwrap().0.names.is_empty());
 }
 
 /// User-defined types and their applications survive a save/load round
@@ -73,7 +73,7 @@ fn types_round_trip_through_json() {
         .save(path.to_str().unwrap(), borer::output::Existing::Replace)
         .unwrap();
     let loaded = ProjectFile::load(path.to_str().unwrap()).unwrap();
-    let restored = loaded.to_overlay().unwrap();
+    let restored = loaded.to_overlay().unwrap().0;
     assert_eq!(restored.types, o.types);
     assert_eq!(restored.applied, o.applied);
 
@@ -81,7 +81,7 @@ fn types_round_trip_through_json() {
     let path = dir.join("old.json");
     std::fs::write(&path, old).unwrap();
     let loaded = ProjectFile::load(path.to_str().unwrap()).unwrap();
-    assert!(loaded.to_overlay().unwrap().types.is_empty());
+    assert!(loaded.to_overlay().unwrap().0.types.is_empty());
 }
 
 /// An enum survives a save/load round trip with its applications, which
@@ -106,7 +106,7 @@ fn an_enum_round_trips_through_json() {
         .save(path.to_str().unwrap(), borer::output::Existing::Replace)
         .unwrap();
     let loaded = ProjectFile::load(path.to_str().unwrap()).unwrap();
-    let restored = loaded.to_overlay().unwrap();
+    let restored = loaded.to_overlay().unwrap().0;
     assert_eq!(restored.types, o.types);
     assert_eq!(restored.applied, o.applied);
 }
@@ -164,7 +164,8 @@ fn a_project_refuses_keys_that_are_not_addresses() {
         "decimal.json",
         r#"{"program":"b","names":{"5368713316":"dec","0x140001070":"hex"},"comments":{}}"#,
     )
-    .unwrap();
+    .unwrap()
+    .0;
     assert_eq!(
         decimal.names.into_iter().collect::<Vec<_>>(),
         vec![
@@ -500,7 +501,8 @@ fn prototypes_and_variables_round_trip_through_json() {
     let restored = ProjectFile::load(path.to_str().unwrap())
         .unwrap()
         .to_overlay()
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(restored.prototypes, o.prototypes);
     assert_eq!(restored.vars, o.vars);
     assert_eq!(restored.fingerprint(), o.fingerprint());
@@ -543,7 +545,7 @@ fn prototypes_and_variables_round_trip_through_json() {
 /// What the load answered, or `None` when it took over ten seconds.
 fn loaded_in_time(pf: ProjectFile) -> Option<Result<Overlay, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(pf.to_overlay()).is_ok());
+    std::thread::spawn(move || tx.send(pf.to_overlay().map(|(o, _)| o)).is_ok());
     rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
 }
 
@@ -646,7 +648,7 @@ fn loaded(tables: serde_json::Value) -> Result<Overlay, String> {
     }
     serde_json::from_value::<ProjectFile>(file)
         .map_err(|e| e.to_string())
-        .and_then(|pf| pf.to_overlay())
+        .and_then(|pf| pf.to_overlay().map(|(o, _)| o))
 }
 
 /// A project whose struct holds itself by value is refused, naming the
@@ -810,7 +812,7 @@ fn a_project_too_long_indented_is_saved_unindented() {
     }
     let saved =
         ProjectFile::from_overlay("b", None, &o).save(&path, borer::output::Existing::Replace);
-    let loaded = ProjectFile::load(&path).and_then(|pf| pf.to_overlay());
+    let loaded = ProjectFile::load(&path).and_then(|pf| pf.to_overlay().map(|(o, _)| o));
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(saved, Ok(()));
     assert_eq!(loaded.map(|o| o.types.len()), Ok(4096));

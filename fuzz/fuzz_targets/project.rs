@@ -23,7 +23,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(project) = serde_json::from_slice::<Project>(data) else {
         return;
     };
-    let Ok(overlay) = project.to_overlay() else {
+    let Ok((overlay, _)) = project.to_overlay() else {
         return;
     };
     let text = Section::mapped(".text", 0x1000, 0, 0x10, false, true);

@@ -621,7 +621,10 @@ impl BorerServer {
                 );
             } else if let Err(e) = overlay {
                 eprintln!("borer: the handed-over project's types: {e}");
-            } else if let Ok(o) = overlay {
+            } else if let Ok((o, skipped)) = overlay {
+                for note in skipped {
+                    eprintln!("borer: the handed-over project skipped {note}");
+                }
                 let word = if self.loaded().is_some_and(|p| p.is_64) {
                     8
                 } else {

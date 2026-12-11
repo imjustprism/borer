@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 
 use super::edit::{self, Edit, Force, Plan};
-use super::protos::{PROTOTYPES_MAX, Proto, VARS_MAX, Var, VarKey};
+use super::protos::{KeywordType, PROTOTYPES_MAX, Proto, VARS_MAX, Var, VarKey};
 use super::stated::Field;
 use super::utypes::{
     APPLIED_MAX, ENUM_VALUES_MAX, FIELDS_MAX, TYPES_MAX, TypeExpr, UserField, UserType,
@@ -635,20 +635,24 @@ impl Project {
     /// field of is left out, and two keys that read as one class once
     /// escaped to a line refuse the file, as two keys of one address do. A
     /// function the file states no variable of is left out too, so the
-    /// overlay counts its variables as a session does, one a variable.
+    /// overlay counts its variables as a session does, one a variable. A
+    /// prototype naming a C keyword as a type word
+    /// ([`KeywordType`]), which a file saved before that was
+    /// refused may hold, is left out and named rather than refusing the file.
     ///
     /// # Returns
     ///
-    /// The overlay.
+    /// The overlay, and one `prototype at 0x0 (why)` entry per prototype
+    /// left out, in address order.
     ///
     /// # Errors
     ///
     /// When a table states more than an overlay holds, a key is not an
     /// address or two keys name one address or one class, an applied type,
-    /// a prototype, a variable or a class's field does not parse, a defined
-    /// type's or a field's references do not resolve, or the request's
-    /// deadline passed.
-    pub fn to_overlay(&self) -> Result<Overlay, String> {
+    /// a prototype (but for the one left out above), a variable or a
+    /// class's field does not parse, a defined type's or a field's
+    /// references do not resolve, or the request's deadline passed.
+    pub fn to_overlay(&self) -> Result<(Overlay, Vec<String>), String> {
         self.counted()?;
         let mut applied: BTreeMap<u64, TypeExpr> = BTreeMap::new();
         for (va, (_, v)) in keyed("applied", &self.applied)? {
@@ -661,10 +665,17 @@ impl Project {
             applied.insert(va, ty);
         }
         let mut prototypes = BTreeMap::new();
+        let mut skipped = Vec::new();
         for (va, (_, text)) in keyed("prototypes", &self.prototypes)? {
-            let proto =
-                Proto::parse(text).map_err(|e| format!("the prototype stated at {va:#x}: {e}"))?;
-            prototypes.insert(va, proto);
+            match Proto::parse(text) {
+                Ok(proto) => {
+                    prototypes.insert(va, proto);
+                }
+                Err(e) if e.downcast_ref::<KeywordType>().is_some() => {
+                    skipped.push(format!("prototype at {va:#x} ({e})"));
+                }
+                Err(e) => return Err(format!("the prototype stated at {va:#x}: {e}")),
+            }
         }
         let mut vars: BTreeMap<u64, BTreeMap<VarKey, Var>> = BTreeMap::new();
         for (va, (_, table)) in keyed("vars", &self.vars)? {
@@ -720,7 +731,7 @@ impl Project {
         };
         super::utypes::validate(&o.types, &o.applied).map_err(|e| e.to_string())?;
         super::stated::validate(&o)?;
-        crate::cancel::Cancel::whole(o)
+        crate::cancel::Cancel::whole((o, skipped))
     }
 
     /// Checks that every table of the project stays within its entry cap,
@@ -1153,7 +1164,7 @@ pub fn admit(
     if foreign && !force {
         return Err(refusal(program, file, (identity, &saved_for)).into());
     }
-    let mut loaded = file.to_overlay().map_err(anyhow::Error::msg)?;
+    let (mut loaded, mut left_out) = file.to_overlay().map_err(anyhow::Error::msg)?;
     let word: u64 = if program.is_64 { 8 } else { 4 };
     super::utypes::laid_at(&loaded.types, word).map_err(|e| {
         anyhow::anyhow!(
@@ -1161,7 +1172,7 @@ pub fn admit(
             short_path(&loaded_path)
         )
     })?;
-    let mut left_out = keep_placeable(&mut loaded, program);
+    left_out.extend(keep_placeable(&mut loaded, program));
     let placed = left_out.len();
     let room = LEFT_OUT_SHOWN.saturating_sub(placed);
     let skipped = placed.saturating_add(settable::keep_settable(&mut loaded, room, &mut left_out));
@@ -1455,13 +1466,15 @@ mod tests {
             .into(),
             ..Project::default()
         };
-        let first = initial.to_overlay().expect("first load");
+        let first = initial.to_overlay().expect("first load").0;
         let second = Project::from_overlay("b", None, &first)
             .to_overlay()
-            .expect("second load");
+            .expect("second load")
+            .0;
         let third = Project::from_overlay("b", None, &second)
             .to_overlay()
-            .expect("third load");
+            .expect("third load")
+            .0;
         assert_eq!(first.names, second.names);
         assert_eq!(first.comments, second.comments);
         assert_eq!(second.names, third.names);
@@ -1469,6 +1482,39 @@ mod tests {
         assert_eq!(
             first.names.get(&0x1000).map(String::as_str),
             Some(r"C:\temp\sample.exe")
+        );
+    }
+
+    /// A saved prototype naming a C keyword as a type word is left out and
+    /// named, and the rest of the file loads; any other prototype that
+    /// does not parse still refuses the file.
+    #[test]
+    fn a_saved_prototype_with_a_keyword_type_is_left_out() {
+        let project = |bad: &str| Project {
+            prototypes: [
+                ("0x1000".to_owned(), bad.to_owned()),
+                ("0x1010".to_owned(), "int (int a)".to_owned()),
+            ]
+            .into(),
+            ..Project::default()
+        };
+        let (overlay, skipped) = project("int (goto x)")
+            .to_overlay()
+            .expect("the file loads");
+        assert_eq!(
+            overlay.prototypes.raw().keys().copied().collect::<Vec<_>>(),
+            [0x1010]
+        );
+        assert_eq!(
+            skipped,
+            ["prototype at 0x1000 ('goto' is a C keyword, not a type word, in 'int (goto x)')"]
+        );
+        let refused = project("int (int $x)")
+            .to_overlay()
+            .expect_err("a prototype that does not parse loaded");
+        assert!(
+            refused.starts_with("the prototype stated at 0x1000: "),
+            "{refused}"
         );
     }
 
@@ -1487,7 +1533,7 @@ mod tests {
             .into(),
             ..Project::default()
         };
-        let overlay = project.to_overlay().expect("a deep local loads");
+        let overlay = project.to_overlay().expect("a deep local loads").0;
         let vars = overlay.vars.get(&0x1000).expect("the function's vars");
         assert_eq!(
             vars.get(&VarKey::Slot(-0x18000)).map(|v| v.name.as_str()),

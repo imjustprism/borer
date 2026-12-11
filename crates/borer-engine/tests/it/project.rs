@@ -67,7 +67,7 @@ const SAVED: &str = r#"{
 #[test]
 fn a_project_round_trips_through_its_json_byte_for_byte() {
     let read = Project::from_json(SAVED.as_bytes()).expect("the file reads");
-    let overlay = read.to_overlay().expect("the overlay holds it");
+    let overlay = read.to_overlay().expect("the overlay holds it").0;
     assert_eq!(
         overlay.names.get(&0x1_4000_1000).map(String::as_str),
         Some("main")

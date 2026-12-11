@@ -39,6 +39,7 @@ mod gotos;
 mod print;
 mod wrap;
 
+pub(super) use crate::analysis::utypes::KEYWORDS;
 pub(super) use build::build;
 pub(super) use check::{Holds, Violation, check};
 /// Reads the structurer's text into the tree, wraps its guarded regions,
@@ -101,14 +102,6 @@ impl Prov {
 /// keyword.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct Ident(String);
-
-/// The C keywords [`Ident::new`] refuses.
-pub(super) const KEYWORDS: [&str; 32] = [
-    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
-    "enum", "extern", "float", "for", "goto", "if", "int", "long", "register", "return", "short",
-    "signed", "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void",
-    "volatile", "while",
-];
 
 /// The keywords C99, C11 and C23 add, with the names `<stdbool.h>`
 /// defines.
