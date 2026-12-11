@@ -392,3 +392,207 @@ fn fitting_twice_gives_the_same_bytes() {
         pack_imports_tsv(&second, &p, &packs)
     );
 }
+
+/// Builds a PE-shaped image whose code at [`ENTRY`] is `caller`, padded
+/// with `int3` to 0x401020, then each of `thunks` padded to the next 0x10,
+/// importing `fake.dll!Foo` at [`SLOT`].
+///
+/// # Arguments
+///
+/// * `arch` - [`Arch::X86`] or [`Arch::X86_64`].
+/// * `caller` - The calling function's bytes, under 0x20 of them.
+/// * `thunks` - Each thunk's bytes, under 0x10 of them.
+fn thunked(arch: Arch, caller: &[u8], thunks: &[&[u8]]) -> Program {
+    let mut code = caller.to_vec();
+    code.resize(0x20, 0xcc);
+    for t in thunks {
+        code.extend_from_slice(t);
+        code.resize(code.len().next_multiple_of(0x10), 0xcc);
+    }
+    image(arch, &code, "fake.dll!Foo")
+}
+
+/// `jmp [0x402000]` on 32-bit x86, a thunk of the import at [`SLOT`].
+const X86_THUNK: [u8; 6] = [0xff, 0x25, 0x00, 0x20, 0x40, 0x00];
+
+/// A prototype the project states at an import's thunk is the import's,
+/// at a call through the thunk and at a call through the slot alike, and
+/// wins over the pack's row for it.
+///
+/// `push 2; push 1; call [slot]; push 4; push 3; call thunk; mov
+/// eax,[esp+4]; ret` on 32-bit x86, the pack stating `int __cdecl Foo(int
+/// a)` and the project `int __stdcall Foo(int a, int b)` at the thunk:
+/// each call passes two words and pops them, so the function returns its
+/// own first argument. Read by the pack's row, neither call would pop and
+/// the function would return the 1 pushed first.
+#[test]
+fn a_prototype_at_the_thunk_is_the_import_s_at_both_call_shapes() {
+    let caller = [
+        0x6a, 0x02, // ASM: push 2
+        0x6a, 0x01, // ASM: push 1
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x6a, 0x04, // ASM: push 4
+        0x6a, 0x03, // ASM: push 3
+        0xe8, 0x0d, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86, &caller, &[&X86_THUNK[..]]);
+    let row = rows(&["proto fake.dll!Foo int __cdecl Foo(int a)"]);
+    let mut o = Overlay::default();
+    o.prototypes.insert(
+        0x40_1020,
+        Proto::parse("int __stdcall Foo(int a, int b)").expect("reads"),
+    );
+    let (_, text) = text(&p, packs(&[&row]), &o);
+    for line in [
+        "extern int Foo(int a, int b);",
+        "Foo(1, 2);",
+        "Foo(3, 4);",
+        "return a1;",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
+    assert!(!text.contains("extern int Foo(int a);"), "{text}");
+}
+
+/// Two thunks of one import stating different prototypes state nothing
+/// for it, and the pack's row for it is not read either.
+///
+/// `sub rsp,0x28; mov ecx,1; call [slot]; call thunk1; call thunk2; add
+/// rsp,0x28; ret` on x86-64, the thunks stating `int Foo(void)` and `int
+/// Foo(int a, int b, int c)`, the pack `int Foo(void)`: the text is the
+/// one nothing states, which passes the register set. Read by the first
+/// thunk's prototype or the pack's row, every call would pass nothing.
+#[test]
+fn thunks_that_disagree_state_nothing_for_their_import() {
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xb9, 0x01, 0x00, 0x00, 0x00, // ASM: mov ecx,1
+        0xff, 0x15, 0xf1, 0x0f, 0x00, 0x00, // ASM: call [rip+0xff1]
+        0xe8, 0x0c, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0xe8, 0x17, 0x00, 0x00, 0x00, // ASM: call 0x401030
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let first = [0xff, 0x25, 0xda, 0x0f, 0x00, 0x00]; // ASM: jmp [rip+0xfda]
+    let second = [0xff, 0x25, 0xca, 0x0f, 0x00, 0x00]; // ASM: jmp [rip+0xfca]
+    let p = thunked(Arch::X86_64, &caller, &[&first[..], &second[..]]);
+    let row = rows(&["proto fake.dll!Foo int Foo(void)"]);
+    let mut o = Overlay::default();
+    o.prototypes
+        .insert(0x40_1020, Proto::parse("int Foo(void)").expect("reads"));
+    o.prototypes.insert(
+        0x40_1030,
+        Proto::parse("int Foo(int a, int b, int c)").expect("reads"),
+    );
+    let (_, stated) = text(&p, packs(&[&row]), &o);
+    let (_, bare) = text(&p, packs(&[]), &Overlay::default());
+    assert!(bare.contains("Foo(1"), "{bare}");
+    assert!(!stated.contains("extern "), "{stated}");
+    assert_eq!(stated, bare);
+}
+
+/// An edit of the prototype at an import's thunk lets go of the text of a
+/// caller that calls through the slot and never names the thunk.
+///
+/// The caller is `sub rsp,0x28; mov ecx,1; call [slot]; add rsp,0x28;
+/// ret` on x86-64; an exported function at 0x401030 calls the thunk, so
+/// the thunk is a function of the program.
+#[test]
+fn an_edit_at_the_thunk_reaches_a_caller_through_the_slot() {
+    use borer_engine::analysis::edit::{Edit, Force, commit, plan};
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xb9, 0x01, 0x00, 0x00, 0x00, // ASM: mov ecx,1
+        0xff, 0x15, 0xf1, 0x0f, 0x00, 0x00, // ASM: call [rip+0xff1]
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let thunk = [0xff, 0x25, 0xda, 0x0f, 0x00, 0x00]; // ASM: jmp [rip+0xfda]
+    let other = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xe8, 0xe7, 0xff, 0xff, 0xff, // ASM: call 0x401020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let mut p = thunked(Arch::X86_64, &caller, &[&thunk[..], &other[..]]);
+    p.symbols.push(Symbol {
+        name: "other".to_owned(),
+        addr: 0x40_1030,
+        kind: SymbolKind::Export,
+    });
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    let before = decompile(&p, &a, &o, ENTRY).expect("decompiles");
+    assert!(!before.contains("extern "), "{before}");
+    let edits = [Edit::Proto {
+        entry: 0x40_1020,
+        proto: Proto::parse("int Foo(int a)").expect("reads"),
+    }];
+    let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
+    commit(&p, &a, &mut o, &made).expect("committed");
+    let after = decompile(&p, &a, &o, ENTRY).expect("decompiles");
+    assert!(after.contains("\nextern int Foo(int a);\n"), "{after}");
+}
+
+/// On ARM32 a prototype stated at a thunk sets the call's arity only when
+/// every parameter is one word.
+///
+/// One that is not reads as nothing stated: the call reads registers by
+/// parameter position, which a 64-bit value would put off by a register
+/// pair.
+///
+/// `push {lr}; movs r0,#5; movs r1,#0; movs r2,#0; movs r3,#7; bl thunk;
+/// pop {pc}` in Thumb, the thunk loading `pc` from the slot.
+#[test]
+fn a_prototype_of_a_wide_value_states_nothing_on_arm32() {
+    use borer_engine::isa::a32::{Mode, Modes};
+    use borer_engine::program::Section;
+    let halves = [
+        0xb500, // ASM: push {lr}
+        0x2005, // ASM: movs r0,#5
+        0x2100, // ASM: movs r1,#0
+        0x2200, // ASM: movs r2,#0
+        0x2307, // ASM: movs r3,#7
+        0xf000, 0xf809, // ASM: bl 0x10020
+        0xbd00, // ASM: pop {pc}
+        0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00, 0xbf00, // ASM: nop
+        0xf242, 0x0c00, // ASM: movw r12,#0x2000
+        0xf2c0, 0x0c01, // ASM: movt r12,#0x1
+        0xf8dc, 0xf000u16, // ASM: ldr.w pc,[r12]
+    ];
+    let mut bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+    bytes.resize(0x2004, 0);
+    let mut p = Program::raw(
+        bytes,
+        Arch::Arm,
+        0x8000,
+        Some(0x1_0000),
+        vec![
+            Section::mapped(".text", 0x1_0000, 0, 0x1000, false, true),
+            Section::mapped(".idata", 0x1_2000, 0x2000, 4, false, false),
+        ],
+    );
+    p.format = BinaryFormat::Pe;
+    p.modes = Modes::from_marks(vec![(0x1_0000, Mode::Thumb)]);
+    p.symbols = vec![Symbol {
+        name: "fake.dll!Foo".to_owned(),
+        addr: 0x1_2000,
+        kind: SymbolKind::Import,
+    }];
+    let a = Analysis::compute(&p);
+    let at_thunk = |proto: Option<&str>| {
+        let mut o = Overlay::default();
+        if let Some(text) = proto {
+            o.prototypes
+                .insert(0x1_0020, Proto::parse(text).expect("reads"));
+        }
+        decompile(&p, &a, &o, 0x1_0000).expect("decompiles")
+    };
+    let bare = at_thunk(None);
+    let one = at_thunk(Some("int Foo(int a)"));
+    assert!(one.contains("Foo(5)"), "{one}");
+    assert!(!bare.contains("Foo(5)"), "{bare}");
+    assert_eq!(at_thunk(Some("int Foo(int a, int64_t b)")), bare);
+}

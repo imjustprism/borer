@@ -129,6 +129,10 @@ pub(crate) struct ImportNames {
     by_addr: BTreeMap<u64, String>,
     /// The raw symbol name of the first import carrying each demangled name.
     by_name: BTreeMap<String, String>,
+    /// The entries of the thunks jumping through each slot, in address
+    /// order, so a prototype stated at any of them is found per import
+    /// ([`stated_import`]).
+    pub(in crate::analysis::decompile) thunks: BTreeMap<u64, Vec<u64>>,
 }
 
 /// Returns the import name tables of the program, built the first time.
@@ -170,7 +174,17 @@ pub(crate) fn import_tables(
                 .entry(crate::search::demangled_name(&s.name))
                 .or_insert_with(|| s.name.clone());
         }
-        ImportNames { by_addr, by_name }
+        let mut thunks: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for f in &analysis.functions {
+            if let Some(slot) = f.thunk {
+                thunks.entry(slot).or_default().push(f.entry);
+            }
+        }
+        ImportNames {
+            by_addr,
+            by_name,
+            thunks,
+        }
     })
 }
 
@@ -199,8 +213,8 @@ pub(in crate::analysis::decompile) fn import_prototype(
 /// Returns the prototype of the import a call or jump reaches: the arity
 /// a call passes and who pops it.
 ///
-/// A prototype the project states at the thunk or slot reached
-/// ([`stated_import`]) wins ([`stated_prototype`]). Else the import's raw
+/// A prototype stated for the import ([`stated_import`]) wins
+/// ([`stated_prototype`]). Else the import's raw
 /// symbol name carries it: an MSVC-mangled name states the parameters and
 /// the calling convention outright, and a C name is looked up in the SDK
 /// table ([`crate::analysis::prototypes::declared`]), which says how the
@@ -241,7 +255,7 @@ pub(crate) fn prototype_at(
                     .map(|d| library_prototype(d, bitness, format))
             })
     });
-    match raw.and_then(|r| stated_import(analysis, overlay, r, reached)) {
+    match raw.and_then(|r| stated_import(program, analysis, overlay, names, r, reached)) {
         Some(p) => stated_prototype(p, &overlay.types, bitness, format, base),
         None => base,
     }

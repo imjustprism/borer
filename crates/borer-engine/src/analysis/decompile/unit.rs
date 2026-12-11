@@ -673,7 +673,7 @@ fn declaration(
         .into_iter()
         .flatten()
         .find_map(
-            |r| match declared_at(analysis, overlay, &names, program.format, r) {
+            |r| match declared_at(program, analysis, overlay, &names, r) {
                 Some(Stated(p)) => Some(p),
                 Some(lift::Declared::Library(_)) | None => None,
             },

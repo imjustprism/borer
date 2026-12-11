@@ -187,18 +187,17 @@ impl<'a> Declared<'a> {
 
 /// Returns what declares the import a call reaches.
 ///
-/// That is a prototype the project states at the thunk or slot reached,
-/// else a pack's row for the import ([`stated_import`]), else the type
-/// library's row for the import's name.
+/// That is a prototype stated for the import ([`stated_import`]), else the
+/// type library's row for the import's name.
 ///
 /// # Arguments
 ///
-/// * `analysis` - The analysis, for a thunk's name.
-/// * `overlay` - The overlay, whose prototypes are read through
+/// * `program` - The loaded image, for its format and architecture.
+/// * `analysis` - The analysis, for a thunk's name and slot.
+/// * `overlay` - The overlay, whose prototypes are read by key through
 ///   [`crate::analysis::reads::Tracked::get`], so an edit of one lets go of
 ///   the texts that read it.
 /// * `names` - The import name tables ([`import_tables`]).
-/// * `format` - The calling binary's format, which picks the platform.
 /// * `reached` - The callee's entry or the import slot the call goes
 ///   through.
 ///
@@ -207,45 +206,128 @@ impl<'a> Declared<'a> {
 /// The declaration, or `None` when `reached` is no import, or one nothing
 /// declares for the binary's platform.
 pub(crate) fn declared_at<'a>(
+    program: &Program,
     analysis: &'a crate::analysis::Analysis,
     overlay: &'a crate::analysis::Overlay,
     names: &ImportNames,
-    format: BinaryFormat,
     reached: u64,
 ) -> Option<Declared<'a>> {
     let raw = import_raw(analysis, names, reached)?;
-    match stated_import(analysis, overlay, raw, reached) {
+    match stated_import(program, analysis, overlay, names, raw, reached) {
         Some(p) => Some(Declared::Stated(p)),
-        None => typelib::declared(crate::analysis::bare_name(raw), format).map(Declared::Library),
+        None => typelib::declared(crate::analysis::bare_name(raw), program.format)
+            .map(Declared::Library),
     }
 }
 
-/// Returns the prototype stated for an import: the project's at its
-/// thunk or slot, else a pack's row for it.
+/// What the project states for one import ([`project_stated`]).
+enum Project<'a> {
+    /// One prototype, at the slot or at every thunk of it that has one.
+    Stated(&'a Proto),
+    /// Thunks of the slot carry prototypes that differ: what the user
+    /// means is not known, so nothing is stated, a pack's row included.
+    Ambiguous,
+    /// No prototype at the slot or any thunk of it.
+    Unstated,
+}
+
+/// Returns what the project states for the import a call reaches, the
+/// same whether the call goes through the slot or a thunk of it.
 ///
-/// A prototype at the entry of a function of the program's own is that
-/// function's, not an import's, so only a slot (in no function) or a thunk
-/// counts. The caller checks that `reached` is an import.
+/// The prototype at the slot wins; else the one the slot's thunks agree
+/// on. A prototype at the entry of a function of the program's own is
+/// that function's, not an import's, so such a function reaches no slot.
+/// Each prototype is read by key: the slot's, then each thunk's.
 ///
 /// # Arguments
 ///
+/// * `analysis` - The analysis, for the function at `reached`.
+/// * `overlay` - The overlay holding the prototypes.
+/// * `names` - The import name tables, with each slot's thunks.
+/// * `reached` - The thunk's entry or the slot.
+fn project_stated<'a>(
+    analysis: &crate::analysis::Analysis,
+    overlay: &'a crate::analysis::Overlay,
+    names: &ImportNames,
+    reached: u64,
+) -> Project<'a> {
+    let slot = match analysis.function(reached).map(|f| f.thunk) {
+        Some(Some(slot)) => slot,
+        Some(None) => return Project::Unstated,
+        None => reached,
+    };
+    if let Some(p) = overlay.prototypes.get(&slot) {
+        return Project::Stated(p);
+    }
+    let mut found: Option<&Proto> = None;
+    for t in names.thunks.get(&slot).into_iter().flatten() {
+        match (overlay.prototypes.get(t), found) {
+            (Some(p), Some(q)) if p != q => return Project::Ambiguous,
+            (Some(p), _) => found = Some(p),
+            (None, _) => {}
+        }
+    }
+    found.map_or(Project::Unstated, Project::Stated)
+}
+
+/// Returns the prototype stated for an import: the project's
+/// ([`project_stated`]), else a pack's row for it, when the target can
+/// count its parameters ([`counts_on`]).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image, for its architecture and format.
 /// * `analysis` - The analysis, for the function at `reached` and the
 ///   packs' rows.
-/// * `overlay` - The overlay holding the prototypes.
+/// * `overlay` - The overlay holding the prototypes and user types.
+/// * `names` - The import name tables ([`import_tables`]).
 /// * `raw` - The import's symbol name ([`import_raw`]).
 /// * `reached` - The thunk's entry or the slot.
+///
+/// # Returns
+///
+/// The prototype, or `None` when nothing is stated, the thunks disagree,
+/// or the target cannot count what is stated.
 pub(in crate::analysis::decompile) fn stated_import<'a>(
+    program: &Program,
     analysis: &'a crate::analysis::Analysis,
     overlay: &'a crate::analysis::Overlay,
+    names: &ImportNames,
     raw: &str,
     reached: u64,
 ) -> Option<&'a Proto> {
-    analysis
-        .function(reached)
-        .is_none_or(|f| f.thunk.is_some())
-        .then(|| overlay.prototypes.get(&reached))
-        .flatten()
-        .or_else(|| analysis.pack_imports.proto(raw))
+    let p = match project_stated(analysis, overlay, names, reached) {
+        Project::Stated(p) => p,
+        Project::Ambiguous => return None,
+        Project::Unstated => analysis.pack_imports.proto(raw)?,
+    };
+    counts_on(p, overlay, program).then_some(p)
+}
+
+/// Tells whether the call positions a stated prototype's parameters take
+/// on the target are the stack words [`passed`] counts.
+///
+/// They are, but on ARM32 and RV32, whose calls read the count as
+/// argument registers: there a parameter that is not one integer or
+/// pointer word (a 64-bit integer takes an aligned pair, a float a VFP
+/// register) would be read from the wrong ones, so such a prototype
+/// declares nothing.
+///
+/// # Arguments
+///
+/// * `p` - The stated prototype.
+/// * `overlay` - The overlay, whose user types a stated type may name.
+/// * `program` - The loaded image, for its architecture and format.
+fn counts_on(p: &Proto, overlay: &crate::analysis::Overlay, program: &Program) -> bool {
+    match program.arch {
+        Arch::Arm | Arch::RiscV32 => p.params.iter().all(|q| {
+            matches!(
+                q.ty.pass(&overlay.types, 32, program.format),
+                Some(Pass::Pointer | Pass::Int { bits: ..=32, .. })
+            )
+        }),
+        Arch::X86 | Arch::X86_64 | Arch::Arm64 | Arch::RiscV64 | Arch::Unknown => true,
+    }
 }
 
 /// Returns what declares the import a call in the function being lifted
@@ -261,10 +343,10 @@ pub(in crate::analysis::decompile) fn callee_declared<'c>(
     reached: Option<u64>,
 ) -> Option<Declared<'c>> {
     declared_at(
+        ctx.program,
         ctx.analysis,
         ctx.overlay,
         import_names(ctx),
-        ctx.program.format,
         reached?,
     )
 }
@@ -805,7 +887,7 @@ mod tests {
             .insert(slot, Proto::parse("int Foo(int a)").expect("a prototype"));
         let (stated, read) = recording(|| {
             matches!(
-                super::declared_at(&a, &o, &names, BinaryFormat::Pe, slot),
+                super::declared_at(&p, &a, &o, &names, slot),
                 Some(super::Declared::Stated(_))
             )
         });

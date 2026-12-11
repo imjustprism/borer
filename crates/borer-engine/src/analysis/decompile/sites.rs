@@ -169,8 +169,7 @@ pub(crate) fn call_sites(
                 Callee::Builtin(..) => continue,
             };
             let mut args = positioned(&c, conv, bitness, &names);
-            let decl =
-                target.and_then(|t| declared_at(analysis, overlay, &imports, program.format, t));
+            let decl = target.and_then(|t| declared_at(program, analysis, overlay, &imports, t));
             spell_guids(program, analysis, overlay, (decl, bitness), &mut args);
             out.push(CallSite {
                 at: e.at,
