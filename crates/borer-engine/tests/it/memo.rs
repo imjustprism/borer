@@ -132,8 +132,29 @@ fn a_result_one_request_cut_short_reaches_no_other() {
     );
 }
 
-/// A request cut at any point leaves the analysis answering every function
-/// as a fresh one does.
+/// A function decompiled under a raised flag answers the one stopped line,
+/// plain and named, and nothing finished from it.
+#[test]
+fn a_cut_decompile_answers_only_the_stopped_line() {
+    let p = fixture();
+    let a = Analysis::compute(&p);
+    let o = Overlay::default();
+    let flag = Cancel::new();
+    flag.raise();
+    flag.within(|| {
+        for e in a.functions.iter().map(|f| f.entry) {
+            let stopped = format!(
+                "// stopped: time limit: the request's deadline passed before the function at {e:#x} finished decompiling
+"
+            );
+            assert_eq!(decompile(&p, &a, &o, e).as_ref(), Some(&stopped));
+            assert_eq!(decompile_named(&p, &a, &o, e).as_ref(), Some(&stopped));
+        }
+    });
+}
+
+/// A request cut at any point answers each function whole or as stopped,
+/// and leaves the analysis answering every function as a fresh one does.
 ///
 /// Another thread raises the flag after a spin of each length, so the cut
 /// lands at a different point of the sweep each time.
@@ -150,15 +171,26 @@ fn a_cut_at_any_point_changes_no_later_answer() {
     for spins in [0_u32, 1_000, 10_000, 100_000, 1_000_000, 10_000_000] {
         let a = Analysis::compute(&p);
         let flag = Cancel::new();
-        std::thread::scope(|scope| {
+        let cut = std::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..spins {
                     std::hint::spin_loop();
                 }
                 flag.raise();
             });
-            flag.within(|| entries.iter().for_each(|&e| drop(decompile(&p, &a, &o, e))));
+            flag.within(|| {
+                entries
+                    .iter()
+                    .map(|&e| decompile(&p, &a, &o, e))
+                    .collect::<Vec<_>>()
+            })
         });
+        for (text, want) in cut.iter().zip(&whole) {
+            let stopped = text
+                .as_ref()
+                .is_some_and(|t| t.starts_with("// stopped: time limit"));
+            assert!(stopped || text == want, "cut after {spins} spins: {text:?}");
+        }
         let after: Vec<_> = entries.iter().map(|&e| decompile(&p, &a, &o, e)).collect();
         assert_eq!(after, whole, "cut after {spins} spins");
     }

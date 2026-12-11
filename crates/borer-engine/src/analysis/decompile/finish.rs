@@ -392,6 +392,33 @@ pub(super) fn finished_traced(
     skip.apply(Pass::TypeDeclare, text, |t| defs::declare(t, program))
 }
 
+/// Returns what `finish` makes of a decompiled text, unless the caller's
+/// cancel flag is raised before or while it runs.
+///
+/// A cut text is the one line saying the function stopped
+/// ([`Decompiled::stopped`]), as the decompile itself answers once cut,
+/// never a text finished from what the cut left.
+///
+/// # Arguments
+///
+/// * `entry` - The function's entry address.
+/// * `finish` - Names and finishes the text; `None` when it does not.
+///
+/// # Returns
+///
+/// The finished text, the stopped line, or `None` from `finish`.
+pub(super) fn unless_cut(entry: u64, finish: impl FnOnce() -> Option<String>) -> Option<String> {
+    let stopped = || Some(Decompiled::stopped(entry).text);
+    if crate::cancel::Cancel::raised() {
+        return stopped();
+    }
+    let text = finish();
+    if crate::cancel::Cancel::raised() {
+        return stopped();
+    }
+    text
+}
+
 /// Returns the text [`decompile`] answers, memoized per function under the
 /// names in force through [`Analysis::derived`].
 ///
@@ -417,10 +444,13 @@ pub(super) fn laid_out(
         names,
         entry,
         || {
-            decompiled_cached(program, analysis, overlay, names, entry)
-                .as_ref()
-                .as_ref()
-                .map(|d| finished(&d.text, program, analysis, overlay, entry, &d.shown))
+            let d = decompiled_cached(program, analysis, overlay, names, entry);
+            let d = d.as_ref().as_ref()?;
+            unless_cut(entry, || {
+                Some(finished(
+                    &d.text, program, analysis, overlay, entry, &d.shown,
+                ))
+            })
         },
         |text| text.as_ref().map_or(0, String::capacity),
     )
@@ -457,17 +487,19 @@ pub(super) fn named(
                 text.map(|t| Traced::new(t, None))
             };
             let d = d.as_ref().as_ref()?;
-            named_from(
-                program,
-                analysis,
-                overlay,
-                entry,
-                (&d.text, None),
-                laid,
-                &d.shown,
-            )?
-            .1
-            .map(Traced::into_text)
+            unless_cut(entry, || {
+                named_from(
+                    program,
+                    analysis,
+                    overlay,
+                    entry,
+                    (&d.text, None),
+                    laid,
+                    &d.shown,
+                )?
+                .1
+                .map(Traced::into_text)
+            })
         },
         |text| text.as_ref().map_or(0, String::capacity),
     )

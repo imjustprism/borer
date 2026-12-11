@@ -2,7 +2,7 @@
 //! kept in [`Analysis::derived`] beside the text, and the header line a
 //! `decompile` answer prints from it.
 
-use super::{decompile_witnessed, finished, name_fields, render_all, replay};
+use super::{decompile_witnessed, finished, name_fields, render_all, replay, unless_cut};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::Program;
 
@@ -146,11 +146,13 @@ fn decompile_checked_afresh(
     entry: u64,
 ) -> Option<String> {
     let d = decompile_witnessed(program, analysis, overlay, entry)?;
-    if let Some(w) = d.take_witness() {
-        text_check_with(analysis, overlay, entry, || {
-            replay::check_decompiled(program, analysis, overlay, entry, (&d, &w))
-        });
-    }
-    name_fields(program, analysis, overlay, entry, &d.text)
-        .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
+    unless_cut(entry, || {
+        if let Some(w) = d.take_witness() {
+            text_check_with(analysis, overlay, entry, || {
+                replay::check_decompiled(program, analysis, overlay, entry, (&d, &w))
+            });
+        }
+        name_fields(program, analysis, overlay, entry, &d.text)
+            .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
+    })
 }

@@ -1405,7 +1405,7 @@ fn decompile_in_run(
         crate::isa::Isa::Rv(x) => decompile_in::<arch::Rv>(run, x.bits(), cleanup, assume, kept),
     };
     if crate::cancel::Cancel::raised() {
-        return done.map(|_| Decompiled::stopped(run.3));
+        return run.1.function(run.3).map(|_| Decompiled::stopped(run.3));
     }
     done
 }
@@ -1423,7 +1423,10 @@ fn decompile_in_run(
 ///
 /// # Returns
 ///
-/// The pseudo-C, or `None` when there is no such function.
+/// The pseudo-C, or `None` when there is no such function or the caller's
+/// cancel flag was raised at the end of lifting or of structuring, where it
+/// stops rather than spend the rest of the work on a text
+/// [`decompile_in_run`] answers as stopped.
 fn decompile_in<L: Lifter>(
     run: (&Program, &Analysis, &Overlay, u64),
     bitness: u32,
@@ -1434,8 +1437,7 @@ fn decompile_in<L: Lifter>(
     let (program, analysis, overlay, entry) = run;
     let mut lap = crate::timing::Lap::new();
     let f = analysis.function(entry)?;
-    let blocks = &f.blocks;
-    let n = blocks.len();
+    let (blocks, n) = (&f.blocks, f.blocks.len());
 
     let idx: BTreeMap<u64, usize> = blocks
         .iter()
@@ -1602,6 +1604,7 @@ fn decompile_in<L: Lifter>(
     let (in_envs, processed, recorded, assumes) =
         dataflow::<L>(&mut ctx, &code, &succs, &preds, &live, &edges);
     lap.end(crate::timing::Step::Lift);
+    (!crate::cancel::Cancel::raised()).then_some(())?;
 
     let vector_saves =
         L::vector_saves(&ctx, &code, &succs, &preds, entry_block).filter(|&(test, save)| {
@@ -1680,10 +1683,9 @@ fn decompile_in<L: Lifter>(
         succs: st.succs.clone(),
     };
     let mut body = String::new();
-    let entry_env = L::entry_env(&ctx);
     if let Some(joined) = in_envs.get(entry_block) {
         let names = ctx.names();
-        for (k, v) in &entry_env.vals {
+        for (k, v) in &L::entry_env(&ctx).vals {
             if !joined.vals.contains_key(k) && live.is_live(entry_block, *k) {
                 let _ = writeln!(body, "{} = {};", names.key(*k), v.render(&names));
             }
@@ -1739,6 +1741,7 @@ fn decompile_in<L: Lifter>(
     let [result_reg, second_reg] = L::result_keys(bitness).map(|k| ctx.names().key(k));
     let (live_out, seen) = declared::outside(&ctx, f, bitness, &second_reg);
     lap.end(crate::timing::Step::Structure);
+    (!crate::cancel::Cancel::raised()).then_some(())?;
     let (body, settle) = if cleanup {
         cleanup_traced(body, live_out, skip, Some(word), &seen)
     } else {
