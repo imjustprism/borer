@@ -35,9 +35,9 @@ impl<T> Default for Cell<T> {
 /// What a build hands the threads waiting on its cell: the result and what
 /// its build read of the overlay, or `None` when it left nothing to share.
 ///
-/// That is a build that ended after its caller's cancel flag was raised
-/// ([`crate::cancel::Cancel`]), so an emulation in it may have been cut
-/// short, or one that unwound; such a cell is let go at once.
+/// That is a build that saw its caller's cancel flag raised
+/// ([`crate::cancel::Cancel::seen`]), so an emulation in it may have been
+/// cut short, or one that unwound; such a cell is let go at once.
 pub(super) type Shared<T> = Option<(Arc<T>, Arc<reads::Reads>)>;
 
 /// Hands a build's result to the threads waiting on its cell, when the

@@ -115,6 +115,7 @@ pub(crate) fn striped_on<T: Sync, S, R: Send>(
         let stripes = joined(workers.collect());
         stripes.into_iter().map(Vec::into_iter).collect()
     });
+    here.rejoin();
     (0..items.len())
         .filter_map(|i| stripes.get_mut(i % threads)?.next())
         .collect()
@@ -164,9 +165,11 @@ pub(crate) fn beside<M, S: Send>(
         return (m, Some(side()));
     }
     let here = reads::Handle::here();
-    std::thread::scope(|scope| {
-        let handle = scope.spawn(|| here.enter(side));
+    let out = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| here.clone().enter(side));
         let m = main();
         (m, handle.join().ok())
-    })
+    });
+    here.rejoin();
+    out
 }

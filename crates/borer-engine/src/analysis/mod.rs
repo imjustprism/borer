@@ -813,9 +813,10 @@ impl Derived {
     /// # Returns
     ///
     /// The shared result. A result published whole is read whatever the
-    /// caller's cancel flag; with the flag raised and nothing published,
-    /// it is built afresh and not kept, and so it is when a lock was
-    /// poisoned by a build that panicked.
+    /// caller's cancel flag. Once the caller saw the flag raised and with
+    /// nothing published, it is built afresh and not kept, and so it is
+    /// when a lock was poisoned by a build that panicked; a build that saw
+    /// the flag raised is not kept either.
     pub fn get_or_build<K, T>(&self, kind: &'static str, key: K, make: impl FnOnce() -> T) -> Arc<T>
     where
         K: Hash + Eq + Send + 'static,
@@ -1025,13 +1026,16 @@ impl Derived {
     ///
     /// # Returns
     ///
-    /// The shared result, as for [`Derived::get_or_build`]. When the
-    /// caller's cancel flag is raised, a result already built is still
-    /// handed out, since only a whole build is kept; one not yet built is
-    /// built afresh and not kept, and no cell is made for it. A build let
-    /// go again when the flag was raised while this call built it. A thread
-    /// that waited for a build left with nothing to share builds its own,
-    /// not kept: the cancel flag is the builder's, never the waiter's.
+    /// The shared result, as for [`Derived::get_or_build`]. Once this
+    /// thread saw its cancel flag raised ([`crate::cancel::Cancel::seen`]),
+    /// a result already built is still handed out, since only a whole build
+    /// is kept; one not yet built is built afresh and not kept, and no cell
+    /// is made for it, since `make` may hold what the caller made after it
+    /// saw the cut. A build that saw the flag raised, on this thread or on
+    /// one it spawned ([`reads::Handle`]), is let go again; one that never
+    /// did is kept, even when the flag rose while it ran. A thread that
+    /// waited for a build left with nothing to share builds its own, not
+    /// kept.
     fn fetch<K, T>(
         &self,
         kind: &'static str,
@@ -1044,7 +1048,7 @@ impl Derived {
         K: Hash + Eq + Send + 'static,
         T: Send + Sync + 'static,
     {
-        if crate::cancel::Cancel::raised() {
+        if crate::cancel::Cancel::seen() {
             let Some((value, read)) = self.built(kind, scope, key) else {
                 return Arc::new(make());
             };
@@ -1077,7 +1081,7 @@ impl Derived {
         let (value, read) = reads::recording(make);
         self.builds.fetch_add(1, Ordering::Relaxed);
         reads::absorb(&read);
-        let (value, cut) = (Arc::new(value), crate::cancel::Cancel::raised());
+        let (value, cut) = (Arc::new(value), crate::cancel::Cancel::seen());
         if item && !cut {
             let weight = size_of::<(Scope, K, Cell<T>, T)>() + weigh(&value) + read.bytes();
             cell.weight.store(weight, Ordering::Relaxed);

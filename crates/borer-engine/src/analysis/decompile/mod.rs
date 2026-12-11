@@ -596,7 +596,10 @@ pub fn decompile_named_all(
 ///
 /// Once the request's cancel flag is raised ([`crate::cancel::Cancel`]) no
 /// worker takes another function: each finishes the one it holds, and the
-/// functions not taken come back `None`.
+/// functions not taken come back `None`. A worker that saw the flag raised
+/// needs no [`super::reads::Handle::rejoin`]: this thread takes its own
+/// share after the workers end, so its first poll then sees the flag raised
+/// too ([`crate::cancel::Cancel::seen`]).
 ///
 /// The renderers a batch takes build their text afresh instead of through
 /// the memo of [`Analysis::derived`]: a sweep over a binary would fill it

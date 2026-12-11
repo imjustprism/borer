@@ -132,6 +132,38 @@ fn a_result_one_request_cut_short_reaches_no_other() {
     );
 }
 
+/// A request cut at any point leaves the analysis answering every function
+/// as a fresh one does.
+///
+/// Another thread raises the flag after a spin of each length, so the cut
+/// lands at a different point of the sweep each time.
+#[test]
+fn a_cut_at_any_point_changes_no_later_answer() {
+    let p = fixture();
+    let o = Overlay::default();
+    let fresh = Analysis::compute(&p);
+    let entries: Vec<u64> = fresh.functions.iter().map(|f| f.entry).collect();
+    let whole: Vec<_> = entries
+        .iter()
+        .map(|&e| decompile(&p, &fresh, &o, e))
+        .collect();
+    for spins in [0_u32, 1_000, 10_000, 100_000, 1_000_000, 10_000_000] {
+        let a = Analysis::compute(&p);
+        let flag = Cancel::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..spins {
+                    std::hint::spin_loop();
+                }
+                flag.raise();
+            });
+            flag.within(|| entries.iter().for_each(|&e| drop(decompile(&p, &a, &o, e))));
+        });
+        let after: Vec<_> = entries.iter().map(|&e| decompile(&p, &a, &o, e)).collect();
+        assert_eq!(after, whole, "cut after {spins} spins");
+    }
+}
+
 /// Overlays that hold different facts fingerprint apart, so a text read
 /// under one is never handed to a caller holding the other.
 ///

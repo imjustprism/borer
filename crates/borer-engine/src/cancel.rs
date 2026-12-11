@@ -10,21 +10,25 @@
 //! raised, answers one line saying it stopped; the sweeps over callers and
 //! decoders take no further item; the scans of the strings and symbol
 //! tables take no further row; and a script stops at its next operation. The flag is the one input that is
-//! not the question, so a result built after it was raised is not memoized
-//! ([`crate::analysis::Derived`]) nor stored ([`Cancel::whole`]): the next
-//! request builds it whole, and a flag never raised changes no answer.
+//! not the question, so a result whose build, or the work before it in the
+//! request, saw the flag raised is not memoized ([`crate::analysis::Derived`])
+//! nor stored ([`Cancel::whole`]): the next request builds it whole, and a
+//! flag never raised changes no answer. A thread remembers that it saw the
+//! flag raised ([`Cancel::seen`]) for as long as that flag is in force.
 //!
 //! The flag in force is per thread, the way the read-set frames are
 //! ([`crate::analysis::reads`]), and every thread the engine spawns takes
 //! both along ([`crate::analysis::reads::Handle`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 thread_local! {
     /// The flag in force on this thread, innermost [`Cancel::within`] last.
     static IN_FORCE: RefCell<Option<Cancel>> = const { RefCell::new(None) };
+    /// Whether a poll on this thread found the flag in force raised.
+    static SEEN: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A flag a caller raises to stop the work running under it.
@@ -49,15 +53,28 @@ impl Cancel {
 
     /// Whether the flag was raised.
     ///
+    /// It is the one read of the flag: a `true` read on a thread with a
+    /// flag in force is remembered there ([`Cancel::seen`]).
+    ///
     /// # Returns
     ///
     /// `true` once [`Cancel::raise`] ran on it or a clone.
     #[must_use]
     pub fn is_raised(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        let raised = self.0.load(Ordering::Relaxed);
+        if raised && IN_FORCE.with(|c| c.borrow().is_some()) {
+            SEEN.set(true);
+        }
+        raised
     }
 
     /// Runs `f` with this flag in force on this thread.
+    ///
+    /// Nested in the same flag, `f` keeps what this thread saw of it and
+    /// what `f` sees stays seen after. Under another flag, or none, `f`
+    /// starts as if nothing was seen, and the outer state is back after:
+    /// work under a fresh flag takes nothing from the outer request but its
+    /// arguments.
     ///
     /// # Arguments
     ///
@@ -67,7 +84,34 @@ impl Cancel {
     ///
     /// What `f` returns; the flag in force before is in force again after.
     pub fn within<R>(&self, f: impl FnOnce() -> R) -> R {
+        /// Puts back what the thread had seen before, when dropped.
+        struct Restore(bool);
+        impl Drop for Restore {
+            /// Puts back what the thread had seen before.
+            fn drop(&mut self) {
+                SEEN.set(self.0);
+            }
+        }
+        let same = IN_FORCE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .is_some_and(|o| Arc::ptr_eq(&o.0, &self.0))
+        });
+        let _restore = (!same).then(|| Restore(SEEN.replace(false)));
         in_force(&IN_FORCE, Some(self.clone()), f)
+    }
+
+    /// Whether a poll on this thread found the flag in force raised, since
+    /// that flag was put in force.
+    #[must_use]
+    pub(crate) fn seen() -> bool {
+        SEEN.get()
+    }
+
+    /// Marks this thread as having seen the flag in force raised, for work
+    /// that learned of it on another thread.
+    pub(crate) fn mark_seen() {
+        SEEN.set(true);
     }
 
     /// The flag in force on this thread, for a caller handing its work to

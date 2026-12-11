@@ -1432,7 +1432,7 @@ fn in_order(
     let (next, queue, ready, room) = (&next, &queue, &ready, &room);
     let here = super::super::reads::Handle::here();
     let sweep = crate::progress::Sweep::start(entries.len());
-    std::thread::scope(|scope| {
+    let result = std::thread::scope(|scope| {
         let mut workers = 0;
         for _ in 0..threads {
             let here = here.clone();
@@ -1495,7 +1495,9 @@ fn in_order(
         queue.lock().unwrap_or_else(PoisonError::into_inner).stop = true;
         room.notify_all();
         result
-    })
+    });
+    here.rejoin();
+    result
 }
 
 #[cfg(test)]

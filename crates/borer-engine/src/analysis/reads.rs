@@ -43,6 +43,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::fxmap::FxHashSet;
@@ -749,7 +750,8 @@ pub(crate) fn unnoted<R>(f: impl FnOnce() -> R) -> R {
 /// and the worker cap ([`crate::progress::Workers`]) in force there.
 ///
 /// A thread it spawns takes them to note its reads into, to stop with, to
-/// report to and to spread as few threads as on.
+/// report to and to spread as few threads as on, and brings back whether it
+/// saw the flag raised ([`Handle::rejoin`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Handle {
     /// The build whose read-set the spawned thread notes into.
@@ -760,6 +762,9 @@ pub(crate) struct Handle {
     progress: Option<crate::progress::Progress>,
     /// The cap on the threads the spawned thread's sweeps spread over.
     workers: Option<crate::progress::Workers>,
+    /// Set by a spawned thread that saw the flag raised
+    /// ([`crate::cancel::Cancel::seen`]).
+    seen: Arc<AtomicBool>,
 }
 
 impl Handle {
@@ -771,12 +776,14 @@ impl Handle {
             cancel: crate::cancel::Cancel::current(),
             progress: crate::progress::Progress::current(),
             workers: crate::progress::Workers::current(),
+            seen: Arc::default(),
         }
     }
 
     /// Runs `f`, on whatever thread, noting its reads into the build this
     /// handle names, under the cancel flag, the progress and the worker
-    /// cap it carries.
+    /// cap it carries; when `f` saw the flag raised, the handle keeps that
+    /// for [`Handle::rejoin`].
     ///
     /// # Arguments
     ///
@@ -791,15 +798,32 @@ impl Handle {
             cancel,
             progress,
             workers,
+            seen,
         } = self;
         crate::cancel::Cancel::carried(cancel.as_ref(), || {
-            crate::progress::Progress::carried(progress.as_ref(), || {
+            let out = crate::progress::Progress::carried(progress.as_ref(), || {
                 crate::progress::Workers::carried(workers, || match frame {
                     Some(frame) => within(frame, f),
                     None => f(),
                 })
-            })
+            });
+            if crate::cancel::Cancel::seen() {
+                seen.store(true, Ordering::Relaxed);
+            }
+            out
         })
+    }
+
+    /// Marks this thread as having seen the cancel flag raised when a
+    /// thread that entered this handle saw it, so a build or a caller that
+    /// takes what its threads made is kept or not as if it had made it
+    /// itself ([`crate::analysis::Derived`]).
+    ///
+    /// Called once the threads that entered it are joined.
+    pub(crate) fn rejoin(&self) {
+        if self.seen.load(Ordering::Relaxed) {
+            crate::cancel::Cancel::mark_seen();
+        }
     }
 }
 

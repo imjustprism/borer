@@ -110,25 +110,158 @@ fn a_cut_request_reads_a_built_result_without_building() {
     assert_eq!(derived.builds(), builds);
 }
 
-/// A request whose flag is raised and finds nothing built builds afresh,
-/// keeps nothing, and leaves no cell behind.
+/// A request whose flag is raised keeps what it builds before it sees the
+/// flag raised; once it saw it, it builds afresh, keeps nothing, and leaves
+/// no cell behind.
 ///
 /// # Panics
 ///
-/// When the cut build is kept or leaves a cell.
+/// When a build that never saw the cut is not kept, or one after the
+/// request saw it is kept or leaves a cell.
 #[test]
-fn a_cut_request_with_nothing_built_keeps_nothing() {
+fn a_cut_request_keeps_only_what_it_built_before_it_saw_the_cut() {
+    use crate::cancel::Cancel;
     let derived = Derived::default();
-    let cut = crate::cancel::Cancel::new();
+    let cut = Cancel::new();
     cut.raise();
-    assert_eq!(*cut.within(|| derived.get_or_build("k", (), || 7)), 7);
-    assert_eq!(derived.held("k"), 0);
-    assert_eq!(derived.builds(), 0);
+    assert_eq!(*cut.within(|| derived.get_or_build("j", (), || 7)), 7);
+    assert_eq!((derived.held("j"), derived.builds()), (1, 1));
+    assert_eq!(
+        *derived.get_or_build("j", (), || 8),
+        7,
+        "a build that never saw the cut was not kept"
+    );
+    let after = cut.within(|| {
+        assert!(Cancel::raised());
+        derived.get_or_build("k", (), || 7)
+    });
+    assert_eq!(*after, 7);
+    assert_eq!((derived.held("k"), derived.builds()), (0, 1));
     assert_eq!(
         *derived.get_or_build("k", (), || 8),
         8,
-        "the cut build was kept"
+        "a build after the request saw the cut was kept"
     );
+}
+
+/// Looks up `"wide"` 100 times on this thread, the first lookup raising
+/// `flag` inside its build, then once more uncut.
+///
+/// # Arguments
+///
+/// * `derived` - The store.
+/// * `flag` - The request's flag, not yet raised.
+/// * `first_raises` - Whether the first build raises the flag.
+/// * `poll_first` - Whether the caller polls the flag before its lookups.
+///
+/// # Returns
+///
+/// The builds `make` ran, the cells of `"wide"` held after the lookups, and
+/// those the uncut lookup after them ran.
+///
+/// # Panics
+///
+/// When a lookup answers other than 42, or the caller polls an unraised
+/// flag.
+fn wide_lookups(
+    derived: &Derived,
+    flag: &crate::cancel::Cancel,
+    first_raises: bool,
+    poll_first: bool,
+) -> (usize, usize, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let made = AtomicUsize::new(0);
+    let make = || {
+        if made.fetch_add(1, Ordering::SeqCst) == 0 && first_raises {
+            flag.raise();
+        }
+        42
+    };
+    flag.within(|| {
+        if poll_first {
+            assert!(crate::cancel::Cancel::raised());
+        }
+        for _ in 0..100 {
+            assert_eq!(*derived.get_or_build("wide", (), make), 42);
+        }
+    });
+    let (cut, held) = (made.load(Ordering::SeqCst), derived.held("wide"));
+    assert_eq!(*derived.get_or_build("wide", (), make), 42);
+    (cut, held, made.load(Ordering::SeqCst) - cut)
+}
+
+/// A build that raises its own flag without polling it, then 99 lookups
+/// under that flag.
+///
+/// # Panics
+///
+/// When the counts differ from one build, kept.
+#[test]
+fn a_build_that_straddles_the_cut_is_built_once() {
+    let derived = Derived::default();
+    let flag = crate::cancel::Cancel::new();
+    let counts = wide_lookups(&derived, &flag, true, false);
+    assert_eq!((counts, derived.builds()), ((1, 1, 0), 1));
+    let fresh = crate::cancel::Cancel::new();
+    fresh.raise();
+    let again = fresh.within(|| derived.get_or_build("wide", (), || 0));
+    assert_eq!((*again, derived.builds()), (42, 1));
+}
+
+/// 100 lookups under a flag raised before the first.
+///
+/// # Panics
+///
+/// When the counts differ from one build, kept.
+#[test]
+fn lookups_under_a_raised_flag_build_once() {
+    let derived = Derived::default();
+    let flag = crate::cancel::Cancel::new();
+    flag.raise();
+    let counts = wide_lookups(&derived, &flag, false, false);
+    assert_eq!((counts, derived.builds()), ((1, 1, 0), 1));
+}
+
+/// Eight threads look up `"wide"` 50 times each under one raised flag.
+///
+/// # Panics
+///
+/// When the threads build it more than once in all.
+#[test]
+fn eight_threads_under_a_raised_flag_build_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let derived = Derived::default();
+    let flag = crate::cancel::Cancel::new();
+    flag.raise();
+    let made = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                flag.within(|| {
+                    for _ in 0..50 {
+                        let make = || made.fetch_add(1, Ordering::SeqCst) + 42;
+                        assert!(*derived.get_or_build("wide", (), make) >= 42);
+                    }
+                });
+            });
+        }
+    });
+    let counts = (made.load(Ordering::SeqCst), derived.held("wide"));
+    assert_eq!((counts, derived.builds()), ((1, 1), 1));
+}
+
+/// A caller that saw the flag raised, then 100 lookups: none is kept.
+///
+/// # Panics
+///
+/// When a lookup after the caller saw the cut is kept.
+#[test]
+fn lookups_after_the_caller_saw_the_cut_keep_nothing() {
+    let derived = Derived::default();
+    let flag = crate::cancel::Cancel::new();
+    flag.raise();
+    let counts = wide_lookups(&derived, &flag, false, true);
+    assert_eq!((counts, derived.builds()), ((100, 0, 1), 1));
 }
 
 /// A build cut short lets go of its own cell and of no other, so the next
@@ -162,4 +295,241 @@ fn a_cut_build_lets_go_of_its_own_cell_only() {
     assert_eq!(derived.held("c"), 2, "the next build was not kept");
     assert_eq!(derived.builds(), builds + 1);
     assert_eq!(*derived.get_or_build("c", 2_u64, || "built again"), "whole");
+}
+
+/// Returns `"partial"` when the flag in force was raised, as a build cut
+/// short would, else `"whole"`.
+fn partial() -> &'static str {
+    if crate::cancel::Cancel::raised() {
+        "partial"
+    } else {
+        "whole"
+    }
+}
+
+/// Runs `build` under a raised flag, then checks that it kept nothing of
+/// kind `"p"` and that an uncut lookup builds it whole.
+///
+/// # Arguments
+///
+/// * `build` - Fetches `"p"`, learning of the cut some way.
+///
+/// # Panics
+///
+/// When a build that learned of the cut was kept.
+fn keeps_nothing_cut(build: impl FnOnce(&Derived)) {
+    let derived = Derived::default();
+    let flag = crate::cancel::Cancel::new();
+    flag.raise();
+    flag.within(|| build(&derived));
+    assert_eq!(derived.held("p"), 0, "a build that saw the cut was kept");
+    assert_eq!(*derived.get_or_build("p", (), || "whole"), "whole");
+}
+
+/// A build that polls the flag in force and finds it raised is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_that_polls_the_cut_is_not_kept() {
+    keeps_nothing_cut(|d| assert_eq!(*d.get_or_build("p", (), partial), "partial"));
+}
+
+/// A build refused by [`crate::cancel::Cancel::whole`] is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_refused_whole_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        let make = || crate::cancel::Cancel::whole("whole").unwrap_or("partial");
+        assert_eq!(*d.get_or_build("p", (), make), "partial");
+    });
+}
+
+/// A sweep that takes no further item once cut is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_whose_sweep_stopped_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let make = || crate::cancel::Cancel::next_item(&next).map_or("partial", |_| "whole");
+        assert_eq!(*d.get_or_build("p", (), make), "partial");
+    });
+}
+
+/// A build that polls a flag it took, as an emulator does, is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_polling_a_flag_it_took_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        let make = || {
+            let flag = crate::cancel::Cancel::current();
+            if flag.is_some_and(|f| f.is_raised()) {
+                "partial"
+            } else {
+                "whole"
+            }
+        };
+        assert_eq!(*d.get_or_build("p", (), make), "partial");
+    });
+}
+
+/// A build that took a nested result whose build saw the cut is not kept.
+///
+/// # Panics
+///
+/// When either is.
+#[test]
+fn a_build_over_a_nested_cut_build_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        assert_eq!(
+            *d.get_or_build("p", (), || *d.get_or_build("q", (), partial)),
+            "partial"
+        );
+        assert_eq!(d.held("q"), 0);
+    });
+}
+
+/// A build that waited on a nested build left with nothing, then built it
+/// itself and saw the cut, is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_that_waited_on_a_cut_build_is_not_kept() {
+    let derived = Derived::default();
+    let flag = crate::cancel::Cancel::new();
+    let building = std::sync::Barrier::new(2);
+    let spin = || {
+        while !crate::cancel::Cancel::raised() {
+            std::thread::yield_now();
+        }
+        "partial"
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            flag.within(|| {
+                derived.get_or_build("q", (), || {
+                    building.wait();
+                    spin()
+                })
+            })
+        });
+        building.wait();
+        let outer = scope.spawn(|| {
+            flag.within(|| *derived.get_or_build("p", (), || *derived.get_or_build("q", (), spin)))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        flag.raise();
+        assert_eq!(outer.join().expect("the outer build ends"), "partial");
+    });
+    assert_eq!(derived.held("p"), 0, "a build over a cut one was kept");
+    assert_eq!(*derived.get_or_build("p", (), || "whole"), "whole");
+}
+
+/// A build whose worker thread polled the cut is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_whose_worker_saw_the_cut_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        let items: Vec<usize> = (0..300).collect();
+        let make = || {
+            let seen = striped_on(
+                8,
+                &items,
+                || (),
+                |(), &x| x == 150 && crate::cancel::Cancel::raised(),
+            );
+            if seen.contains(&true) {
+                "partial"
+            } else {
+                "whole"
+            }
+        };
+        assert_eq!(*d.get_or_build("p", (), make), "partial");
+    });
+}
+
+/// A build that took an index unnoted whose build saw the cut is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_over_an_unnoted_cut_build_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        let make = || *super::reads::unnoted(|| d.get_or_build("q", (), partial));
+        assert_eq!(*d.get_or_build("p", (), make), "partial");
+    });
+}
+
+/// A build of what the caller made after it saw the cut is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_of_what_the_caller_made_after_the_cut_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        let made = partial();
+        assert_eq!(*d.get_or_build("p", (), move || made), "partial");
+    });
+}
+
+/// A request under a fresh flag keeps what it builds, though the thread
+/// saw another request's flag raised before or around it.
+///
+/// # Panics
+///
+/// When the fresh request's build is not kept.
+#[test]
+fn a_fresh_flag_starts_unseen() {
+    use crate::cancel::Cancel;
+    let derived = Derived::default();
+    let old = Cancel::new();
+    old.raise();
+    old.within(|| assert!(Cancel::raised()));
+    Cancel::new().within(|| derived.get_or_build("p", (), || "whole"));
+    assert_eq!(
+        derived.held("p"),
+        1,
+        "a later request took an earlier one's cut"
+    );
+    old.within(|| {
+        assert!(Cancel::raised());
+        Cancel::new().within(|| derived.get_or_build("q", (), || "whole"));
+    });
+    assert_eq!(
+        derived.held("q"),
+        1,
+        "a nested fresh request took the outer one's cut"
+    );
+}
+
+/// Work nested under the same flag keeps what the thread saw of it.
+///
+/// # Panics
+///
+/// When a build after the cut was seen is kept.
+#[test]
+fn the_same_flag_nested_keeps_what_was_seen() {
+    keeps_nothing_cut(|d| {
+        assert!(crate::cancel::Cancel::raised());
+        let flag = crate::cancel::Cancel::current();
+        let again = flag.map(|f| f.within(|| *d.get_or_build("p", (), || "partial")));
+        assert_eq!(again, Some("partial"));
+    });
 }
