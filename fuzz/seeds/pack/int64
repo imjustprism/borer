@@ -1,0 +1,4 @@
+1int64_t Foo(int64_t a)
+pack plat 1
+[imports]
+proto fake.dll!Foo int __stdcall Foo(int64_t a, int b)

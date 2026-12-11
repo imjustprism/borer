@@ -1,0 +1,5 @@
+0
+pack plat 1
+[imports]
+proto fake.dll!Foo int Foo(int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int a, int z)
+proto fake.dll!Foo int Foo(int a)

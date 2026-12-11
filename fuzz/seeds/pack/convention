@@ -1,3 +1,4 @@
+0
 pack plat 1
 [imports]
 proto fake.dll!Foo void __stdcall Foo(int a, int b)

@@ -1,0 +1,4 @@
+2void Foo(double d)
+pack plat 1
+[imports]
+proto fake.dll!Foo int Foo(double d, int a)

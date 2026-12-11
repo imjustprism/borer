@@ -1,0 +1,4 @@
+2int __cdecl Foo(const char *f, ...)
+pack plat 1
+[imports]
+proto fake.dll!Foo int Foo(const char *f, ...)

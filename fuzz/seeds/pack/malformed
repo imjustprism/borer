@@ -1,3 +1,4 @@
+0
 pack plat 1
 [imports]
 proto Foo int Foo(void)
