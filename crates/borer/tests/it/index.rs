@@ -136,11 +136,12 @@ fn leaves() -> Program {
     program
 }
 
-/// An index build rebuilds nothing from the memo, whatever the memo keeps.
+/// An index build over leaves rebuilds nothing under a small memo.
 ///
-/// It checks each function once, in its sweep: on functions that read no
+/// It checks each function once, in its sweep: on functions that call no
 /// other, a memo of a few kilobytes builds what the default budget builds,
-/// and the same index.
+/// and the same index. Callers that share a callee may still rebuild what
+/// they read of it.
 ///
 /// The build once kept each check in the memo and read it back for the
 /// header after the sweep, in address order; a check the memo had let go
@@ -152,7 +153,7 @@ fn leaves() -> Program {
 ///
 /// When the build under the small memo builds more, or indexes otherwise.
 #[test]
-fn an_index_build_rebuilds_nothing_whatever_the_memo_keeps() {
+fn an_index_build_over_leaves_rebuilds_nothing_under_a_small_memo() {
     use borer::index::build;
     use borer_engine::analysis::{Analysis, Overlay};
     let (program, overlay) = (leaves(), Overlay::default());
