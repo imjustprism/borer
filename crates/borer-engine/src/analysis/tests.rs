@@ -533,3 +533,47 @@ fn the_same_flag_nested_keeps_what_was_seen() {
         assert_eq!(again, Some("partial"));
     });
 }
+
+/// A build whose worker polled the cut and then panicked is not kept.
+///
+/// # Panics
+///
+/// When it is.
+#[test]
+fn a_build_whose_worker_panicked_after_the_cut_is_not_kept() {
+    keeps_nothing_cut(|d| {
+        let make = || {
+            let after = || assert!(!crate::cancel::Cancel::raised(), "the worker ends");
+            let (whole, side) = super::beside(|| "whole", after);
+            assert_eq!(side, None);
+            whole
+        };
+        assert_eq!(*d.get_or_build("p", (), make), "whole");
+    });
+}
+
+/// Builds on the threads of a caller that saw the cut are not kept, though
+/// they poll nothing themselves.
+///
+/// # Panics
+///
+/// When one is.
+#[test]
+fn workers_of_a_caller_that_saw_the_cut_keep_nothing() {
+    let derived = Derived::default();
+    let flag = crate::cancel::Cancel::new();
+    flag.raise();
+    let items: Vec<u64> = (0..64).collect();
+    flag.within(|| {
+        assert!(crate::cancel::Cancel::raised());
+        striped_on(
+            8,
+            &items,
+            || (),
+            |(), &x| *derived.get_or_build("w", x, || "whole"),
+        );
+    });
+    assert_eq!(derived.held("w"), 0, "a worker kept a build after the cut");
+    assert_eq!(*derived.get_or_build("w", 0_u64, || "whole"), "whole");
+    assert_eq!(derived.held("w"), 1);
+}

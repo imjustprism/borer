@@ -49,18 +49,17 @@ pub(super) fn roomy<T: Send>(f: impl FnOnce() -> Option<T> + Send) -> Option<T> 
         ROOMY.set(true);
         return out.ok().flatten();
     }
-    let here = crate::analysis::reads::Handle::here();
-    let out = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(DECOMPILE_STACK)
-            .spawn_scoped(scope, || here.clone().enter(f))
-            .ok()?
-            .join()
-            .ok()
-            .flatten()
-    });
-    here.rejoin();
-    out
+    crate::analysis::reads::Handle::scope(|here| {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(DECOMPILE_STACK)
+                .spawn_scoped(scope, || here.clone().enter(f))
+                .ok()?
+                .join()
+                .ok()
+                .flatten()
+        })
+    })
 }
 
 /// Spawns a worker of a sweep on `scope` with [`DECOMPILE_STACK`] bytes of

@@ -1430,74 +1430,74 @@ fn in_order(
     });
     let (ready, room) = (Condvar::new(), Condvar::new());
     let (next, queue, ready, room) = (&next, &queue, &ready, &room);
-    let here = super::super::reads::Handle::here();
     let sweep = crate::progress::Sweep::start(entries.len());
-    let result = std::thread::scope(|scope| {
-        let mut workers = 0;
-        for _ in 0..threads {
-            let here = here.clone();
-            let worker = super::stack::worker(scope, move || {
-                here.enter(|| {
-                    while let Some(&(i, first)) = Cancel::next_item(next).and_then(|k| plan.get(k))
-                    {
-                        let Some(&entry) = entries.get(i) else { break };
-                        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        while !q.stop
-                            && !first
-                            && i >= q.taken.saturating_add(ahead)
-                            && q.held >= held_bytes
+    let cut =
+        |i: usize| anyhow::anyhow!("the sweep was cut after {i} of {} functions", entries.len());
+    super::super::reads::Handle::scope(|here| {
+        std::thread::scope(|scope| {
+            let mut workers = 0;
+            for _ in 0..threads {
+                let here = here.clone();
+                let worker = super::stack::worker(scope, move || {
+                    here.enter(|| {
+                        while let Some(&(i, first)) =
+                            Cancel::next_item(next).and_then(|k| plan.get(k))
                         {
-                            q = room.wait(q).unwrap_or_else(PoisonError::into_inner);
+                            let Some(&entry) = entries.get(i) else { break };
+                            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                            while !q.stop
+                                && !first
+                                && i >= q.taken.saturating_add(ahead)
+                                && q.held >= held_bytes
+                            {
+                                q = room.wait(q).unwrap_or_else(PoisonError::into_inner);
+                            }
+                            if q.stop {
+                                break;
+                            }
+                            drop(q);
+                            let text =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    render(entry)
+                                }));
+                            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                            q.put(i, text.ok().flatten());
+                            ready.notify_one();
                         }
-                        if q.stop {
-                            break;
-                        }
-                        drop(q);
-                        let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            render(entry)
-                        }));
-                        let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
-                        q.put(i, text.ok().flatten());
-                        ready.notify_one();
-                    }
-                    drop(queue.lock().unwrap_or_else(PoisonError::into_inner));
-                    ready.notify_all();
+                        drop(queue.lock().unwrap_or_else(PoisonError::into_inner));
+                        ready.notify_all();
+                    });
                 });
-            });
-            workers += usize::from(worker.is_some());
-        }
-        let result = 'take: {
-            let mut tally = sweep.tally();
-            for (i, &entry) in entries.iter().enumerate() {
-                let cut = || {
-                    anyhow::anyhow!("the sweep was cut after {i} of {} functions", entries.len())
-                };
-                if Cancel::raised() {
-                    break 'take Err(cut());
-                }
-                let text = if workers == 0 {
-                    render(entry)
-                } else {
-                    let Some((mut q, text)) = Queue::take_when_done(queue, ready, i) else {
-                        break 'take Err(cut());
-                    };
-                    q.taken = i + 1;
-                    room.notify_all();
-                    text
-                };
-                tally.one();
-                if let Err(e) = take(entry, text) {
-                    break 'take Err(e);
-                }
+                workers += usize::from(worker.is_some());
             }
-            Ok(())
-        };
-        queue.lock().unwrap_or_else(PoisonError::into_inner).stop = true;
-        room.notify_all();
-        result
-    });
-    here.rejoin();
-    result
+            let result = 'take: {
+                let mut tally = sweep.tally();
+                for (i, &entry) in entries.iter().enumerate() {
+                    if Cancel::raised() {
+                        break 'take Err(cut(i));
+                    }
+                    let text = if workers == 0 {
+                        render(entry)
+                    } else {
+                        let Some((mut q, text)) = Queue::take_when_done(queue, ready, i) else {
+                            break 'take Err(cut(i));
+                        };
+                        q.taken = i + 1;
+                        room.notify_all();
+                        text
+                    };
+                    tally.one();
+                    if let Err(e) = take(entry, text) {
+                        break 'take Err(e);
+                    }
+                }
+                Ok(())
+            };
+            queue.lock().unwrap_or_else(PoisonError::into_inner).stop = true;
+            room.notify_all();
+            result
+        })
+    })
 }
 
 #[cfg(test)]

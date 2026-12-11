@@ -72,9 +72,11 @@ impl Cancel {
     ///
     /// Nested in the same flag, `f` keeps what this thread saw of it and
     /// what `f` sees stays seen after. Under another flag, or none, `f`
-    /// starts as if nothing was seen, and the outer state is back after:
-    /// work under a fresh flag takes nothing from the outer request but its
-    /// arguments.
+    /// starts as if nothing was seen: work under a fresh flag takes nothing
+    /// from the outer request but its arguments. What `f` saw stays seen
+    /// after when a flag was in force before, since the outer work takes
+    /// what `f` returns; outside every `within` nothing stays seen, so a
+    /// thread reused for other work starts unseen.
     ///
     /// # Arguments
     ///
@@ -84,25 +86,37 @@ impl Cancel {
     ///
     /// What `f` returns; the flag in force before is in force again after.
     pub fn within<R>(&self, f: impl FnOnce() -> R) -> R {
-        /// Puts back what the thread had seen before, when dropped.
-        struct Restore(bool);
+        /// Puts back what the thread had seen before, when dropped, with
+        /// what it saw since when a flag was in force before.
+        struct Restore {
+            /// What the thread had seen before.
+            outer: bool,
+            /// Whether a flag was in force before.
+            nested: bool,
+        }
         impl Drop for Restore {
-            /// Puts back what the thread had seen before.
+            /// Puts back what the thread had seen before, and what it saw
+            /// since when nested.
             fn drop(&mut self) {
-                SEEN.set(self.0);
+                SEEN.set(self.outer || (self.nested && SEEN.get()));
             }
         }
-        let same = IN_FORCE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .is_some_and(|o| Arc::ptr_eq(&o.0, &self.0))
+        let outer = IN_FORCE.with(|c| c.borrow().as_ref().map(|o| Arc::ptr_eq(&o.0, &self.0)));
+        let _restore = (outer != Some(true)).then(|| Restore {
+            outer: SEEN.replace(false),
+            nested: outer.is_some(),
         });
-        let _restore = (!same).then(|| Restore(SEEN.replace(false)));
         in_force(&IN_FORCE, Some(self.clone()), f)
     }
 
     /// Whether a poll on this thread found the flag in force raised, since
     /// that flag was put in force.
+    ///
+    /// # Returns
+    ///
+    /// `true` once such a poll, or a thread that entered a
+    /// [`crate::analysis::reads::Handle`] of this one, found it raised;
+    /// `false` outside every [`Cancel::within`].
     #[must_use]
     pub(crate) fn seen() -> bool {
         SEEN.get()
@@ -117,6 +131,11 @@ impl Cancel {
     /// The flag in force on this thread, for a caller handing its work to
     /// threads of a pool it does not spawn, each of which runs its share
     /// [`Cancel::within`] it.
+    ///
+    /// Such a thread carries no mark of the flag seen back to the caller
+    /// ([`Cancel::seen`]); only a thread entered through
+    /// [`crate::analysis::reads::Handle`] does, so work inside a memoized
+    /// build fans out that way and no other.
     ///
     /// # Returns
     ///
@@ -252,5 +271,27 @@ mod tests {
             assert!(!Cancel::raised());
         });
         assert!(Cancel::current().is_none());
+    }
+
+    /// A mark set in a nested scope reaches every enclosing scope, and none
+    /// outlives the outermost.
+    ///
+    /// # Panics
+    ///
+    /// When an enclosing scope loses the mark or the thread keeps it after.
+    #[test]
+    fn a_nested_mark_reaches_the_outer_scopes_only() {
+        let (a, b) = (Cancel::new(), Cancel::new());
+        a.raise();
+        let seen = a.within(|| {
+            let in_b = b.within(|| {
+                a.within(|| assert!(Cancel::raised()));
+                Cancel::seen()
+            });
+            (in_b, Cancel::seen())
+        });
+        assert_eq!(seen, (true, true));
+        assert!(!Cancel::seen(), "a mark outlived the outermost scope");
+        a.within(|| assert!(!Cancel::seen(), "a scope started marked"));
     }
 }

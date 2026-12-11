@@ -762,28 +762,54 @@ pub(crate) struct Handle {
     progress: Option<crate::progress::Progress>,
     /// The cap on the threads the spawned thread's sweeps spread over.
     workers: Option<crate::progress::Workers>,
-    /// Set by a spawned thread that saw the flag raised
-    /// ([`crate::cancel::Cancel::seen`]).
+    /// Set when the spawning thread or a spawned thread saw the flag
+    /// raised ([`crate::cancel::Cancel::seen`]).
     seen: Arc<AtomicBool>,
 }
 
 impl Handle {
-    /// Returns the build running on this thread, if any, and the cancel
-    /// flag, the progress and the worker cap in force on it.
-    pub(crate) fn here() -> Self {
+    /// Runs `f` with a handle on this thread's build, cancel flag, progress
+    /// and worker cap, for `f` to give the threads it spawns and joins;
+    /// after `f`, this thread has seen the flag raised when one of them did
+    /// ([`crate::cancel::Cancel::seen`]), so a build or a caller that takes
+    /// what its threads made is kept or not as if it had made it itself
+    /// ([`crate::analysis::Derived`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The work that spawns the threads, each entering a clone of
+    ///   the handle ([`Handle::enter`]), and joins them.
+    ///
+    /// # Returns
+    ///
+    /// What `f` returned.
+    pub(crate) fn scope<R>(f: impl FnOnce(&Self) -> R) -> R {
+        let here = Self::here();
+        let out = f(&here);
+        here.rejoin();
+        out
+    }
+
+    /// Returns the build running on this thread, if any, the cancel flag,
+    /// the progress and the worker cap in force on it, and whether this
+    /// thread has seen that flag raised.
+    fn here() -> Self {
         Self {
             frame: FRAMES.with(|frames| frames.borrow().last().cloned()),
             cancel: crate::cancel::Cancel::current(),
             progress: crate::progress::Progress::current(),
             workers: crate::progress::Workers::current(),
-            seen: Arc::default(),
+            seen: Arc::new(AtomicBool::new(crate::cancel::Cancel::seen())),
         }
     }
 
     /// Runs `f`, on whatever thread, noting its reads into the build this
     /// handle names, under the cancel flag, the progress and the worker
-    /// cap it carries; when `f` saw the flag raised, the handle keeps that
-    /// for [`Handle::rejoin`].
+    /// cap it carries.
+    ///
+    /// `f` starts having seen the flag raised when the spawning thread or
+    /// another thread of the handle had; when `f` sees it, on return or
+    /// while unwinding, the handle keeps that for [`Handle::scope`].
     ///
     /// # Arguments
     ///
@@ -800,27 +826,34 @@ impl Handle {
             workers,
             seen,
         } = self;
+        /// Keeps the thread's mark in the handle when dropped, on return
+        /// and on unwind alike.
+        struct Carry(Arc<AtomicBool>);
+        impl Drop for Carry {
+            /// Keeps the thread's mark in the handle.
+            fn drop(&mut self) {
+                if crate::cancel::Cancel::seen() {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         crate::cancel::Cancel::carried(cancel.as_ref(), || {
-            let out = crate::progress::Progress::carried(progress.as_ref(), || {
+            if seen.load(Ordering::Relaxed) {
+                crate::cancel::Cancel::mark_seen();
+            }
+            let _carry = Carry(seen);
+            crate::progress::Progress::carried(progress.as_ref(), || {
                 crate::progress::Workers::carried(workers, || match frame {
                     Some(frame) => within(frame, f),
                     None => f(),
                 })
-            });
-            if crate::cancel::Cancel::seen() {
-                seen.store(true, Ordering::Relaxed);
-            }
-            out
+            })
         })
     }
 
     /// Marks this thread as having seen the cancel flag raised when a
-    /// thread that entered this handle saw it, so a build or a caller that
-    /// takes what its threads made is kept or not as if it had made it
-    /// itself ([`crate::analysis::Derived`]).
-    ///
-    /// Called once the threads that entered it are joined.
-    pub(crate) fn rejoin(&self) {
+    /// thread that entered this handle saw it; called once they are joined.
+    fn rejoin(&self) {
         if self.seen.load(Ordering::Relaxed) {
             crate::cancel::Cancel::mark_seen();
         }
@@ -1021,9 +1054,10 @@ mod tests {
             assert!(o.types.is_empty());
             note_class("Player");
             note_body(&body);
-            let here = Handle::here();
-            std::thread::scope(|s| {
-                s.spawn(|| here.enter(|| o.applied.get(&0x2000).is_none()));
+            Handle::scope(|here| {
+                std::thread::scope(|s| {
+                    s.spawn(|| here.clone().enter(|| o.applied.get(&0x2000).is_none()));
+                });
             });
             unnoted(|| o.prototypes.get(&0x3000).is_none());
         });

@@ -596,10 +596,7 @@ pub fn decompile_named_all(
 ///
 /// Once the request's cancel flag is raised ([`crate::cancel::Cancel`]) no
 /// worker takes another function: each finishes the one it holds, and the
-/// functions not taken come back `None`. A worker that saw the flag raised
-/// needs no [`super::reads::Handle::rejoin`]: this thread takes its own
-/// share after the workers end, so its first poll then sees the flag raised
-/// too ([`crate::cancel::Cancel::seen`]).
+/// functions not taken come back `None`.
 ///
 /// The renderers a batch takes build their text afresh instead of through
 /// the memo of [`Analysis::derived`]: a sweep over a binary would fill it
@@ -626,8 +623,7 @@ fn render_all<T: Send + Clone>(
     entries: &[u64],
     render: fn(&Program, &Analysis, &Overlay, u64) -> Option<T>,
 ) -> Vec<Option<T>> {
-    let threads = crate::progress::cores().min(entries.len());
-    let workers = if threads > 1 { threads } else { 0 };
+    let workers = crate::progress::cores().min(entries.len());
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| {
         std::cmp::Reverse(analysis.function(entries[i]).map_or(0, Function::size))
@@ -644,13 +640,14 @@ fn render_all<T: Send + Clone>(
         }
         done
     };
-    let here = super::reads::Handle::here();
-    let mut stripes: Vec<Vec<(usize, Option<T>)>> = std::thread::scope(|scope| {
-        let made = (0..workers).filter_map(|_| {
-            let (here, take) = (here.clone(), &take);
-            stack::worker(scope, move || here.enter(take))
-        });
-        super::joined(made.collect())
+    let mut stripes: Vec<Vec<(usize, Option<T>)>> = super::reads::Handle::scope(|here| {
+        std::thread::scope(|scope| {
+            let made = (0..workers).filter(|_| workers > 1).filter_map(|_| {
+                let (here, take) = (here.clone(), &take);
+                stack::worker(scope, move || here.enter(take))
+            });
+            super::joined(made.collect())
+        })
     });
     stripes.push(take());
     let mut out: Vec<Option<T>> = vec![None; entries.len()];
