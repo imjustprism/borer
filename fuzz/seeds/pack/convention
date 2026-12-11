@@ -1,0 +1,5 @@
+pack plat 1
+[imports]
+proto fake.dll!Foo void __stdcall Foo(int a, int b)
+proto FAKE.DLL!Foo int Foo(void)
+proto other.dll!Bar int __fastcall Bar(int a)

@@ -99,4 +99,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "pack"
+path = "fuzz_targets/pack.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

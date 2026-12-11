@@ -1,0 +1,3 @@
+pack plat 1
+[imports]
+proto fake.dll!Foo int Foo(const BAR *b, uint32_t n)

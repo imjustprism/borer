@@ -1,0 +1,7 @@
+pack plat 1
+[imports]
+proto Foo int Foo(void)
+proto (a!Foo int Foo(void)
+proto fake.dll!b!c int f(void)
+proto fake.dll!Foo int Foo(int a
+ordinal fake.dll 7 Baz
