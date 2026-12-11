@@ -44,14 +44,15 @@ pub(super) type Shared<T> = Option<(Arc<T>, Arc<reads::Reads>)>;
 /// build returns, is cut short, or unwinds.
 ///
 /// A cell that receives nothing (a cut build, or one whose `make` panicked)
-/// can never be built again, so the guard then runs `sweep`, which lets go
-/// of such cells and lets the next request build and keep the result.
+/// can never be built again, so the guard then lets go of that one cell,
+/// and the next request builds and keeps the result.
 pub(super) struct Publish<'a, T>(
     /// The cell's result.
     pub(super) &'a OnceLock<Shared<T>>,
     /// What to hand over: `None` until the build has a whole result.
     pub(super) Shared<T>,
-    /// Lets go of every cell that received nothing.
+    /// Lets go of this cell; it takes no lock the build holds, so it runs
+    /// while the build unwinds too.
     pub(super) &'a dyn Fn(),
 );
 

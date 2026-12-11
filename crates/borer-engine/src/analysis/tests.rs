@@ -130,3 +130,36 @@ fn a_cut_request_with_nothing_built_keeps_nothing() {
         "the cut build was kept"
     );
 }
+
+/// A build cut short lets go of its own cell and of no other, so the next
+/// request builds and keeps the result.
+///
+/// Every cut build once swept the cells of every kind to let go of its one.
+///
+/// # Panics
+///
+/// When the cut cell stays, another cell goes, or the next build is not
+/// kept.
+#[test]
+fn a_cut_build_lets_go_of_its_own_cell_only() {
+    use crate::cancel::Cancel;
+    let derived = Derived::default();
+    for item in 0..50_u64 {
+        derived.get_or_build_item("b", 0, item, || item, |_| 0);
+    }
+    assert_eq!(*derived.get_or_build("c", 1_u64, || "whole"), "whole");
+    let cut = Cancel::new();
+    let partial = cut.within(|| {
+        derived.get_or_build("c", 2_u64, || {
+            cut.raise();
+            if Cancel::raised() { "partial" } else { "whole" }
+        })
+    });
+    assert_eq!(*partial, "partial");
+    assert_eq!((derived.held("c"), derived.held("b")), (1, 50));
+    let builds = derived.builds();
+    assert_eq!(*derived.get_or_build("c", 2_u64, || "whole"), "whole");
+    assert_eq!(derived.held("c"), 2, "the next build was not kept");
+    assert_eq!(derived.builds(), builds + 1);
+    assert_eq!(*derived.get_or_build("c", 2_u64, || "built again"), "whole");
+}

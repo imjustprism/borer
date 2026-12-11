@@ -1066,8 +1066,14 @@ impl Derived {
             reads::absorb(read);
             return Arc::clone(value);
         }
-        let sweep = || self.sweep(&|_, _, _| Fate::Keep);
-        let mut publish = Publish(&cell.value, None, &sweep);
+        let let_go = || {
+            if let Some(cells) = self.cells::<K, T>(kind, Find::Held)
+                && let Ok(mut cells) = cells.lock()
+            {
+                cells.retain(|_, held| !Arc::ptr_eq(held, &cell));
+            }
+        };
+        let mut publish = Publish(&cell.value, None, &let_go);
         let (value, read) = reads::recording(make);
         self.builds.fetch_add(1, Ordering::Relaxed);
         reads::absorb(&read);
@@ -1135,6 +1141,34 @@ impl Derived {
         K: Hash + Eq + Send + 'static,
         T: Send + Sync + 'static,
     {
+        let cells = self.cells::<K, T>(kind, find)?;
+        let mut cells = cells.lock().ok()?;
+        match find {
+            Find::Held => cells.get(&(scope, key)).map(Arc::clone),
+            Find::OrMade => Some(Arc::clone(cells.entry((scope, key)).or_default())),
+        }
+    }
+
+    /// The cells of `kind`, made empty when there are none yet and `find`
+    /// says to.
+    ///
+    /// The lock on every kind is let go before the caller locks the cells,
+    /// so no thread holds both while it waits.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind's name.
+    /// * `find` - Whether missing cells are made.
+    ///
+    /// # Returns
+    ///
+    /// The cells, or `None` when a lock is poisoned or, for [`Find::Held`],
+    /// the kind has none.
+    fn cells<K, T>(&self, kind: &'static str, find: Find) -> Option<Arc<Cells<K, T>>>
+    where
+        K: Hash + Eq + Send + 'static,
+        T: Send + Sync + 'static,
+    {
         let id = (kind, TypeId::of::<Cells<K, T>>());
         let cells = {
             let mut kinds = self.kinds.lock().ok()?;
@@ -1146,12 +1180,7 @@ impl Derived {
             };
             Arc::clone(cells)
         };
-        let cells = cells.into_any().downcast::<Cells<K, T>>().ok()?;
-        let mut cells = cells.lock().ok()?;
-        match find {
-            Find::Held => cells.get(&(scope, key)).map(Arc::clone),
-            Find::OrMade => Some(Arc::clone(cells.entry((scope, key)).or_default())),
-        }
+        cells.into_any().downcast::<Cells<K, T>>().ok()
     }
 
     /// Lets go of the least recently asked for item results when they hold
