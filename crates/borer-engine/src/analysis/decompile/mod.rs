@@ -107,7 +107,7 @@ mod wire;
 pub use answer::*;
 use arch::Lifter;
 pub use asserts::*;
-pub use checked::{checked_header, decompile_checked_all, text_check};
+pub use checked::{checked_header, decompile_shown_all, text_check};
 pub use choice::{Choices, Site};
 use declared::Shown;
 use emit::*;

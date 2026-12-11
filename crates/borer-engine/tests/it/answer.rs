@@ -10,7 +10,7 @@
 use borer_engine::analysis::decompile::replay::{BlockCheck, Claim, Disagreement, TextCheck};
 use borer_engine::analysis::decompile::{
     Detail, Site, answer, answer_header, checked_header, decompile_named, shown, skeleton,
-    with_header,
+    text_check, with_header,
 };
 use borer_engine::analysis::render::{Budget, Counterexample, Repair};
 use borer_engine::analysis::{Analysis, Overlay};
@@ -139,7 +139,9 @@ fn a_flagged_answer_carries_the_note_only_for_a_value_that_differs() {
     let flagged = |a: &Analysis| {
         let text = answer(&p, a, &o, 0x1000, Detail::Full).expect("an answer");
         let body = decompile_named(&p, a, &o, 0x1000).expect("a body");
-        let indexed = shown(&p, a, &o, 0x1000, Some(&body)).expect("an index form");
+        let check = text_check(&p, a, &o, 0x1000);
+        let indexed =
+            shown(&p, a, &o, 0x1000, Some(&body), check.as_ref().as_ref()).expect("an index form");
         assert!(
             text.lines()
                 .nth(1)
@@ -219,8 +221,8 @@ fn only_a_flagged_answer_shows_the_rendering_the_search_kept() {
 ///
 /// 0x1000 calls `_callee` at 0x1010, which the text gives no prototype,
 /// so the warning names it. The warning and the next lines read the body
-/// they are given, the check line the memo: a body that calls nothing gets
-/// the same check line and no warning.
+/// they are given, the check line the check they are handed: a body that
+/// calls nothing gets the same check line and no warning.
 #[test]
 fn the_index_form_puts_the_check_and_the_warning_under_the_first_line() {
     let mut code = vec![
@@ -241,8 +243,10 @@ fn the_index_form_puts_the_check_and_the_warning_under_the_first_line() {
     }];
     let a = Analysis::compute(&p);
     let o = Overlay::default();
-    assert_eq!(shown(&p, &a, &o, 0x1000, None), None);
-    assert_eq!(shown(&p, &a, &o, 0x1000, Some("")), None);
+    let checked = text_check(&p, &a, &o, 0x1000);
+    let checked = checked.as_ref().as_ref();
+    assert_eq!(shown(&p, &a, &o, 0x1000, None, checked), None);
+    assert_eq!(shown(&p, &a, &o, 0x1000, Some(""), checked), None);
     let check = checked_header(&p, &a, &o, 0x1000).expect("a check line");
     assert!(
         check.starts_with("// checked vs binary: statements as emitted, "),
@@ -252,11 +256,11 @@ fn the_index_form_puts_the_check_and_the_warning_under_the_first_line() {
         "// warn: callee _callee: no prototype in the text, so arguments and result are guesses";
     let body = decompile_named(&p, &a, &o, 0x1000).expect("a body");
     assert_eq!(
-        shown(&p, &a, &o, 0x1000, Some(&body)),
+        shown(&p, &a, &o, 0x1000, Some(&body), checked),
         Some(with_header(&body, Some(&format!("{check}\n{warn}"))))
     );
     assert_eq!(
-        shown(&p, &a, &o, 0x1000, Some("// f\nreturn;\n")),
+        shown(&p, &a, &o, 0x1000, Some("// f\nreturn;\n"), checked),
         Some(format!("// f\n{check}\nreturn;\n"))
     );
 }

@@ -2,16 +2,18 @@
 //! kept in [`Analysis::derived`] beside the text, and the header line a
 //! `decompile` answer prints from it.
 
-use super::{decompile_witnessed, finished, name_fields, render_all, replay, unless_cut};
+use super::{decompile_witnessed, finished, name_fields, render_all, replay, shown, unless_cut};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::Program;
 
-/// Returns [`decompile_named_all`](super::decompile_named_all)'s texts,
-/// checking each from its own decompilation.
+/// Returns each function's index form ([`shown`]): the text
+/// [`decompile_named_all`](super::decompile_named_all) renders, with its
+/// check, warning and next lines under its first line.
 ///
-/// The checks run across the cores and stay in the memo
-/// [`checked_header`] reads, so a caller printing them decompiles nothing
-/// again.
+/// Each worker checks a function from the decompilation it just made and
+/// renders the lines from the check and the text it holds, so no function
+/// is decompiled or replayed twice whatever the memo keeps. Neither the
+/// check nor the next lines enter the memo: nothing reads a sweep's back.
 ///
 /// # Arguments
 ///
@@ -23,20 +25,15 @@ use crate::program::Program;
 /// # Returns
 ///
 /// One result per entry, in the order of `entries`; `None` where the
-/// request was cut before the entry was taken.
-pub fn decompile_checked_all(
+/// function renders no text or the request was cut before the entry was
+/// taken, and the stopped line ([`unless_cut`]) for one cut while it ran.
+pub fn decompile_shown_all(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     entries: &[u64],
 ) -> Vec<Option<String>> {
-    render_all(
-        program,
-        analysis,
-        overlay,
-        entries,
-        decompile_checked_afresh,
-    )
+    render_all(program, analysis, overlay, entries, decompile_shown_afresh)
 }
 
 /// What the check of a function's answer found ([`replay::TextCheck`]),
@@ -65,30 +62,15 @@ pub fn text_check(
     overlay: &Overlay,
     entry: u64,
 ) -> std::sync::Arc<Option<replay::TextCheck>> {
-    text_check_with(analysis, overlay, entry, || {
-        replay::check_answer(program, analysis, overlay, entry)
-    })
-}
-
-/// [`text_check`] with the check `build` makes when the memo has none.
-///
-/// # Arguments
-///
-/// * `analysis` - Discovery results, holding the memo.
-/// * `overlay` - Names in force.
-/// * `entry` - The function's entry.
-/// * `build` - Checks the function's answer.
-fn text_check_with(
-    analysis: &Analysis,
-    overlay: &Overlay,
-    entry: u64,
-    build: impl FnOnce() -> Option<replay::TextCheck>,
-) -> std::sync::Arc<Option<replay::TextCheck>> {
     analysis.derived.get_or_build_item(
         "text_check",
         overlay.fingerprint(),
         entry,
-        || crate::timing::timed(crate::timing::Step::Replay, build),
+        || {
+            crate::timing::timed(crate::timing::Step::Replay, || {
+                replay::check_answer(program, analysis, overlay, entry)
+            })
+        },
         |c| c.as_ref().map_or(0, replay::TextCheck::bytes),
     )
 }
@@ -122,12 +104,8 @@ pub fn checked_header(
         .map(replay::TextCheck::header)
 }
 
-/// [`decompile_named_afresh`](super::decompile_named_afresh) that also
-/// checks the answer from the same decompilation and keeps the check in
-/// the memo [`text_check`] reads.
-///
-/// The text is not kept: only the check, which is small, so a later
-/// [`checked_header`] reads it instead of decompiling again.
+/// [`decompile_named_afresh`](super::decompile_named_afresh) in the index
+/// form ([`shown`]), checked from the same decompilation.
 ///
 /// # Arguments
 ///
@@ -138,8 +116,9 @@ pub fn checked_header(
 ///
 /// # Returns
 ///
-/// The pseudo-C, or `None` as for [`decompile`](super::decompile).
-fn decompile_checked_afresh(
+/// The index form, the stopped line once cut, or `None` as for
+/// [`decompile`](super::decompile) or [`shown`].
+fn decompile_shown_afresh(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
@@ -147,12 +126,20 @@ fn decompile_checked_afresh(
 ) -> Option<String> {
     let d = decompile_witnessed(program, analysis, overlay, entry)?;
     unless_cut(entry, || {
-        if let Some(w) = d.take_witness() {
-            text_check_with(analysis, overlay, entry, || {
+        let check = d.take_witness().and_then(|w| {
+            crate::timing::timed(crate::timing::Step::Replay, || {
                 replay::check_decompiled(program, analysis, overlay, entry, (&d, &w))
-            });
-        }
-        name_fields(program, analysis, overlay, entry, &d.text)
-            .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
+            })
+        });
+        let text = name_fields(program, analysis, overlay, entry, &d.text)
+            .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown));
+        shown(
+            program,
+            analysis,
+            overlay,
+            entry,
+            text.as_deref(),
+            check.as_ref(),
+        )
     })
 }

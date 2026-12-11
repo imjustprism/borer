@@ -107,28 +107,89 @@ fn the_index_stores_the_warning_the_decompile_answer_shows() {
     assert!(hits[0].line.contains("callee _callee"), "{}", hits[0].line);
 }
 
-/// An index build checks each answer from the decompilation its batch
-/// already made: it keeps the checks and decompiles nothing again for the
-/// headers.
+/// Functions in an image of [`LEAVES`] exported leaves, each adding its
+/// own number to its first argument.
+const LEAVES: u8 = 48;
+
+/// An image of [`LEAVES`] functions 16 bytes apart from 0x1000, none
+/// calling another, each exported by name.
+fn leaves() -> Program {
+    let mut code = Vec::new();
+    for i in 0..LEAVES {
+        code.extend([
+            0x89, 0xc8, // ASM: mov eax, ecx
+            0x83, 0xc0, i,    // ASM: add eax, i
+            0xc3, // ASM: ret
+        ]);
+        code.resize(code.len().next_multiple_of(0x10), 0xcc);
+    }
+    let text = Section::mapped(".text", 0x1000, 0, u64::from(LEAVES) * 0x10, false, true);
+    let mut program = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+    program.symbols = (0..LEAVES)
+        .map(|i| borer_engine::program::Symbol {
+            name: format!("leaf{i}"),
+            addr: 0x1000 + u64::from(i) * 0x10,
+            kind: borer_engine::program::SymbolKind::Export,
+        })
+        .collect();
+    program
+}
+
+/// An index build decompiles and checks each function once, in its sweep,
+/// whatever the memo keeps: under a memo of a few kilobytes it builds what
+/// it builds under the default budget, and the same index.
+///
+/// The build once kept each check in the memo and read it back for the
+/// header after the sweep, in address order; a check the memo had let go
+/// was made again, decompile and replay, on a thread of its own. A test
+/// that only counted the checks held passed on images too small to fill
+/// the memo, while on a large one nearly every function was checked twice.
+///
+/// # Panics
+///
+/// When the build under the small memo builds more, or indexes otherwise.
 #[test]
-fn an_index_build_checks_from_the_batch_decompilation() {
+fn an_index_build_decompiles_each_function_once_whatever_the_memo_keeps() {
+    use borer::index::build;
+    use borer_engine::analysis::{Analysis, Overlay};
+    let (program, overlay) = (leaves(), Overlay::default());
+    let built = |budget: Option<usize>| {
+        let analysis = Analysis::compute(&program);
+        if let Some(bytes) = budget {
+            analysis.derived.set_budget(bytes);
+        }
+        let before = analysis.derived.builds();
+        let index = build(&program, &analysis, &overlay);
+        (index, analysis.derived.builds() - before)
+    };
+    let (whole, builds) = built(None);
+    assert_eq!(whole.functions.len(), usize::from(LEAVES));
+    let (small, small_builds) = built(Some(4 << 10));
+    assert_eq!(small_builds, builds, "built again under the small memo");
+    assert_eq!(small, whole);
+}
+
+/// An index build keeps no check of its own in the memo, and each stored
+/// check line is the check a `decompile` answer prints.
+///
+/// # Panics
+///
+/// When the build left a check in the memo, or a stored text lacks the
+/// answer's check line.
+#[test]
+fn an_index_build_keeps_no_check_and_stores_the_answer_check() {
     use borer::index::build;
     use borer_engine::analysis::decompile::checked_header;
     use borer_engine::analysis::{Analysis, Overlay};
-    let code = vec![
-        0x89, 0xc8, // ASM: mov eax, ecx
-        0x83, 0xc0, 0x01, // ASM: add eax, 1
-        0xc3, // ASM: ret
-    ];
-    let text = Section::mapped(".text", 0x1000, 0, 6, false, true);
-    let program = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
-    let analysis = Analysis::compute(&program);
-    let overlay = Overlay::default();
+    let program = leaves();
+    let (analysis, overlay) = (Analysis::compute(&program), Overlay::default());
     let index = build(&program, &analysis, &overlay);
+    assert_eq!(analysis.derived.held("text_check"), 0, "a check kept");
     assert_eq!(analysis.derived.held("plain_text"), 0, "decompiled again");
-    assert_eq!(analysis.derived.held("text_check"), index.functions.len());
-    let header = checked_header(&program, &analysis, &overlay, 0x1000).expect("a check line");
-    assert!(index.functions[0].text.contains(&header), "{header}");
+    for f in &index.functions {
+        let header = checked_header(&program, &analysis, &overlay, f.entry).expect("a check line");
+        assert_eq!(f.text.lines().nth(1), Some(header.as_str()), "{}", f.text);
+    }
 }
 
 /// A build cut before it decompiles indexes no function, and the analysis

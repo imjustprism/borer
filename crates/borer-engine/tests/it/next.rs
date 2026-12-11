@@ -139,7 +139,7 @@ fn steps_from_a_rendered_text_follow_a_prototype_edit() {
     let mut before = Overlay::default();
     before.comments.insert(0x40_1009, "kept".to_owned());
     let text = decompile(&p, &a, &before, 0x40_1000).unwrap_or_default();
-    let first = next_steps_for(&p, &a, &before, 0x40_1000, &text).to_vec();
+    let first = next_steps_for(&p, &a, &before, 0x40_1000, &text);
     let mut after = before.clone();
     after
         .prototypes

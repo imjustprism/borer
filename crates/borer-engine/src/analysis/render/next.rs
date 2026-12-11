@@ -58,49 +58,18 @@ pub fn next_steps(p: &Program, a: &Analysis, o: &Overlay, entry: u64) -> Arc<Vec
         entry,
         || {
             let text = decompile(p, a, o, entry).unwrap_or_default();
-            steps_of(p, a, o, entry, &text)
+            next_steps_for(p, a, o, entry, &text)
         },
         |steps| steps.iter().map(String::capacity).sum(),
     )
 }
 
-/// The next steps for a text the caller already decompiled.
+/// Returns the next steps for a text the caller already decompiled: the
+/// steps [`next_steps`] memoizes, built afresh.
 ///
-/// The steps are memoized apart from [`next_steps`] and keyed by the text
-/// as well: the text depends on overlay facts (a prototype, a callee's
-/// names) this build does not read, so a result filed under the function
-/// alone would survive an edit that changes the text. Keyed by the text,
-/// an edit that changes it asks again, and one that does not leaves steps
-/// that are still right.
-///
-/// # Arguments
-///
-/// * `p` - The loaded image.
-/// * `a` - The analysis.
-/// * `o` - Names in force.
-/// * `entry` - The function's entry.
-/// * `text` - The decompilation [`next_steps`] would have rendered.
-///
-/// # Returns
-///
-/// As [`next_steps`].
-pub fn next_steps_for(
-    p: &Program,
-    a: &Analysis,
-    o: &Overlay,
-    entry: u64,
-    text: &str,
-) -> Arc<Vec<String>> {
-    a.derived.get_or_build_item(
-        "next_steps_text",
-        o.fingerprint(),
-        (entry, text.to_owned()),
-        || steps_of(p, a, o, entry, text),
-        |steps| text.len() + steps.iter().map(String::capacity).sum::<usize>(),
-    )
-}
-
-/// Builds the steps [`next_steps`] memoizes.
+/// Its other caller, a sweep that renders each function once (the index),
+/// never asks for them again, so they are not memoized: a cell keyed by
+/// the whole text would hold every text the sweep made.
 ///
 /// # Arguments
 ///
@@ -113,7 +82,13 @@ pub fn next_steps_for(
 /// # Returns
 ///
 /// As [`next_steps`].
-fn steps_of(p: &Program, a: &Analysis, o: &Overlay, entry: u64, text: &str) -> Vec<String> {
+pub fn next_steps_for(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+    entry: u64,
+    text: &str,
+) -> Vec<String> {
     if !matches!(p.arch.isa(), Some(crate::isa::Isa::X86 { .. })) {
         return Vec::new();
     }

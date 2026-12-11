@@ -19,7 +19,7 @@
 )]
 
 use borer_engine::analysis::classes::field_names;
-use borer_engine::analysis::decompile::{answer_header, decompile, shown, skeleton};
+use borer_engine::analysis::decompile::{answer_header, decompile, shown, skeleton, text_check};
 use borer_engine::analysis::protos::Proto;
 use borer_engine::analysis::render::{
     FunctionOrder, NEXT_MAX, asserted_fields_tsv, function_rows, function_summary, next_steps,
@@ -1337,6 +1337,8 @@ fn listings_and_packs_mark_a_signature_name() {
     let note = format!("# Foo::get: inferred from {HEDGE}\nfn ");
     assert!(pack.contains(&note), "{pack}");
     let text = decompile(&p, &a, &o, 0x1100).expect("decompiles");
-    let indexed = shown(&p, &a, &o, 0x1100, Some(&text)).unwrap_or_default();
+    let check = text_check(&p, &a, &o, 0x1100);
+    let indexed =
+        shown(&p, &a, &o, 0x1100, Some(&text), check.as_ref().as_ref()).unwrap_or_default();
     assert!(!indexed.contains(HEDGE), "{indexed}");
 }

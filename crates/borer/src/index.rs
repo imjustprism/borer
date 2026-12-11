@@ -19,7 +19,7 @@ use std::io::{BufReader, BufWriter, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use borer_engine::analysis::decompile::{decompile_checked_all, shown};
+use borer_engine::analysis::decompile::decompile_shown_all;
 use borer_engine::analysis::{Analysis, Overlay, name_of, render};
 use borer_engine::pack::Packs;
 use borer_engine::program::Program;
@@ -394,6 +394,9 @@ pub fn program_key(bytes: &[u8]) -> u64 {
 
 /// Decompiles every function of `program` into an index, one stripe per core.
 ///
+/// The workers render each function's stored form whole
+/// ([`decompile_shown_all`]); this thread only files them in address order.
+///
 /// # Arguments
 ///
 /// * `program` - The loaded image.
@@ -409,7 +412,7 @@ pub fn program_key(bytes: &[u8]) -> u64 {
 #[must_use]
 pub fn build(program: &Program, analysis: &Analysis, overlay: &Overlay) -> CodeIndex {
     let entries: Vec<u64> = analysis.functions.iter().map(|f| f.entry).collect();
-    let texts = decompile_checked_all(program, analysis, overlay, &entries);
+    let texts = decompile_shown_all(program, analysis, overlay, &entries);
     let functions: Vec<IndexedFunction> = entries
         .iter()
         .zip(texts)
@@ -417,7 +420,7 @@ pub fn build(program: &Program, analysis: &Analysis, overlay: &Overlay) -> CodeI
         .map(|(&entry, text)| IndexedFunction {
             entry,
             name: name_of(analysis, overlay, entry),
-            text: shown(program, analysis, overlay, entry, text.as_deref()).unwrap_or_default(),
+            text: text.unwrap_or_default(),
         })
         .collect();
     CodeIndex {

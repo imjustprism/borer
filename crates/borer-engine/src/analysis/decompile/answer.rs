@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use super::replay::TextCheck;
 use super::{Kept, Origins, checked_header, decompile_named, origin, skeleton, stack, warn};
 use crate::analysis::{
     Analysis, NameSource, Overlay, decompiled_kept, name_of, referenced_signatures, render,
@@ -208,7 +209,13 @@ pub fn answer_header(
     let lines: Vec<String> = signature_notes(program, analysis, overlay, entry)
         .into_iter()
         .chain(header_lines(
-            program, analysis, overlay, entry, differs, None,
+            program,
+            analysis,
+            overlay,
+            entry,
+            checked_header(program, analysis, overlay, entry),
+            differs,
+            None,
         ))
         .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -223,6 +230,8 @@ pub fn answer_header(
 /// * `analysis` - Its analysis.
 /// * `overlay` - Names in force.
 /// * `entry` - The function's entry.
+/// * `check` - The check line ([`TextCheck::header`]), or `None` when
+///   nothing was checked.
 /// * `differs` - The repair search's note, as [`answer_header`] takes it.
 /// * `body` - The rendered text, or `None` to decompile it.
 ///
@@ -234,10 +243,11 @@ fn header_lines(
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
+    check: Option<String>,
     differs: Option<&str>,
     body: Option<&str>,
 ) -> Option<String> {
-    let mut lines: Vec<String> = checked_header(program, analysis, overlay, entry)
+    let mut lines: Vec<String> = check
         .into_iter()
         .chain(
             analysis
@@ -248,11 +258,21 @@ fn header_lines(
     lines.extend(header_warnings(
         program, analysis, overlay, entry, differs, body,
     ));
-    let steps = body.map_or_else(
-        || render::next_steps(program, analysis, overlay, entry),
-        |text| render::next_steps_for(program, analysis, overlay, entry, text),
-    );
-    lines.extend(steps.iter().map(|step| format!("// next: {step}")));
+    let next = |step: &String| format!("// next: {step}");
+    match body {
+        Some(text) => {
+            lines.extend(
+                render::next_steps_for(program, analysis, overlay, entry, text)
+                    .iter()
+                    .map(next),
+            );
+        }
+        None => lines.extend(
+            render::next_steps(program, analysis, overlay, entry)
+                .iter()
+                .map(next),
+        ),
+    }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -348,12 +368,11 @@ fn header_warnings(
 /// already rendered with the answer's lines under its first line, made
 /// without the repair search.
 ///
-/// The warning and the next lines read `text`, so this does not decompile
-/// the function again. The check line does not: it is the memoized check
-/// of `entry` under `overlay` ([`checked_header`]), so `text` must be the
-/// text that check was made from, as
-/// [`decompile_checked_all`](super::decompile_checked_all) writes it; over
-/// any other text the line would claim a replay nobody ran. With no repair
+/// Every line reads what the caller holds, so this decompiles nothing: the
+/// warning and the next lines read `text`, the check line `check`, which
+/// must be the check of the decompilation `text` was made from, as
+/// [`decompile_shown_all`](super::decompile_shown_all) holds it; over any
+/// other text the line would claim a replay nobody ran. With no repair
 /// search, a function the text check flags gets no note and keeps the text
 /// the decompiler wrote ([`render::answered_flagged`]).
 ///
@@ -365,6 +384,7 @@ fn header_warnings(
 /// * `entry` - The function's entry.
 /// * `text` - The function's text under `overlay`, or `None` when
 ///   decompilation produced nothing.
+/// * `check` - The check of that text, or `None` when nothing was checked.
 ///
 /// # Returns
 ///
@@ -377,9 +397,11 @@ pub fn shown(
     overlay: &Overlay,
     entry: u64,
     text: Option<&str>,
+    check: Option<&TextCheck>,
 ) -> Option<String> {
     let text = text.filter(|body| !body.is_empty())?;
-    let header = header_lines(program, analysis, overlay, entry, None, Some(text));
+    let check = check.map(TextCheck::header);
+    let header = header_lines(program, analysis, overlay, entry, check, None, Some(text));
     Some(with_header(text, header.as_deref()))
 }
 
