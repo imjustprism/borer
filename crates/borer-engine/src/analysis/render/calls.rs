@@ -2,6 +2,7 @@
 //! decompiler resolves at each.
 
 use super::*;
+use crate::analysis::decompile::lift::{ImportNames, import_tables, prototype_at};
 use crate::analysis::decompile::{CallArg, CallSite, call_sites};
 
 /// Most rows one read lists; the rest page with `offset=`.
@@ -402,16 +403,26 @@ fn number(s: &str) -> Option<u64> {
         .flatten()
 }
 
-/// The declared parameter count of an import, `this` included, as a call
-/// on a `bitness`-bit target passes them.
+/// The declared parameter count of the import a call reaches, `this`
+/// included, as the call passes them: what the decompiler reads for the
+/// same call ([`prototype_at`]), so the row and the text agree.
 ///
 /// # Arguments
 ///
-/// * `name` - The bare import name.
-/// * `bitness` - 32 or 64.
-fn declared_params(name: &str, bitness: u32) -> Option<usize> {
-    let proto = crate::analysis::prototypes::msvc_prototype(name)
-        .or_else(|| crate::analysis::prototypes::declared(name, bitness))?;
+/// * `p` - The loaded image.
+/// * `a` - The analysis.
+/// * `o` - The overlay, for a prototype stated at the import.
+/// * `imports` - The import name tables ([`import_tables`]).
+/// * `reached` - The thunk or slot the call reaches.
+fn declared_params(
+    p: &Program,
+    a: &Analysis,
+    o: &Overlay,
+    imports: &ImportNames,
+    reached: u64,
+) -> Option<usize> {
+    let bitness = p.arch.bitness()?;
+    let proto = prototype_at(p, a, o, imports, bitness, reached)?;
     let params = if bitness == 32 {
         proto.stack_params()
     } else {
@@ -503,11 +514,10 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     let va = crate::analysis::resolve_suggesting(p, a, o, &name)?;
     let reach = reach_of(p, a, o, va)?;
     let gathered = gather(p, a, o, &reach, CALLERS_MAX);
-    let declared = reach
-        .import
-        .as_deref()
-        .zip(p.arch.bitness())
-        .and_then(|(n, bits)| declared_params(n, bits));
+    let imports = import_tables(p, a);
+    let slot = reach.import.as_ref().and(reach.slots.first().copied());
+    let declared =
+        |s: &CallSite| slot.and_then(|t| declared_params(p, a, o, &imports, s.target.unwrap_or(t)));
     let rows: Vec<(&Found, Vec<CallArg>)> = gathered
         .found
         .iter()
@@ -515,7 +525,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
             let args = f
                 .site
                 .as_ref()
-                .map_or_else(Vec::new, |s| listed_args(s, declared));
+                .map_or_else(Vec::new, |s| listed_args(s, declared(s)));
             (f, args)
         })
         .filter(|(f, args)| {

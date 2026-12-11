@@ -39,8 +39,8 @@ mod strings;
 mod switch;
 
 pub(in crate::analysis::decompile) use conv::*;
-pub(crate) use effects::sets_without_reading;
 pub(in crate::analysis::decompile) use effects::*;
+pub(crate) use effects::{ImportNames, import_tables, prototype_at, sets_without_reading};
 use homes::late_fixed;
 pub(in crate::analysis::decompile) use homes::vector_saves;
 pub(in crate::analysis::decompile) use homes::{Home, Homes};

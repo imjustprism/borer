@@ -678,7 +678,11 @@ pub fn prototype(h: &Helper, bitness: u32, microsoft: bool) -> Prototype {
     Prototype {
         params,
         this: false,
-        callee_pops: h.stdcall && bitness == 32,
+        pops: if h.stdcall && bitness == 32 {
+            super::prototypes::Pops::Callee
+        } else {
+            super::prototypes::Pops::Caller
+        },
         hidden_return: false,
         variadic: false,
         floats,
@@ -756,10 +760,16 @@ mod tests {
         assert_eq!(returns(umod, 64, true), None);
         let udiv = helper("__udivdi3").expect("a helper");
         let p = prototype(udiv, 32, false);
-        assert_eq!((p.params, p.callee_pops), (4, false));
+        assert_eq!(
+            (p.params, p.pops),
+            (4, super::super::prototypes::Pops::Caller)
+        );
         let alldiv = helper("_alldiv").expect("a helper");
         let p = prototype(alldiv, 32, false);
-        assert_eq!((p.params, p.callee_pops), (4, true));
+        assert_eq!(
+            (p.params, p.pops),
+            (4, super::super::prototypes::Pops::Callee)
+        );
         assert!(super::microsoft(Arch::X86_64, BinaryFormat::Pe));
         assert!(
             !super::microsoft(Arch::Arm64, BinaryFormat::Raw),

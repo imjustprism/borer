@@ -87,8 +87,8 @@ impl Exec<'_, '_> {
     /// Returns the class of the object a call's result points at: the
     /// declared result of a function of the program
     /// ([`Exec::returned_class`]), else the SDK COM interface an import is
-    /// declared to return a pointer to (`Direct3DCreate9` gives
-    /// `IDirect3D9`).
+    /// declared ([`callee_declared`]) to return a pointer to
+    /// (`Direct3DCreate9` gives `IDirect3D9`).
     ///
     /// # Arguments
     ///
@@ -105,8 +105,8 @@ impl Exec<'_, '_> {
         if let Some(c) = target.and_then(|t| self.returned_class(t, arg0_class)) {
             return Some(c);
         }
-        let decl = library_decl(self.ctx, reached)?;
-        sdk::pointed_interface(decl.ret, 1).map(|i| i.name.to_owned())
+        let decl = callee_declared(self.ctx, reached)?;
+        sdk::pointed_interface(&decl.ret_type(), 1).map(|i| i.name.to_owned())
     }
 
     /// Returns how many registers a 32-bit call nothing states the
@@ -159,10 +159,15 @@ impl Exec<'_, '_> {
         let method = self
             .vtable_shape(instr)
             .and_then(|(recv, slot)| self.com_method(&recv, slot));
-        let (outs, lead) = match (method, library_decl(self.ctx, reached)) {
+        let (outs, lead) = match (method, callee_declared(self.ctx, reached)) {
             (Some(m), _) => (m.outs.clone(), 1),
             (None, Some(d)) => (
-                sdk::outs_of(&d.params.iter().map(|p| p.ty).collect::<Vec<_>>()),
+                sdk::outs_of(
+                    &d.param_types()
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .collect::<Vec<_>>(),
+                ),
                 0,
             ),
             (None, None) => (Vec::new(), 0),

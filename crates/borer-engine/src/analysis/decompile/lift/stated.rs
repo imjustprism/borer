@@ -1,10 +1,13 @@
 //! What a declaration states of a callee.
 //!
 //! The prototype an agent stated for a function of the program
-//! ([`Overlay::prototypes`](crate::analysis::Overlay::prototypes)), else
-//! the type library's declaration of an import
-//! ([`crate::analysis::typelib`]), say what the call hands back and, for
-//! an import, what its constant arguments name.
+//! ([`Overlay::prototypes`](crate::analysis::Overlay::prototypes)), at its
+//! entry or at the thunk or slot of an import, else the type library's
+//! declaration of an import ([`crate::analysis::typelib`]), say what the
+//! call hands back and, for an import, what its constant arguments name.
+//! Every reader of an import's declaration asks [`declared_at`], and every
+//! reader of its arity and who pops asks [`prototype_at`], both keyed by
+//! the address the call reaches.
 //!
 //! A call's shape is otherwise read from the code: the registers set before
 //! it, the registers read after it. A declaration is a claim about the
@@ -12,10 +15,15 @@
 //! the call says so ([`Call::contradicted`]) and the block it sits in makes
 //! no claim of agreement with the binary.
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::analysis::decompile::literal::spelled_guid;
+use crate::analysis::protos::{CallConv, Proto};
+use crate::analysis::prototypes::{Pops, Prototype};
 use crate::analysis::sdk;
 use crate::analysis::typelib::{self, Decl, Pass};
+use crate::analysis::utypes::UserType;
 use crate::program::Arch;
 
 /// What a declaration states a callee hands back.
@@ -73,7 +81,189 @@ impl Returns {
     }
 }
 
-/// Returns the type library's declaration of the import a call reaches.
+/// What declares the callee a call reaches through an import, strongest
+/// first ([`declared_at`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Declared<'a> {
+    /// A prototype the project states for it, at the thunk or the slot the
+    /// call reaches. It replaces the library's row whole: its constant
+    /// groups and parameter types go with it.
+    Stated(&'a Proto),
+    /// The type library's row for the import's name.
+    Library(&'static Decl),
+}
+
+impl<'a> Declared<'a> {
+    /// Returns how each fixed parameter passes, in order.
+    ///
+    /// # Arguments
+    ///
+    /// * `types` - The overlay's user types, which a stated type may name.
+    /// * `word` - The machine word in bits.
+    /// * `format` - The calling binary's format.
+    pub(crate) fn passes(
+        &self,
+        types: &BTreeMap<String, UserType>,
+        word: u8,
+        format: BinaryFormat,
+    ) -> Vec<Option<Pass>> {
+        match self {
+            Self::Stated(p) => p
+                .params
+                .iter()
+                .map(|q| q.ty.pass(types, word, format))
+                .collect(),
+            Self::Library(d) => d
+                .params
+                .iter()
+                .map(|q| typelib::pass_of(q.ty, word, format))
+                .collect(),
+        }
+    }
+
+    /// Returns how the result passes, [`Pass::Void`] for none.
+    ///
+    /// # Arguments
+    ///
+    /// * `types` - The overlay's user types, which a stated type may name.
+    /// * `word` - The machine word in bits.
+    /// * `format` - The calling binary's format.
+    pub(crate) fn ret_pass(
+        &self,
+        types: &BTreeMap<String, UserType>,
+        word: u8,
+        format: BinaryFormat,
+    ) -> Option<Pass> {
+        match self {
+            Self::Stated(p) => p
+                .ret
+                .as_ref()
+                .map_or(Some(Pass::Void), |t| t.pass(types, word, format)),
+            Self::Library(d) => typelib::pass_of(d.ret, word, format),
+        }
+    }
+
+    /// Returns the result type as spelled, `void` for none.
+    pub(crate) fn ret_type(&self) -> Cow<'a, str> {
+        match self {
+            Self::Stated(p) => p
+                .ret
+                .as_ref()
+                .map_or(Cow::Borrowed("void"), |t| Cow::Owned(t.spell())),
+            Self::Library(d) => Cow::Borrowed(d.ret),
+        }
+    }
+
+    /// Returns each fixed parameter's type as spelled, in order.
+    pub(crate) fn param_types(&self) -> Vec<Cow<'a, str>> {
+        match self {
+            Self::Stated(p) => p.params.iter().map(|q| Cow::Owned(q.ty.spell())).collect(),
+            Self::Library(d) => d.params.iter().map(|q| Cow::Borrowed(q.ty)).collect(),
+        }
+    }
+
+    /// Returns the constant group parameter `i` takes its values from; a
+    /// stated prototype names none.
+    ///
+    /// # Arguments
+    ///
+    /// * `i` - The parameter's index among the fixed ones.
+    pub(crate) fn group(&self, i: usize) -> Option<&'static str> {
+        match self {
+            Self::Stated(_) => None,
+            Self::Library(d) => d.params.get(i)?.group,
+        }
+    }
+
+    /// Returns the constant group a caller compares the result with; a
+    /// stated prototype names none.
+    pub(crate) fn ret_group(&self) -> Option<&'static str> {
+        match self {
+            Self::Stated(_) => None,
+            Self::Library(d) => d.ret_group,
+        }
+    }
+}
+
+/// Returns what declares the import a call reaches: a prototype the
+/// project states at the thunk or slot reached ([`stated_import`]), else
+/// the type library's row for the import's name.
+///
+/// # Arguments
+///
+/// * `analysis` - The analysis, for a thunk's name.
+/// * `overlay` - The overlay, whose prototypes are read through
+///   [`crate::analysis::reads::Tracked::get`], so an edit of one lets go of
+///   the texts that read it.
+/// * `names` - The import name tables ([`import_tables`]).
+/// * `format` - The calling binary's format, which picks the platform.
+/// * `reached` - The callee's entry or the import slot the call goes
+///   through.
+///
+/// # Returns
+///
+/// The declaration, or `None` when `reached` is no import, or one nothing
+/// declares for the binary's platform.
+pub(crate) fn declared_at<'a>(
+    analysis: &'a crate::analysis::Analysis,
+    overlay: &'a crate::analysis::Overlay,
+    names: &ImportNames,
+    format: BinaryFormat,
+    reached: u64,
+) -> Option<Declared<'a>> {
+    let raw = import_raw(analysis, names, reached)?;
+    match stated_import(analysis, overlay, reached) {
+        Some(p) => Some(Declared::Stated(p)),
+        None => typelib::declared(crate::analysis::bare_name(raw), format).map(Declared::Library),
+    }
+}
+
+/// Returns the prototype the project states at an import's thunk or slot.
+///
+/// A prototype at the entry of a function of the program's own is that
+/// function's, not an import's, so only a slot (in no function) or a thunk
+/// counts. The caller checks that `reached` is an import.
+///
+/// # Arguments
+///
+/// * `analysis` - The analysis, for the function at `reached`.
+/// * `overlay` - The overlay holding the prototypes.
+/// * `reached` - The thunk's entry or the slot.
+pub(in crate::analysis::decompile) fn stated_import<'a>(
+    analysis: &crate::analysis::Analysis,
+    overlay: &'a crate::analysis::Overlay,
+    reached: u64,
+) -> Option<&'a Proto> {
+    analysis
+        .function(reached)
+        .is_none_or(|f| f.thunk.is_some())
+        .then(|| overlay.prototypes.get(&reached))
+        .flatten()
+}
+
+/// Returns what declares the import a call in the function being lifted
+/// reaches ([`declared_at`]).
+///
+/// # Arguments
+///
+/// * `ctx` - The program, its analysis and the overlay.
+/// * `reached` - The callee's entry or the import slot the call goes
+///   through.
+pub(in crate::analysis::decompile) fn callee_declared<'c>(
+    ctx: &'c Ctx<'_>,
+    reached: Option<u64>,
+) -> Option<Declared<'c>> {
+    declared_at(
+        ctx.analysis,
+        ctx.overlay,
+        import_names(ctx),
+        ctx.program.format,
+        reached?,
+    )
+}
+
+/// Returns the type library's declaration of the import a call reaches,
+/// when nothing stated replaces it.
 ///
 /// # Arguments
 ///
@@ -84,40 +274,19 @@ impl Returns {
 /// # Returns
 ///
 /// The declaration, or `None` when the call reaches no import the library
-/// declares for the binary's platform.
+/// declares for the binary's platform, or a prototype is stated for it.
 pub(in crate::analysis::decompile) fn library_decl(
     ctx: &Ctx<'_>,
     reached: Option<u64>,
 ) -> Option<&'static Decl> {
-    import_decl(
-        ctx.analysis,
-        import_names(ctx),
-        ctx.program.format,
-        reached?,
-    )
+    match callee_declared(ctx, reached)? {
+        Declared::Library(d) => Some(d),
+        Declared::Stated(_) => None,
+    }
 }
 
-/// Returns the type library's declaration of the import at `reached`,
-/// for a caller outside the lifter that holds the import tables itself.
-///
-/// # Arguments
-///
-/// * `analysis` - The analysis, for a thunk's name.
-/// * `names` - The import name tables ([`import_tables`]).
-/// * `format` - The calling binary's format, which picks the platform.
-/// * `reached` - The callee's entry or the import slot.
-pub(in crate::analysis::decompile) fn import_decl(
-    analysis: &crate::analysis::Analysis,
-    names: &ImportNames,
-    format: BinaryFormat,
-    reached: u64,
-) -> Option<&'static Decl> {
-    let name = crate::analysis::bare_name(import_raw(analysis, names, reached)?);
-    typelib::declared(name, format)
-}
-
-/// Returns each parameter of a declaration with the argument position it
-/// starts at, up to the first whose slots the target leaves unknown.
+/// Returns each parameter with the argument position it starts at, up to
+/// the first whose slots the target leaves unknown.
 ///
 /// Those are the positions the text and a call site's arguments use: the
 /// stack words before it on 32-bit x86, where a 64-bit integer or a
@@ -133,54 +302,54 @@ pub(in crate::analysis::decompile) fn import_decl(
 ///
 /// # Arguments
 ///
-/// * `decl` - The declaration.
+/// * `passes` - How each parameter passes, read at the target's word
+///   ([`Declared::passes`]).
 /// * `arch` - The calling code's architecture.
 /// * `format` - The calling binary's format.
-pub(in crate::analysis::decompile) fn param_positions(
-    decl: &'static Decl,
+///
+/// # Returns
+///
+/// `(position, parameter index)` per parameter placed, in order.
+pub(crate) fn param_positions(
+    passes: &[Option<Pass>],
     arch: Arch,
     format: BinaryFormat,
-) -> Vec<(usize, &'static typelib::Param)> {
-    let mut out = Vec::with_capacity(decl.params.len());
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(passes.len());
     let mut at = 0usize;
-    for p in &decl.params {
+    for (i, pass) in passes.iter().enumerate() {
         let (start, slots) = match arch {
-            Arch::X86 => match typelib::pass_of(p.ty, 32, format) {
-                Some(pass) => (at, typelib::words32(Some(pass))),
+            Arch::X86 => match pass {
+                Some(p) => (at, typelib::words32(Some(*p))),
                 None => break,
             },
             Arch::X86_64 if crate::analysis::runtime::microsoft(arch, format) => (at, 1),
-            Arch::X86_64 | Arch::Arm64 | Arch::RiscV64 => {
-                match typelib::pass_of(p.ty, 64, format) {
-                    Some(_) => (at, 1),
-                    None => break,
-                }
-            }
-            Arch::Arm => match typelib::pass_of(p.ty, 32, format) {
+            Arch::X86_64 | Arch::Arm64 | Arch::RiscV64 => match pass {
+                Some(_) => (at, 1),
+                None => break,
+            },
+            Arch::Arm => match pass {
                 Some(Pass::Pointer | Pass::Int { bits: ..=32, .. }) => (at, 1),
                 Some(Pass::Int { .. }) => (at.next_multiple_of(2), 2),
                 Some(Pass::Float(_) | Pass::Void) | None => break,
             },
-            Arch::RiscV32 => match typelib::pass_of(p.ty, 32, format) {
+            Arch::RiscV32 => match pass {
                 Some(Pass::Pointer | Pass::Int { bits: ..=32, .. }) => (at, 1),
                 Some(Pass::Int { .. } | Pass::Float(_) | Pass::Void) | None => break,
             },
             Arch::Unknown => break,
         };
-        out.push((start, p));
+        out.push((start, i));
         at = start + slots;
     }
     out
 }
 
-/// Reads a library declaration as the arity a call passes.
+/// Reads a library declaration as the arity a call passes ([`passed`]).
 ///
-/// On a 64-bit target a parameter is one position, a float one in a vector
-/// register; on a 32-bit target it is the stack words it takes (two for a
-/// 64-bit integer or a `double`), popped by the callee when the
-/// declaration's convention says so (`WINAPI` is `__stdcall`) and by the
-/// caller for a `__cdecl` one: the C library, POSIX and every variadic
-/// function.
+/// The callee pops when the declaration's convention says so (`WINAPI` is
+/// `__stdcall`), the caller for a `__cdecl` one: the C library, POSIX and
+/// every variadic function.
 ///
 /// # Arguments
 ///
@@ -191,13 +360,80 @@ pub(in crate::analysis::decompile) fn library_prototype(
     decl: &Decl,
     bitness: u32,
     format: BinaryFormat,
-) -> crate::analysis::prototypes::Prototype {
+) -> Prototype {
     let word = u8::try_from(bitness).unwrap_or(64);
     let passes: Vec<Option<Pass>> = decl
         .params
         .iter()
         .map(|p| typelib::pass_of(p.ty, word, format))
         .collect();
+    let pops = match decl.conv {
+        typelib::Conv::Stdcall | typelib::Conv::Fastcall if !decl.variadic => Pops::Callee,
+        typelib::Conv::Cdecl | typelib::Conv::Stdcall | typelib::Conv::Fastcall => Pops::Caller,
+    };
+    passed(&passes, bitness, pops, decl.variadic)
+}
+
+/// Reads a prototype stated for an import as the arity a call passes
+/// ([`passed`]), its types read with the overlay's user types.
+///
+/// Who pops is the stated convention's (the caller for a variadic list),
+/// else `base`'s, else [`Pops::Unstated`]: a convention nobody states
+/// stays unknown. A stated `__thiscall` or `__fastcall`, whose register
+/// parameters a [`Prototype`] does not represent, and a `base` taking
+/// `this` (a C++ method's mangled name) keep `base`.
+///
+/// # Arguments
+///
+/// * `stated` - The stated prototype.
+/// * `types` - The overlay's user types.
+/// * `bitness` - 32 or 64.
+/// * `format` - The calling binary's format.
+/// * `base` - What the import's name declares ([`prototype_at`]).
+///
+/// # Returns
+///
+/// The prototype, or `base` where the stated one is not counted.
+pub(in crate::analysis::decompile) fn stated_prototype(
+    stated: &Proto,
+    types: &BTreeMap<String, UserType>,
+    bitness: u32,
+    format: BinaryFormat,
+    base: Option<Prototype>,
+) -> Option<Prototype> {
+    if base.is_some_and(|b| b.this) {
+        return base;
+    }
+    let pops = match stated.conv {
+        Some(CallConv::Thiscall | CallConv::Fastcall) => return base,
+        Some(CallConv::Cdecl) => Pops::Caller,
+        Some(CallConv::Stdcall) if !stated.variadic => Pops::Callee,
+        Some(CallConv::Stdcall) => Pops::Caller,
+        None if stated.variadic => Pops::Caller,
+        None => base.map_or(Pops::Unstated, |b| b.pops),
+    };
+    let word = u8::try_from(bitness).unwrap_or(64);
+    let passes: Vec<Option<Pass>> = stated
+        .params
+        .iter()
+        .map(|p| p.ty.pass(types, word, format))
+        .collect();
+    Some(passed(&passes, bitness, pops, stated.variadic))
+}
+
+/// Counts what a call passes for parameters that pass so.
+///
+/// On a 64-bit target a parameter is one position, a float one in a vector
+/// register; on a 32-bit target it is the stack words it takes (two for a
+/// 64-bit integer or a `double`).
+///
+/// # Arguments
+///
+/// * `passes` - How each fixed parameter passes.
+/// * `bitness` - 32 or 64.
+/// * `pops` - Who pops the stack arguments.
+/// * `variadic` - A variable argument list follows.
+fn passed(passes: &[Option<Pass>], bitness: u32, pops: Pops, variadic: bool) -> Prototype {
     let params = if bitness == 32 {
         passes.iter().map(|p| typelib::words32(*p)).sum()
     } else {
@@ -209,19 +445,19 @@ pub(in crate::analysis::decompile) fn library_prototype(
         .enumerate()
         .filter(|(_, p)| matches!(p, Some(Pass::Float(_))))
         .fold(0u8, |m, (i, _)| m | (1 << i));
-    crate::analysis::prototypes::Prototype {
+    Prototype {
         params: u8::try_from(params).unwrap_or(u8::MAX),
         this: false,
-        callee_pops: decl.conv != typelib::Conv::Cdecl && !decl.variadic,
+        pops,
         hidden_return: false,
-        variadic: decl.variadic,
+        variadic,
         floats,
     }
 }
 
 /// Returns what a declaration states a callee hands back: the prototype
-/// stated for the function the call enters, else the library's
-/// declaration of the import it reaches.
+/// stated for the function the call enters, else what declares the import
+/// it reaches ([`callee_declared`]).
 ///
 /// # Arguments
 ///
@@ -246,8 +482,13 @@ pub(in crate::analysis::decompile) fn stated_returns(
             Returns::of(ty.pass(&ctx.overlay.types, word, ctx.program.format), word)
         }));
     }
-    library_decl(ctx, reached)
-        .map(|d| Returns::of(typelib::pass_of(d.ret, word, ctx.program.format), word))
+    callee_declared(ctx, reached)
+        .map(|d| {
+            Returns::of(
+                d.ret_pass(&ctx.overlay.types, word, ctx.program.format),
+                word,
+            )
+        })
         .or_else(|| {
             let h = runtime_helper(ctx, reached?)?;
             let (bits, float) = crate::analysis::runtime::returns(
@@ -313,9 +554,10 @@ fn negative(v: u64, bits: u8) -> Option<String> {
 
 impl Exec<'_, '_> {
     /// Notes the type a declared callee whose result the text binds
-    /// returns (its stated prototype's, else the library's), when the type
-    /// is as wide as the word and no float: the variable holding only such
-    /// results is declared of it ([`Ctx::result_types`]).
+    /// returns (its stated prototype's, else what declares the import it
+    /// reaches), when the type is as wide as the word and no float: the
+    /// variable holding only such results is declared of it
+    /// ([`Ctx::result_types`]).
     ///
     /// # Arguments
     ///
@@ -331,37 +573,36 @@ impl Exec<'_, '_> {
     ) {
         let word = u8::try_from(self.ctx.bitness).unwrap_or(64);
         let format = self.ctx.program.format;
-        let stated = target
+        let Some((pass, group, spelled)) = target
             .and_then(|t| self.ctx.overlay.prototypes.get(&t))
-            .map(|p| {
-                p.ret
-                    .as_ref()
-                    .map(|ty| (ty.spell(), ty.pass(&self.ctx.overlay.types, word, format)))
-            });
-        if let Some((group, ret)) = library_decl(self.ctx, reached)
-            .filter(|_| stated.is_none())
-            .and_then(|d| Some((d.ret_group?, d.ret)))
-        {
-            let bits = typelib::pass_of(ret, word, format).map_or(word, |p| p.bits(word));
+            .map(Declared::Stated)
+            .or_else(|| callee_declared(self.ctx, reached))
+            .map(|d| {
+                let pass = d.ret_pass(&self.ctx.overlay.types, word, format);
+                let typed =
+                    pass.is_some_and(|p| p.bits(word) == word && !matches!(p, Pass::Float(_)));
+                (
+                    pass,
+                    d.ret_group(),
+                    typed.then(|| d.ret_type().into_owned()),
+                )
+            })
+        else {
+            return;
+        };
+        if let Some(group) = group {
+            let bits = pass.map_or(word, |p| p.bits(word));
             self.ctx
                 .result_groups
                 .insert(callee.to_owned(), (group, bits.max(8)));
         }
-        let declared = match stated {
-            Some(ret) => ret,
-            None => library_decl(self.ctx, reached)
-                .map(|d| (d.ret.to_owned(), typelib::pass_of(d.ret, word, format))),
-        };
-        let Some((spelled, pass)) = declared else {
-            return;
-        };
-        if pass.is_some_and(|p| p.bits(word) == word && !matches!(p, Pass::Float(_))) {
+        if let Some(spelled) = spelled {
             self.ctx.result_types.insert(callee.to_owned(), spelled);
         }
     }
 
     /// Renders a call's constant arguments by what the callee's declaration
-    /// says they are.
+    /// says they are ([`callee_declared`]).
     ///
     /// A parameter that takes a constant group names its value by the group
     /// ([`typelib::render`]), at the width the parameter's type passes; a
@@ -386,22 +627,26 @@ impl Exec<'_, '_> {
         reached: Option<u64>,
         args: &mut [String],
     ) {
-        let Some(decl) = library_decl(self.ctx, reached) else {
+        let Some(decl) = callee_declared(self.ctx, reached) else {
             return;
         };
         let word = u8::try_from(self.ctx.bitness).unwrap_or(64);
-        for (at, param) in param_positions(decl, self.ctx.program.arch, self.ctx.program.format) {
+        let format = self.ctx.program.format;
+        let passes = decl.passes(&self.ctx.overlay.types, word, format);
+        let types = decl.param_types();
+        for (at, i) in param_positions(&passes, self.ctx.program.arch, format) {
             let Some(arg) = args.get_mut(at) else {
                 continue;
             };
             let Some(v) = arg_value(arg) else {
                 continue;
             };
-            let pass = typelib::pass_of(param.ty, word, self.ctx.program.format);
-            let named = match (param.group.and_then(typelib::group), pass) {
+            let pass = passes.get(i).copied().flatten();
+            let guid = types.get(i).is_some_and(|t| sdk::guid_pointer(t));
+            let named = match (decl.group(i).and_then(typelib::group), pass) {
                 (Some(g), _) => typelib::render(g, v, pass.map_or(word, |p| p.bits(word)).max(8)),
                 (None, Some(Pass::Pointer)) if v == 0 => Some("NULL".to_owned()),
-                (None, Some(Pass::Pointer)) if sdk::guid_pointer(param.ty) => {
+                (None, Some(Pass::Pointer)) if guid => {
                     spelled_guid(self.ctx.program, self.ctx.analysis, v)
                 }
                 (None, Some(Pass::Int { bits, signed: true })) => negative(v, bits),
@@ -421,11 +666,11 @@ impl Exec<'_, '_> {
 )]
 mod tests {
     use super::{Returns, arg_value, negative, param_positions};
-    use crate::analysis::typelib::{Conv, Decl, Os, Param, Pass};
+    use crate::analysis::typelib::{self, Pass};
     use crate::program::{Arch, BinaryFormat};
 
-    /// Returns the positions `param_positions` gives a declaration of
-    /// parameters typed `types` on `arch` in `format`.
+    /// Returns the positions `param_positions` gives parameters typed
+    /// `types` on `arch` in `format`.
     ///
     /// # Arguments
     ///
@@ -433,23 +678,16 @@ mod tests {
     /// * `arch` - The calling code's architecture.
     /// * `format` - The calling binary's format.
     fn positions(types: &[&'static str], arch: Arch, format: BinaryFormat) -> Vec<usize> {
-        let decl: &'static Decl = Box::leak(Box::new(Decl {
-            name: "f",
-            os: Os::Win,
-            ret: "int",
-            ret_group: None,
-            params: types
-                .iter()
-                .map(|ty| Param {
-                    ty,
-                    name: "p",
-                    group: None,
-                })
-                .collect(),
-            variadic: false,
-            conv: Conv::Cdecl,
-        }));
-        param_positions(decl, arch, format)
+        let word = if matches!(arch, Arch::X86 | Arch::Arm | Arch::RiscV32) {
+            32
+        } else {
+            64
+        };
+        let passes: Vec<Option<Pass>> = types
+            .iter()
+            .map(|ty| typelib::pass_of(ty, word, format))
+            .collect();
+        param_positions(&passes, arch, format)
             .into_iter()
             .map(|(at, _)| at)
             .collect()
@@ -525,5 +763,47 @@ mod tests {
         assert_eq!(Returns::Int(32).filter(false, true), (false, false, true));
         assert_eq!(Returns::Float(64).filter(false, true), (false, true, false));
         assert_eq!(Returns::Float(64).filter(true, false), (false, false, true));
+    }
+
+    /// An import's declaration reads the prototype stated at its slot by
+    /// key, so an edit of that prototype lets go of exactly the results
+    /// that read it.
+    #[test]
+    fn a_stated_import_prototype_is_read_by_key() {
+        use crate::analysis::protos::Proto;
+        use crate::analysis::reads::{Field, recording};
+        use crate::analysis::{Analysis, Overlay};
+        use crate::program::{Program, Section, Symbol, SymbolKind};
+        let slot = 0x40_2000;
+        let mut p = Program::raw(
+            vec![0xc3; 0x2000],
+            Arch::X86_64,
+            0x40_0000,
+            Some(0x40_1000),
+            vec![
+                Section::mapped(".text", 0x40_1000, 0, 0x1000, false, true),
+                Section::mapped(".rdata", slot, 0x1000, 0x1000, false, false),
+            ],
+        );
+        p.format = BinaryFormat::Pe;
+        p.symbols = vec![Symbol {
+            name: "fake.dll!Foo".to_owned(),
+            addr: slot,
+            kind: SymbolKind::Import,
+        }];
+        let a = Analysis::compute(&p);
+        let names = super::import_tables(&p, &a);
+        let mut o = Overlay::default();
+        o.prototypes
+            .insert(slot, Proto::parse("int Foo(int a)").expect("a prototype"));
+        let (stated, read) = recording(|| {
+            matches!(
+                super::declared_at(&a, &o, &names, BinaryFormat::Pe, slot),
+                Some(super::Declared::Stated(_))
+            )
+        });
+        assert!(stated);
+        assert_eq!(read.keys().collect::<Vec<_>>(), [(Field::Prototypes, slot)]);
+        assert!(!read.whole(Field::Prototypes));
     }
 }

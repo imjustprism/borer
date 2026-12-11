@@ -29,6 +29,18 @@ use std::sync::LazyLock;
 
 use msvc_demangler::{CallingConv, FuncClass, StorageClass, Type};
 
+/// Who pops a call's stack arguments on return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pops {
+    /// The caller pops them: `__cdecl`, and every variadic function.
+    Caller,
+    /// The callee pops them: `__stdcall`, `__thiscall`, `__fastcall`.
+    Callee,
+    /// Nothing states it: a prototype stated without a convention, so the
+    /// code after the call decides.
+    Unstated,
+}
+
 /// What a call must supply, and who cleans up after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prototype {
@@ -39,9 +51,8 @@ pub struct Prototype {
     /// The callee takes `this` first: in `ecx` on a 32-bit `__thiscall`, in
     /// the first argument register of a 64-bit method.
     pub this: bool,
-    /// The callee pops its stack arguments on return (`__stdcall`,
-    /// `__thiscall`, `__fastcall`); a `__cdecl` caller pops them itself.
-    pub callee_pops: bool,
+    /// Who pops its stack arguments on return.
+    pub pops: Pops,
     /// The callee returns a class by value, through a pointer the caller
     /// passes as a hidden first stack argument on a 32-bit target and the
     /// callee pops with the rest: `QString QVariant::toString()` takes one
@@ -102,13 +113,17 @@ pub fn msvc_prototype(name: &str) -> Option<Prototype> {
     Some(Prototype {
         params: u8::try_from(fixed.len()).unwrap_or(u8::MAX),
         this,
-        callee_pops: matches!(
+        pops: if matches!(
             conv,
             CallingConv::Thiscall
                 | CallingConv::Stdcall
                 | CallingConv::Fastcall
                 | CallingConv::Pascal
-        ),
+        ) {
+            Pops::Callee
+        } else {
+            Pops::Caller
+        },
         hidden_return,
         variadic: params.types.iter().any(|t| matches!(t, Type::VarArgs)),
         floats,
@@ -152,9 +167,10 @@ pub fn is_c_runtime(dll: &str) -> bool {
 /// The words, or `None` when the import is not in the table, is `__cdecl`
 /// (its caller pops) or takes a structure of unknown size by value.
 pub fn arity(name: &str) -> Option<u8> {
-    declared(name, 32)
-        .filter(|p| p.callee_pops)
-        .map(|p| p.params)
+    declared(name, 32).and_then(|p| match p.pops {
+        Pops::Callee => Some(p.params),
+        Pops::Caller | Pops::Unstated => None,
+    })
 }
 
 /// Returns the prototype the Windows SDK or the C runtime declares for a
@@ -175,17 +191,17 @@ pub fn declared(name: &str, bitness: u32) -> Option<Prototype> {
     let i = TABLE.binary_search_by_key(&name, |row| row.0).ok()?;
     let &(_, kinds, words, flags) = TABLE.get(i)?;
     let variadic = flags.ends_with('v');
-    let (params, callee_pops) = if bitness == 32 {
+    let (params, pops) = if bitness == 32 {
         let pops = match flags.chars().next()? {
-            's' => true,
-            'c' => false,
+            's' if !variadic => Pops::Callee,
+            's' | 'c' => Pops::Caller,
             _ => return None,
         };
-        (words.parse::<u8>().ok()?, pops && !variadic)
+        (words.parse::<u8>().ok()?, pops)
     } else {
         (
             u8::try_from(kinds.len()).ok().filter(|_| kinds != "-")?,
-            false,
+            Pops::Caller,
         )
     };
     let floats = kinds
@@ -197,7 +213,7 @@ pub fn declared(name: &str, bitness: u32) -> Option<Prototype> {
     Some(Prototype {
         params,
         this: false,
-        callee_pops,
+        pops,
         hidden_return: false,
         variadic,
         floats,
@@ -231,7 +247,7 @@ static TABLE: LazyLock<Vec<(&str, &str, &str, &str)>> = LazyLock::new(|| {
     reason = "assertions are the point of a test"
 )]
 mod tests {
-    use super::{Prototype, TABLE, arity, declared, is_c_runtime, msvc_prototype};
+    use super::{Pops, Prototype, TABLE, arity, declared, is_c_runtime, msvc_prototype};
 
     /// The table is sorted and every row is well formed: a name, the 64-bit
     /// kinds, the 32-bit words and the flags.
@@ -306,8 +322,8 @@ mod tests {
         assert_eq!(declared("CreateFileW", 64).map(|p| p.floats), Some(0));
         let printf = declared("wsprintfA", 32);
         assert_eq!(
-            printf.map(|p| (p.params, p.variadic, p.callee_pops)),
-            Some((2, true, false))
+            printf.map(|p| (p.params, p.variadic, p.pops)),
+            Some((2, true, Pops::Caller))
         );
         assert_eq!(declared("NotAnImport", 64), None);
         assert_eq!(declared("bcrypt.dll!BCryptDecrypt", 64), None);
@@ -322,7 +338,7 @@ mod tests {
             Some(Prototype {
                 params: p,
                 this: t,
-                callee_pops: c,
+                pops: if c { Pops::Callee } else { Pops::Caller },
                 hidden_return: h,
                 variadic: false,
                 floats: 0,

@@ -2,6 +2,7 @@
 //! which values a block needs.
 
 use super::*;
+use crate::analysis::prototypes::Pops;
 use crate::analysis::returns::Sse;
 use crate::analysis::x87;
 
@@ -123,7 +124,7 @@ fn register_copy(instr: &Instruction, bitness: u32) -> Option<(Key, Key)> {
 /// demangling every import for each one cost ten milliseconds a call on a
 /// mutant whose symbol table was corrupt, seconds for a function of thirty
 /// blocks.
-pub(in crate::analysis::decompile) struct ImportNames {
+pub(crate) struct ImportNames {
     /// The raw symbol name of the first import at each address.
     by_addr: BTreeMap<u64, String>,
     /// The raw symbol name of the first import carrying each demangled name.
@@ -152,7 +153,7 @@ pub(super) fn import_names<'c>(ctx: &'c Ctx<'_>) -> &'c ImportNames {
 ///
 /// * `program` - The loaded image, for its import symbols.
 /// * `analysis` - Its analysis, whose memo holds the tables.
-pub(in crate::analysis::decompile) fn import_tables(
+pub(crate) fn import_tables(
     program: &Program,
     analysis: &crate::analysis::Analysis,
 ) -> std::sync::Arc<ImportNames> {
@@ -173,52 +174,100 @@ pub(in crate::analysis::decompile) fn import_tables(
     })
 }
 
-/// Returns the prototype of the import a call or jump reaches.
-///
-/// The import's raw symbol name is what carries it: an MSVC-mangled name
-/// states the parameters and the calling convention outright, and a C
-/// name is looked up in the SDK table ([`crate::analysis::prototypes::declared`]),
-/// which says how the target's convention passes it, then in the type
-/// library ([`library_prototype`]), which covers POSIX. A thunk names its
-/// import by the demangled form, so the raw symbol behind it is found by
-/// that.
+/// Returns the prototype of the import a call or jump reaches in the
+/// function being lifted ([`prototype_at`]).
 ///
 /// # Arguments
 ///
 /// * `ctx` - The program and its analysis.
 /// * `target` - The callee's entry when the call is direct, or the import
 ///   slot it calls through.
-///
-/// # Returns
-///
-/// The prototype, or `None` when the target is neither an import with one
-/// nor a compiler runtime helper ([`runtime_helper`]).
 pub(in crate::analysis::decompile) fn import_prototype(
     ctx: &Ctx<'_>,
     target: Option<u64>,
 ) -> Option<crate::analysis::prototypes::Prototype> {
+    prototype_at(
+        ctx.program,
+        ctx.analysis,
+        ctx.overlay,
+        import_names(ctx),
+        ctx.bitness,
+        target?,
+    )
+}
+
+/// Returns the prototype of the import a call or jump reaches: the arity
+/// a call passes and who pops it.
+///
+/// A prototype the project states at the thunk or slot reached
+/// ([`stated_import`]) wins ([`stated_prototype`]). Else the import's raw
+/// symbol name carries it: an MSVC-mangled name states the parameters and
+/// the calling convention outright, and a C name is looked up in the SDK
+/// table ([`crate::analysis::prototypes::declared`]), which says how the
+/// target's convention passes it, then in the type library
+/// ([`library_prototype`]), which covers POSIX. A thunk names its import
+/// by the demangled form, so the raw symbol behind it is found by that.
+///
+/// # Arguments
+///
+/// * `program` - The loaded image, for its format and architecture.
+/// * `analysis` - Its analysis, for a thunk's name.
+/// * `overlay` - The overlay, for stated prototypes and names.
+/// * `names` - The import name tables ([`import_tables`]).
+/// * `bitness` - 32 or 64.
+/// * `reached` - The callee's entry when the call is direct, or the import
+///   slot it calls through.
+///
+/// # Returns
+///
+/// The prototype, or `None` when `reached` is neither an import with one
+/// nor a compiler runtime helper ([`helper_at`]).
+pub(crate) fn prototype_at(
+    program: &Program,
+    analysis: &crate::analysis::Analysis,
+    overlay: &crate::analysis::Overlay,
+    names: &ImportNames,
+    bitness: u32,
+    reached: u64,
+) -> Option<crate::analysis::prototypes::Prototype> {
     use crate::analysis::prototypes::{declared, msvc_prototype};
-    let t = target?;
-    let names = import_names(ctx);
-    import_raw(ctx.analysis, names, t)
-        .map(crate::analysis::bare_name)
-        .and_then(|name| {
-            msvc_prototype(name)
-                .or_else(|| declared(name, ctx.bitness))
-                .or_else(|| {
-                    crate::analysis::typelib::declared(name, ctx.program.format)
-                        .map(|d| library_prototype(d, ctx.bitness, ctx.program.format))
-                })
-        })
-        .or_else(|| {
-            runtime_helper(ctx, t).map(|h| {
-                crate::analysis::runtime::prototype(
-                    h,
-                    ctx.bitness,
-                    crate::analysis::runtime::microsoft(ctx.program.arch, ctx.program.format),
-                )
+    let format = program.format;
+    let raw = import_raw(analysis, names, reached);
+    let base = raw.map(crate::analysis::bare_name).and_then(|name| {
+        msvc_prototype(name)
+            .or_else(|| declared(name, bitness))
+            .or_else(|| {
+                crate::analysis::typelib::declared(name, format)
+                    .map(|d| library_prototype(d, bitness, format))
             })
+    });
+    match raw.and(stated_import(analysis, overlay, reached)) {
+        Some(p) => stated_prototype(p, &overlay.types, bitness, format, base),
+        None => base,
+    }
+    .or_else(|| {
+        helper_at(analysis, overlay, names, reached).map(|h| {
+            crate::analysis::runtime::prototype(
+                h,
+                bitness,
+                crate::analysis::runtime::microsoft(program.arch, format),
+            )
         })
+    })
+}
+
+/// Returns the compiler runtime helper a call or jump reaches in the
+/// function being lifted ([`helper_at`]).
+///
+/// # Arguments
+///
+/// * `ctx` - The program and its analysis.
+/// * `t` - The callee's entry, or the import slot it calls through.
+pub(in crate::analysis::decompile) fn runtime_helper(
+    ctx: &Ctx<'_>,
+    t: u64,
+) -> Option<&'static crate::analysis::runtime::Helper> {
+    helper_at(ctx.analysis, ctx.overlay, import_names(ctx), t)
 }
 
 /// Returns the compiler runtime helper a call or jump reaches
@@ -227,23 +276,26 @@ pub(in crate::analysis::decompile) fn import_prototype(
 ///
 /// # Arguments
 ///
-/// * `ctx` - The program and its analysis.
+/// * `analysis` - The analysis, for a function's name.
+/// * `overlay` - The overlay, for the agent's names.
+/// * `names` - The import name tables ([`import_tables`]).
 /// * `t` - The callee's entry, or the import slot it calls through.
 ///
 /// # Returns
 ///
 /// The helper, or `None` when the callee has no helper's name.
-pub(in crate::analysis::decompile) fn runtime_helper(
-    ctx: &Ctx<'_>,
+fn helper_at(
+    analysis: &crate::analysis::Analysis,
+    overlay: &crate::analysis::Overlay,
+    names: &ImportNames,
     t: u64,
 ) -> Option<&'static crate::analysis::runtime::Helper> {
-    let names = import_names(ctx);
-    ctx.overlay
+    overlay
         .names
         .get(&t)
         .map(String::as_str)
-        .or_else(|| import_raw(ctx.analysis, names, t))
-        .or_else(|| ctx.analysis.function(t)?.name.as_deref())
+        .or_else(|| import_raw(analysis, names, t))
+        .or_else(|| analysis.function(t)?.name.as_deref())
         .and_then(crate::analysis::runtime::helper)
 }
 
@@ -271,7 +323,8 @@ pub(in crate::analysis::decompile) fn runtime_import(ctx: &Ctx<'_>, target: Opti
 /// function with no `ret` of its own (one that ends in a jump to
 /// another, `jmp [edx+0x50]` passing its own argument on) states
 /// nothing, nor does an import of another library without a prototype
-/// or a callee the call does not name. A 64-bit callee pops what its
+/// or with one stated without a convention ([`Pops::Unstated`]), or a
+/// callee the call does not name. A 64-bit callee pops what its
 /// `ret` says, nothing when it has none.
 ///
 /// # Arguments
@@ -299,11 +352,10 @@ pub(in crate::analysis::decompile) fn stated_pop(
         }
     }
     let word = u32::try_from(ctx.conv.word).unwrap_or(0);
-    match import_prototype(ctx, reached) {
-        Some(p) if p.callee_pops && bits32 => Some(u32::from(p.stack_params()) * word),
-        Some(_) => Some(0),
-        None if !bits32 || runtime_import(ctx, reached) => Some(0),
-        None => None,
+    match import_prototype(ctx, reached).map(|p| (p.pops, p)) {
+        Some((Pops::Callee, p)) if bits32 => Some(u32::from(p.stack_params()) * word),
+        Some((Pops::Callee | Pops::Caller, _)) => Some(0),
+        Some((Pops::Unstated, _)) | None => (!bits32 || runtime_import(ctx, reached)).then_some(0),
     }
 }
 

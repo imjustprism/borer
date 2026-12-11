@@ -11,11 +11,11 @@ use std::sync::Arc;
 use super::abi::{self, Conv};
 use super::expr::{Expr, Key, Names, negative_magnitude};
 use super::lift::{
-    ArgAt, Call, Callee, EffectKind, Shown, arg_value, import_decl, import_tables, param_positions,
+    ArgAt, Call, Callee, Declared, EffectKind, Shown, arg_value, declared_at, import_tables,
+    param_positions,
 };
 use super::literal::spelled_guid;
 use super::{Analysis, Overlay, decompiled_cached, name_of};
-use crate::analysis::typelib::Decl;
 use crate::program::Program;
 use crate::strings::{cstr_text_at, wstr_text_at};
 
@@ -169,8 +169,9 @@ pub(crate) fn call_sites(
                 Callee::Builtin(..) => continue,
             };
             let mut args = positioned(&c, conv, bitness, &names);
-            let decl = target.and_then(|t| import_decl(analysis, &imports, program.format, t));
-            spell_guids(program, analysis, decl, &mut args);
+            let decl =
+                target.and_then(|t| declared_at(analysis, overlay, &imports, program.format, t));
+            spell_guids(program, analysis, overlay, (decl, bitness), &mut args);
             out.push(CallSite {
                 at: e.at,
                 target,
@@ -270,21 +271,30 @@ fn positioned(c: &Call, conv: &Conv, bitness: u32, n: &Names<'_>) -> Vec<CallArg
 /// * `program` - The loaded image, whose architecture lays the parameters
 ///   out ([`param_positions`]).
 /// * `analysis` - Its analysis, for the IID homes.
-/// * `decl` - The declaration of the import the call reaches, if any.
+/// * `overlay` - The overlay, whose user types a stated parameter may name.
+/// * `(decl, bitness)` - What declares the import the call reaches, if
+///   anything ([`declared_at`]), and the code's word in bits, which its
+///   parameters pass at.
 /// * `args` - The arguments by position.
 fn spell_guids(
     program: &Program,
     analysis: &Analysis,
-    decl: Option<&'static Decl>,
+    overlay: &Overlay,
+    (decl, bitness): (Option<Declared<'_>>, u32),
     args: &mut [CallArg],
 ) {
     let Some(decl) = decl else {
         return;
     };
-    for (at, param) in param_positions(decl, program.arch, program.format) {
+    let word = u8::try_from(bitness).unwrap_or(64);
+    let passes = decl.passes(&overlay.types, word, program.format);
+    let types = decl.param_types();
+    for (at, i) in param_positions(&passes, program.arch, program.format) {
         if let Some(arg) = args.get_mut(at)
             && let Some(v) = arg_value(&arg.text)
-            && crate::analysis::sdk::guid_pointer(param.ty)
+            && types
+                .get(i)
+                .is_some_and(|t| crate::analysis::sdk::guid_pointer(t))
             && let Some(text) = spelled_guid(program, analysis, v)
         {
             arg.text = text;

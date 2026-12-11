@@ -1208,3 +1208,192 @@ fn an_api_call_types_its_pointer_and_one_in_a_string_does_not() {
     assert!(quoted.contains("\"EnterCriticalSection(a1)\""), "{quoted}");
     assert!(!quoted.contains("LockCount"), "{quoted}");
 }
+
+/// The address-table slot the tests of a stated import read it through.
+const STATED_SLOT: u64 = 0x40_2000;
+/// The thunk that jumps through [`STATED_SLOT`].
+const STATED_THUNK: u64 = 0x40_1020;
+
+/// Builds a PE-shaped image whose code at 0x401000 is `caller`, padded
+/// with `int3` to [`STATED_THUNK`], where a thunk jumps through the slot
+/// of `import` at [`STATED_SLOT`].
+///
+/// # Arguments
+///
+/// * `arch` - [`Arch::X86`] or [`Arch::X86_64`].
+/// * `caller` - The calling function's bytes, under 0x20 of them.
+/// * `import` - The import's name, `module!name`.
+fn thunked(
+    arch: borer_engine::program::Arch,
+    caller: &[u8],
+    import: &str,
+) -> borer_engine::program::Program {
+    use borer_engine::program::{Arch, BinaryFormat, Symbol, SymbolKind};
+    let mut code = caller.to_vec();
+    code.resize(0x20, 0xcc);
+    code.extend_from_slice(&if arch == Arch::X86 {
+        [0xff, 0x25, 0x00, 0x20, 0x40, 0x00] // ASM: jmp [0x402000]
+    } else {
+        [0xff, 0x25, 0xda, 0x0f, 0x00, 0x00] // ASM: jmp [rip+0xfda]
+    });
+    let mut p = crate::raw::image(arch, &code, &[0u8; 8]);
+    p.format = BinaryFormat::Pe;
+    p.symbols = vec![Symbol {
+        name: import.to_owned(),
+        addr: STATED_SLOT,
+        kind: SymbolKind::Import,
+    }];
+    p
+}
+
+/// Returns the text of the function at 0x401000 and the call column of
+/// every `borer://calls` row of the thunk, with `proto` stated at the
+/// thunk.
+///
+/// # Arguments
+///
+/// * `p` - The image ([`thunked`]).
+/// * `proto` - The prototype stated at [`STATED_THUNK`], if any.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: a refusal fails the test"
+)]
+fn stated_at_thunk(
+    p: &borer_engine::program::Program,
+    proto: Option<&str>,
+) -> (String, Vec<String>) {
+    use borer_engine::analysis::protos::Proto;
+    use borer_engine::analysis::render::calls_tsv;
+    let a = Analysis::compute(p);
+    let mut o = Overlay::default();
+    if let Some(text) = proto {
+        o.prototypes
+            .insert(STATED_THUNK, Proto::parse(text).expect("a prototype"));
+    }
+    let text = decompile(p, &a, &o, 0x40_1000).expect("decompiles");
+    let rows = calls_tsv(p, &a, &o, "0x401020")
+        .expect("calls")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split_whitespace().skip(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    (text, rows)
+}
+
+/// A prototype stated at an import's thunk sets the arity the `calls`
+/// rows pad to, as it sets the text's.
+///
+/// `sub rsp,0x28; mov ecx,100; call thunk; add rsp,0x28; ret`, the thunk
+/// jumping through `KERNEL32.dll!Sleep`, which the SDK declares with one
+/// parameter: stated `void Sleep(void)`, the text and the row both pass
+/// nothing, where the row was padded to the SDK's one.
+#[test]
+fn a_stated_import_prototype_sets_the_calls_rows() {
+    use borer_engine::program::Arch;
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xb9, 0x64, 0x00, 0x00, 0x00, // ASM: mov ecx,100
+        0xe8, 0x12, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86_64, &caller, "KERNEL32.dll!Sleep");
+    let (bare, bare_rows) = stated_at_thunk(&p, None);
+    assert!(bare.contains("Sleep(100);"), "{bare}");
+    assert_eq!(bare_rows, ["Sleep(0x64)"]);
+    let (text, rows) = stated_at_thunk(&p, Some("void Sleep(void)"));
+    assert!(text.contains("Sleep();"), "{text}");
+    assert_eq!(rows, ["Sleep()"]);
+}
+
+/// A stated `__cdecl` wins over the SDK's `__stdcall` for who pops.
+///
+/// `push 100; call thunk; add esp,4; mov eax,[esp+4]; ret` on 32-bit x86,
+/// the thunk jumping through `KERNEL32.dll!Sleep`, stated `void __cdecl
+/// Sleep(uint32_t ms)`: the caller pops the word, so the function returns
+/// its own first argument.
+#[test]
+fn a_stated_cdecl_import_leaves_the_caller_to_pop() {
+    use borer_engine::program::Arch;
+    let caller = [
+        0x6a, 0x64, // ASM: push 100
+        0xe8, 0x19, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x83, 0xc4, 0x04, // ASM: add esp,4
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86, &caller, "KERNEL32.dll!Sleep");
+    let (text, _) = stated_at_thunk(&p, Some("void __cdecl Sleep(uint32_t ms)"));
+    assert_eq!(
+        text,
+        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000(uint32_t a1)\n\nSleep(100);\nreturn a1;\n"
+    );
+}
+
+/// A prototype stated without a convention leaves who pops to the code
+/// after the call.
+///
+/// `push 1; call thunk; mov eax,[esp+4]; ret` on 32-bit x86, the thunk
+/// jumping through `fake.dll!Foo`, which no table knows, stated `int
+/// Foo(int a)`: nothing after the call pops, so the callee did, and the
+/// function returns its own first stack argument, which its signature
+/// (read by discovery, which no stated prototype reaches) does not list,
+/// so the text names it `arg_0`. Read as the caller popping, the slot
+/// would be the return address, `retaddr`.
+#[test]
+fn a_stated_import_without_a_convention_pops_as_the_code_says() {
+    use borer_engine::program::Arch;
+    let caller = [
+        0x6a, 0x01, // ASM: push 1
+        0xe8, 0x19, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86, &caller, "fake.dll!Foo");
+    let (text, _) = stated_at_thunk(&p, Some("int Foo(int a)"));
+    assert_eq!(
+        text,
+        "// sub_401000 @ 0x401000: 4 instructions, 2 blocks\n// signature: uint32_t sub_401000()\nuint32_t arg_0;\n\nFoo(1);\nreturn arg_0;\n"
+    );
+}
+
+/// Stating an import's prototype at its slot through the edit path
+/// changes its caller's text in the same analysis.
+///
+/// `push 100; call [slot]; add esp,4; mov eax,[esp+4]; ret` on 32-bit x86,
+/// the slot holding `KERNEL32.dll!Sleep`, decompiled before and after
+/// `void __cdecl Sleep(uint32_t ms)` is committed at the slot. The call
+/// names no function, so only the import's declaration reads the
+/// prototype: the text before it still says the SDK's callee pops.
+#[test]
+fn an_edit_of_an_import_prototype_reaches_its_callers() {
+    use borer_engine::analysis::edit::{Edit, Force, commit, plan};
+    use borer_engine::analysis::protos::Proto;
+    use borer_engine::program::Arch;
+    let caller = [
+        0x6a, 0x64, // ASM: push 100
+        0xff, 0x15, 0x00, 0x20, 0x40, 0x00, // ASM: call [0x402000]
+        0x83, 0xc4, 0x04, // ASM: add esp,4
+        0x8b, 0x44, 0x24, 0x04, // ASM: mov eax,[esp+4]
+        0xc3, // ASM: ret
+    ];
+    let p = thunked(Arch::X86, &caller, "KERNEL32.dll!Sleep");
+    let a = Analysis::compute(&p);
+    let mut o = Overlay::default();
+    let before = decompile(&p, &a, &o, 0x40_1000).expect("decompiles");
+    assert_eq!(
+        before,
+        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000(uint32_t a1, uint32_t a2)\n\nSleep(100);\nreturn a2;\n"
+    );
+    let edits = [Edit::Proto {
+        entry: STATED_SLOT,
+        proto: Proto::parse("void __cdecl Sleep(uint32_t ms)").expect("a prototype"),
+    }];
+    let made = plan(&p, &a, &o, &edits, Force::Refuse).expect("planned");
+    commit(&p, &a, &mut o, &made).expect("committed");
+    let after = decompile(&p, &a, &o, 0x40_1000).expect("decompiles");
+    assert_eq!(
+        after,
+        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000(uint32_t a1)\n\nSleep(100);\nreturn a1;\n"
+    );
+}

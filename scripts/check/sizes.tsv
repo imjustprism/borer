@@ -93,7 +93,7 @@ crates/borer-engine/src/analysis/functions/walk.rs::walk_function#1	460
 crates/borer-engine/src/analysis/libnames.rs::find_with#1	179
 crates/borer-engine/src/analysis/ports.rs::routes#1	124
 crates/borer-engine/src/analysis/qt.rs::infer#1	122
-crates/borer-engine/src/analysis/render/calls.rs::calls_tsv#1	137
+crates/borer-engine/src/analysis/render/calls.rs::calls_tsv#1	136
 crates/borer-engine/src/analysis/render/dataflow.rs::accesses#1	121
 crates/borer-engine/src/analysis/render/dataflow.rs::taint_tsv#1	162
 crates/borer-engine/src/analysis/render/dataflow.rs::why_tsv#1	203
