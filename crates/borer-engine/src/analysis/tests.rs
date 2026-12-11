@@ -544,9 +544,13 @@ fn a_build_whose_worker_panicked_after_the_cut_is_not_kept() {
     keeps_nothing_cut(|d| {
         let make = || {
             let after = || assert!(!crate::cancel::Cancel::raised(), "the worker ends");
-            let (whole, side) = super::beside(|| "whole", after);
-            assert_eq!(side, None);
-            whole
+            super::reads::Handle::scope(|here| {
+                std::thread::scope(|s| {
+                    let side = s.spawn(|| here.clone().enter(after));
+                    assert!(side.join().is_err(), "the worker panicked");
+                });
+            });
+            "whole"
         };
         assert_eq!(*d.get_or_build("p", (), make), "whole");
     });
