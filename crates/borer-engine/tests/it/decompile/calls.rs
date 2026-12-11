@@ -1326,7 +1326,7 @@ fn a_stated_cdecl_import_leaves_the_caller_to_pop() {
     let (text, _) = stated_at_thunk(&p, Some("void __cdecl Sleep(uint32_t ms)"));
     assert_eq!(
         text,
-        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000(uint32_t a1)\n\nSleep(100);\nreturn a1;\n"
+        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000(uint32_t a1)\nextern void Sleep(uint32_t ms);\n\nSleep(100);\nreturn a1;\n"
     );
 }
 
@@ -1353,7 +1353,7 @@ fn a_stated_import_without_a_convention_pops_as_the_code_says() {
     let (text, _) = stated_at_thunk(&p, Some("int Foo(int a)"));
     assert_eq!(
         text,
-        "// sub_401000 @ 0x401000: 4 instructions, 2 blocks\n// signature: uint32_t sub_401000()\nuint32_t arg_0;\n\nFoo(1);\nreturn arg_0;\n"
+        "// sub_401000 @ 0x401000: 4 instructions, 2 blocks\n// signature: uint32_t sub_401000()\nextern int Foo(int a);\nuint32_t arg_0;\n\nFoo(1);\nreturn arg_0;\n"
     );
 }
 
@@ -1394,6 +1394,88 @@ fn an_edit_of_an_import_prototype_reaches_its_callers() {
     let after = decompile(&p, &a, &o, 0x40_1000).expect("decompiles");
     assert_eq!(
         after,
-        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000(uint32_t a1)\n\nSleep(100);\nreturn a1;\n"
+        "// sub_401000 @ 0x401000: 5 instructions, 2 blocks\n// signature: uint32_t sub_401000(uint32_t a1)\nextern void Sleep(uint32_t ms);\n\nSleep(100);\nreturn a1;\n"
+    );
+}
+
+/// Returns the text of an x64 function that calls the import `Foo`
+/// through its thunk with two arguments, `proto` stated at the thunk.
+///
+/// `sub rsp,0x28; mov ecx,1; mov edx,2; call thunk; add rsp,0x28; ret`.
+///
+/// # Arguments
+///
+/// * `format` - The binary's format; a PE names the import
+///   `fake.dll!Foo`, any other plain `Foo`.
+/// * `proto` - The prototype stated at [`STATED_THUNK`].
+fn unit_of_foo(format: borer_engine::program::BinaryFormat, proto: &str) -> String {
+    use borer_engine::program::{Arch, BinaryFormat};
+    let caller = [
+        0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+        0xb9, 0x01, 0x00, 0x00, 0x00, // ASM: mov ecx,1
+        0xba, 0x02, 0x00, 0x00, 0x00, // ASM: mov edx,2
+        0xe8, 0x0d, 0x00, 0x00, 0x00, // ASM: call 0x401020
+        0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+        0xc3, // ASM: ret
+    ];
+    let pe = format == BinaryFormat::Pe;
+    let mut p = thunked(
+        Arch::X86_64,
+        &caller,
+        if pe { "fake.dll!Foo" } else { "Foo" },
+    );
+    p.format = format;
+    stated_at_thunk(&p, Some(proto)).0
+}
+
+/// Returns the line of `text` that is `line`, by its position.
+///
+/// # Arguments
+///
+/// * `text` - The decompilation.
+/// * `line` - The whole line looked for.
+fn line_at(text: &str, line: &str) -> Option<usize> {
+    text.lines().position(|l| l == line)
+}
+
+/// A stated import whose prototype names a type nothing defines behind a
+/// pointer is declared with that type left incomplete, defined first.
+#[test]
+fn a_stated_import_declares_an_unknown_pointee_incomplete() {
+    use borer_engine::program::BinaryFormat;
+    let text = unit_of_foo(BinaryFormat::Pe, "int Foo(const BAR *b, uint32_t n)");
+    let alias = line_at(&text, "#define BAR struct BAR");
+    let extern_ = line_at(&text, "extern int Foo(const BAR *b, uint32_t n);");
+    assert!(
+        alias.is_some() && extern_.is_some() && alias < extern_,
+        "{text}"
+    );
+}
+
+/// A stated import that passes a type nothing defines by value stays
+/// undeclared: no call can pass an incomplete type.
+#[test]
+fn a_stated_import_passing_an_unknown_type_by_value_is_not_declared() {
+    use borer_engine::program::BinaryFormat;
+    let text = unit_of_foo(BinaryFormat::Pe, "int Foo(BAR b)");
+    assert!(text.contains("Foo("), "{text}");
+    assert!(!text.contains("extern "), "{text}");
+    assert!(!text.contains("#define BAR"), "{text}");
+}
+
+/// A stated import's type the type library defines is defined as the
+/// library states it, before the declaration, and passes by value.
+///
+/// The type library defines C library types for ELF only, so the image is
+/// an ELF one and the type glibc's `pid_t`.
+#[test]
+fn a_stated_import_defines_a_library_type_first() {
+    use borer_engine::program::BinaryFormat;
+    let text = unit_of_foo(BinaryFormat::Elf, "int Foo(pid_t n)");
+    let alias = line_at(&text, "#define pid_t int");
+    let extern_ = line_at(&text, "extern int Foo(pid_t n);");
+    assert!(
+        alias.is_some() && extern_.is_some() && alias < extern_,
+        "{text}"
     );
 }

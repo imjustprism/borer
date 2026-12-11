@@ -17,7 +17,8 @@
 //!   the binary exports, from its ABI facts alone
 //!   ([`prototype`](abi::function::prototype)), so two functions that call
 //!   each other declare each other in either order; a runtime helper's
-//!   prototype from the runtime table ([`crate::analysis::runtime`]); and the C library's
+//!   prototype from the runtime table ([`crate::analysis::runtime`]); an
+//!   import's prototype as the project states it; and the C library's
 //!   declaration of a function or import it names, when the type library
 //!   states it in C's own types;
 //! - the body of each small leaf function the binary does not export, as
@@ -39,6 +40,7 @@ use crate::fxmap::FxHashSet;
 use crate::program::SymbolKind;
 use cir::{CTy, Item, Name, Proto};
 use helper::Helper;
+use lift::{Declared::Stated, declared_at, import_tables};
 use std::sync::Arc;
 
 /// Most bytes a function's body may take on its one line to be defined in
@@ -116,8 +118,9 @@ pub(super) struct Index {
     exported: BTreeSet<u64>,
     /// Each data symbol's name as the text spells it, to its address.
     pub(super) data: BTreeMap<String, u64>,
-    /// The imports' names, as the text spells them.
-    imports: BTreeSet<String>,
+    /// The imports' names, as the text spells them, each to its address
+    /// table slot; `None` when several imports share the name.
+    imports: BTreeMap<String, Option<u64>>,
     /// The C names ([`c_name`]) the file shows never return
     /// ([`noreturn_names`]).
     noreturn: BTreeSet<String>,
@@ -161,7 +164,10 @@ pub(super) fn index(program: &Program, analysis: &Analysis, overlay: &Overlay) -
                 for s in &program.symbols {
                     match s.kind {
                         SymbolKind::Import => {
-                            ix.imports.insert(expr::bare(&s.name).into_owned());
+                            ix.imports
+                                .entry(expr::bare(&s.name).into_owned())
+                                .and_modify(|slot| *slot = None)
+                                .or_insert(Some(s.addr));
                         }
                         SymbolKind::Export | SymbolKind::Local | SymbolKind::Data => {
                             if s.kind == SymbolKind::Export {
@@ -235,6 +241,9 @@ struct Declared {
     proto: Proto,
     /// The body, `None` for a function defined outside the unit.
     body: Option<cir::Body>,
+    /// The type names a stated prototype spells that the unit must define
+    /// before it ([`stated_words`]); empty for any other declaration.
+    words: Vec<String>,
 }
 
 /// Gives each function the unit declares outside it the pointer types
@@ -404,7 +413,9 @@ pub(super) fn close(
 ///
 /// They are a definition ([`Item::Alias`]) for each
 /// type name the library's headers define or the debug information
-/// states as a typedef, and each typedef those name; C23's `nullptr` for
+/// states as a typedef, and each typedef those name, or else for a type
+/// name only a stated prototype spells, `#define BAR struct BAR`, which
+/// leaves it incomplete ([`stated_words`]); C23's `nullptr` for
 /// an older C ([`Item::Nullptr`]); on Linux the thread block's address a
 /// segment register's reads are spelled from ([`Item::ThreadBase`]); a
 /// `#define` for each constant the type library names by value
@@ -422,7 +433,8 @@ pub(super) fn close(
 /// * `typedefs` - The debug information's typedefs, by name.
 /// * `ix` - The program's names: an object must be data or an import.
 /// * `own` - The function's own name.
-/// * `decls` - The functions the unit declares.
+/// * `decls` - The functions the unit declares, with the type names
+///   their stated prototypes spell.
 ///
 /// # Returns
 ///
@@ -445,15 +457,20 @@ fn library_items(
             *w != own
                 && !declared.contains(w.as_str())
                 && !decls.contains_key(*w)
-                && (ix.data.contains_key(*w) || ix.imports.contains(*w))
+                && (ix.data.contains_key(*w) || ix.imports.contains_key(*w))
         })
         .filter_map(|w| crate::analysis::typelib::data_type(w, format).map(|t| (w, t)))
+        .collect();
+    let stated: BTreeSet<&str> = decls
+        .values()
+        .flat_map(|d| d.words.iter().map(String::as_str))
         .collect();
     let mut named: Vec<String> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
     let mut pending: Vec<String> = types
         .into_iter()
         .chain(objects.iter().flat_map(|(_, t)| words(t)))
+        .chain(stated.iter().map(|w| (*w).to_owned()))
         .collect();
     pending.reverse();
     while let Some(w) = pending.pop() {
@@ -468,6 +485,8 @@ fn library_items(
             let t = if t.starts_with("enum ") { "int" } else { t };
             items.push(Item::Alias(CTy::Named(t.to_owned()), Name::of(w)));
             pending.extend(untagged(words(t)).into_iter().rev());
+        } else if stated.contains(w.as_str()) {
+            items.push(Item::Alias(CTy::Named(format!("struct {w}")), Name::of(w)));
         }
     }
     if used.iter().any(|w| w == "nullptr") {
@@ -613,8 +632,10 @@ fn pointer_ty(p: &Proto) -> Option<CTy> {
 /// Returns how the unit declares one name the text uses, when it names a
 /// runtime helper, a function or an import the unit can declare.
 ///
-/// A runtime helper gets its libgcc prototype, and a function or import
-/// the C library names gets the library's. Of the program's own
+/// A runtime helper gets its libgcc prototype. An import, or the thunk
+/// the text calls it by, gets the prototype the project states at the
+/// thunk or at its slot ([`stated`]), and otherwise the C library's when
+/// the library names it, as does a function. Of the program's own
 /// functions, a small leaf the binary does not export is defined
 /// ([`definition`]) and any other is declared from its ABI facts.
 ///
@@ -634,13 +655,31 @@ fn declaration(
     name: &str,
     define: bool,
 ) -> Option<Declared> {
-    let outside = |proto| Declared { proto, body: None };
+    let outside = |proto| Declared {
+        proto,
+        body: None,
+        words: Vec::new(),
+    };
     if let Some(proto) = crate::analysis::runtime::helper(name).map(|h| h.proto) {
         return parse_proto(proto, name).map(outside);
     }
     let function = ix.functions.get(name).copied();
-    if function.is_none() && !ix.imports.contains(name) {
+    let slot = ix.imports.get(name);
+    if function.is_none() && slot.is_none() {
         return None;
+    }
+    let names = import_tables(program, analysis);
+    let stated_at = [function, slot.copied().flatten()]
+        .into_iter()
+        .flatten()
+        .find_map(
+            |r| match declared_at(analysis, overlay, &names, program.format, r) {
+                Some(Stated(p)) => Some(p),
+                Some(lift::Declared::Library(_)) | None => None,
+            },
+        );
+    if let Some(p) = stated_at {
+        return stated(p, name, program);
     }
     if let Some(p) = library(name, program.format) {
         return Some(outside(p));
@@ -657,6 +696,78 @@ fn declaration(
         return Some(d);
     }
     abi::function::prototype(program, analysis, overlay, e).map(|p| outside(p.proto()))
+}
+
+/// Returns the declaration of an import in the types the project states
+/// for it, `extern int Foo(const BAR *b, uint32_t n);`.
+///
+/// # Arguments
+///
+/// * `p` - The stated prototype.
+/// * `name` - The import's name as the text spells it.
+/// * `program` - The loaded image, whose type library and debug
+///   information define type names.
+///
+/// # Returns
+///
+/// The declaration with the type names the unit must define, or `None`
+/// when a stated type is one no call can pass ([`stated_words`]).
+fn stated(p: &crate::analysis::protos::Proto, name: &str, program: &Program) -> Option<Declared> {
+    let mut words = Vec::new();
+    for t in p.ret.iter().chain(p.params.iter().map(|q| &q.ty)) {
+        words.extend(stated_words(t, program)?);
+    }
+    let cty = |t: &crate::analysis::protos::CType| CTy::parse(&t.spell());
+    Some(Declared {
+        proto: Proto {
+            ret: p.ret.as_ref().map_or(CTy::Void, cty),
+            name: Name::of(name),
+            params: p
+                .params
+                .iter()
+                .map(|q| (cty(&q.ty), (!q.name.is_empty()).then(|| Name::of(&q.name))))
+                .collect(),
+            variadic: p.variadic,
+        },
+        body: None,
+        words,
+    })
+}
+
+/// Returns the type names a stated type spells that the unit must define
+/// before declaring it: each word that is not one of C's own types.
+///
+/// One the type library or the debug information defines is defined as
+/// they state it; any other is declared incomplete, `#define BAR struct
+/// BAR`, which serves behind a pointer ([`library_items`]). An incomplete
+/// type passed or returned by value is legal in a declaration (C11
+/// 6.7.6.3p12), but no call can pass one, so it refuses the declaration,
+/// as does a C++ qualified name, which C cannot spell.
+///
+/// # Arguments
+///
+/// * `t` - The stated type.
+/// * `program` - The loaded image, whose type library and debug
+///   information define type names.
+///
+/// # Returns
+///
+/// The words, or `None` when the type refuses the declaration.
+fn stated_words(t: &crate::analysis::protos::CType, program: &Program) -> Option<Vec<String>> {
+    let known = |w: &str| {
+        crate::analysis::typelib::type_definition(w, program.format).is_some()
+            || program.debug_typedefs.contains_key(w)
+    };
+    let tagged = t
+        .base
+        .split(' ')
+        .any(|w| matches!(w, "struct" | "union" | "enum"));
+    let ws: Vec<String> = untagged(words(&t.base))
+        .into_iter()
+        .filter(|w| w != "volatile" && !standard_type(w))
+        .collect();
+    let by_value = t.stars == 0 && (tagged || ws.iter().any(|w| !known(w)));
+    (!by_value && !t.base.contains("::")).then_some(ws)
 }
 
 /// Tells whether a name belongs to the C implementation.
@@ -843,6 +954,7 @@ fn defined_body(
     (closed && plain && size <= BODY_MAX).then(|| Declared {
         body: Some(cir::build(&code)),
         proto,
+        words: Vec::new(),
     })
 }
 
@@ -1771,475 +1883,4 @@ fn code_of(line: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        Caller, Index, Item, call_arities, code_of, declarable, declare_globals,
-        implementation_named, library_items, own_prototype, param, parse_proto, plain_type,
-        platform_declarations, undeclared_words, words,
-    };
-
-    /// A parameter whose last character outside a name is wider than a byte
-    /// is read without slicing inside that character.
-    ///
-    /// # Panics
-    ///
-    /// When the parameter panics or is read otherwise.
-    #[test]
-    fn a_parameter_ending_in_a_wide_character_is_read() {
-        assert!(param("int \u{15c}").1.is_none());
-        assert!(param("char \u{15c}x").1.is_some());
-    }
-
-    /// A global the code names undeclared is declared after the text's own
-    /// declarations; one only a literal spells is not, nor one declared.
-    ///
-    /// A data symbol named by its address alone stays undeclared, since
-    /// the file would hoist the declaration above every body.
-    ///
-    /// # Panics
-    ///
-    /// When a declaration is written or left out otherwise.
-    #[test]
-    fn a_named_global_is_declared() {
-        let text = "// f @ 0x10\nuint64_t var1;\nuint32_t g32_10; // @ 0x10\n\nvar1 = &g64_3000;\nputs(\"g64_4000\");\nreturn g32_10;\n";
-        assert_eq!(
-            declare_globals(text, &undeclared_words(text)),
-            "// f @ 0x10\nuint64_t var1;\nuint64_t g64_3000; // @ 0x3000\nuint32_t g32_10; // @ 0x10\n\nvar1 = &g64_3000;\nputs(\"g64_4000\");\nreturn g32_10;\n"
-        );
-        let named = "// f @ 0x10\nuint64_t var1;\n\nvar1 = (uintptr_t)&handlers;\nreturn var1;\n";
-        assert_eq!(declare_globals(named, &undeclared_words(named)), named);
-    }
-
-    /// A parameter, a local, a keyword or a name C's headers define is
-    /// never declared for the binary.
-    ///
-    /// Nor is a name both a function and a data symbol bear.
-    ///
-    /// # Panics
-    ///
-    /// When a name is declarable otherwise.
-    #[test]
-    fn names_c_or_the_text_owns_are_not_declared() {
-        let text = "// f @ 0x10\n// signature: uint32_t f(uint32_t count)\nuint32_t lock;\n\nreturn count + lock + NULL + other;\n";
-        assert_eq!(undeclared_words(text), ["return", "NULL", "other"]);
-        let ix = Index {
-            functions: BTreeMap::from([("tick".to_owned(), 0x1000)]),
-            data: BTreeMap::from([("tick".to_owned(), 0x4000), ("handlers".to_owned(), 0x4010)]),
-            ..Index::default()
-        };
-        for name in [
-            "tick",
-            "NULL",
-            "while",
-            "memcpy",
-            "INT32_MAX",
-            "size_t",
-            "EXIT_FAILURE",
-            "inline",
-            "bool",
-            "true",
-            "static_assert",
-            "_Bool",
-        ] {
-            assert!(!declarable(name, &ix), "{name}");
-        }
-        assert!(declarable("handlers", &ix));
-        assert!(declarable("other", &ix));
-        let block = "// f @ 0x10\n// signature: void f(void)\n\nif (g()) {\n  uint32_t inner, *p;\n  inner = h(p);\n}\nreturn;\n";
-        assert_eq!(undeclared_words(block), ["if", "g", "h", "return"]);
-    }
-
-    /// A text's undeclared words leave out each name a declaration line
-    /// states, and twenty thousand calls to as many declared functions
-    /// leave out every one of them, read in one pass.
-    ///
-    /// # Panics
-    ///
-    /// When a declared name is kept or an undeclared one lost.
-    #[test]
-    fn undeclared_words_leave_out_the_declared_names() {
-        let small = "// f @ 0x10\nextern uint32_t g(uint32_t a1);\nuint8_t buf[4]; // @ 0x4000\n\nreturn g(h(buf[0]));\n";
-        assert_eq!(undeclared_words(small), ["return", "h"]);
-        let mut big = String::from("// f @ 0x10\n");
-        for i in 0..20_000 {
-            big.push_str(&format!("extern void sub_{i:x}(void);\n"));
-        }
-        big.push('\n');
-        for i in 0..20_000 {
-            big.push_str(&format!("sub_{i:x}();\n"));
-        }
-        big.push_str("other();\n");
-        assert_eq!(undeclared_words(&big), ["other"]);
-    }
-    use crate::analysis::decompile::cir;
-    use crate::program::BinaryFormat;
-    use std::collections::BTreeMap;
-
-    /// A text's identifiers leave out comments, literals and members.
-    ///
-    /// # Panics
-    ///
-    /// When a word is missing or one of those is read as a word.
-    #[test]
-    fn words_skip_comments_literals_and_members() {
-        let text = "// signature: uint64_t f(uint64_t a1)\n\
-                    uint64_t g; // @ 0x10 h_hidden\n\
-                    return h_is_odd(a1 - 1) + p->op_add + s.op_sub + puts(\"op_mul(\");\n";
-        assert_eq!(
-            words(text),
-            [
-                "uint64_t", "g", "return", "h_is_odd", "a1", "p", "s", "puts"
-            ]
-        );
-        assert_eq!(code_of("x = \"//\"; // c"), "x = \"//\"; ");
-    }
-
-    /// A signature reads into a prototype that prints back as written,
-    /// and one that does not name the function is refused.
-    ///
-    /// # Panics
-    ///
-    /// When a prototype is misread.
-    #[test]
-    fn a_signature_reads_into_a_prototype() {
-        let p = parse_proto("uint32_t op_add(uint64_t a1, const char *s)", "op_add").unwrap();
-        assert_eq!(p.params.len(), 2);
-        let mut out = String::new();
-        cir::print_items(&[Item::Extern(p)], &mut out);
-        assert_eq!(out, "extern uint32_t op_add(uint64_t a1, const char *s);\n");
-        let p = parse_proto("char *f(void)", "f").unwrap();
-        assert!(p.params.is_empty());
-        let mut out = String::new();
-        cir::print_items(&[Item::Extern(p)], &mut out);
-        assert_eq!(out, "extern char *f(void);\n");
-        assert!(parse_proto("uint64_t (*)(uint64_t)", "f").is_none());
-        assert!(parse_proto("uint64_t xf(uint64_t)", "f").is_none());
-        assert!(plain_type("const char *") && plain_type("uint64_t"));
-        assert!(!plain_type("HANDLE") && !plain_type("FILE *"));
-    }
-
-    /// A signature naming two parameters alike keeps their types only.
-    ///
-    /// # Panics
-    ///
-    /// When a name survives.
-    #[test]
-    fn a_signature_with_a_repeated_name_loses_its_names() {
-        let p = parse_proto("char *f(void *d, size_t n, void *d)", "f").unwrap();
-        let mut out = String::new();
-        cir::print_items(&[Item::Extern(p)], &mut out);
-        assert_eq!(out, "extern char *f(void *, size_t, void *);\n");
-    }
-
-    /// A name the C implementation declares is recognized: a standard
-    /// function, a reserved name and one the type library knows.
-    ///
-    /// # Panics
-    ///
-    /// When one is missed or a program's own name is taken for one.
-    #[test]
-    fn the_implementation_s_names_are_recognized() {
-        for name in ["_exit", "exit", "sqrt", "__scrt_fastfail", "strlen"] {
-            assert!(implementation_named(name, BinaryFormat::Pe), "{name}");
-        }
-        for name in ["h_is_odd", "op_add", "sub_401000"] {
-            assert!(!implementation_named(name, BinaryFormat::Elf), "{name}");
-        }
-    }
-
-    /// The C library's `stderr` a text reads is declared with the type
-    /// the headers give it, and `FILE` before it, the signature's use of
-    /// `FILE` counted; a PE's library names no such object.
-    ///
-    /// # Panics
-    ///
-    /// When a declaration is missing or made for the wrong platform.
-    #[test]
-    fn the_library_s_data_and_types_are_declared() {
-        let mut ix = Index::default();
-        ix.data.insert("stderr".to_owned(), 0x4040);
-        let text = "// signature: int f(FILE *s, time_t t)\n\
-                    \n\
-                    fputs(\"x\", *(uint64_t*)&stderr);\n";
-        let mut out = String::new();
-        let items = library_items(
-            text,
-            BinaryFormat::Elf,
-            &BTreeMap::new(),
-            &ix,
-            "f",
-            &BTreeMap::new(),
-        );
-        cir::print_items(&items, &mut out);
-        assert_eq!(
-            out,
-            "#define FILE struct _IO_FILE\n#define time_t long\nextern FILE* stderr;\n"
-        );
-        assert!(
-            library_items(
-                text,
-                BinaryFormat::Pe,
-                &BTreeMap::new(),
-                &ix,
-                "f",
-                &BTreeMap::new()
-            )
-            .is_empty()
-        );
-    }
-
-    /// A constant the type library names in the text is defined by its
-    /// value on the binary's platform, and `nullptr` for a C before C23.
-    ///
-    /// # Panics
-    ///
-    /// When a constant is left undefined or given the other platform's
-    /// value.
-    #[test]
-    fn the_library_s_constants_are_defined() {
-        let text = "// signature: int f(char *a1)\n\
-                    \n\
-                    if (a1 == nullptr) {\n  signal(SIGALRM, 0);\n}\n\
-                    return open(a1, O_RDWR);\n";
-        let mut out = String::new();
-        let items = library_items(
-            text,
-            BinaryFormat::Elf,
-            &BTreeMap::new(),
-            &Index::default(),
-            "f",
-            &BTreeMap::new(),
-        );
-        cir::print_items(&items, &mut out);
-        assert_eq!(
-            out,
-            "#define nullptr ((void *)0)\n#define SIGALRM 14\n#define O_RDWR 2\n"
-        );
-    }
-
-    /// A typedef the debug information states is defined where the text
-    /// spells a type with it.
-    ///
-    /// So is each typedef its definition names; a word that names a
-    /// variable or a tag is no type, a standard header's type keeps the
-    /// header's definition, and an enumeration is an `int`.
-    ///
-    /// # Panics
-    ///
-    /// When a typedef is left undefined or a variable's name is defined.
-    #[test]
-    fn the_debug_typedefs_a_text_spells_are_defined() {
-        let typedefs: BTreeMap<String, String> = [
-            ("z_streamp", "z_stream *"),
-            ("z_stream", "struct z_stream_s"),
-            ("z_stream_s", "int"),
-            ("uLong", "unsigned long"),
-            ("buffer", "int"),
-            ("size_t", "long unsigned int"),
-            ("code_t", "enum code_e"),
-        ]
-        .into_iter()
-        .map(|(n, t)| (n.to_owned(), t.to_owned()))
-        .collect();
-        let text = "// signature: code_t f(z_streamp strm, char *buffer, size_t n)\n\
-                    uLong var1;\n\
-                    \n\
-                    var1 = buffer[0];\n";
-        let mut out = String::new();
-        let items = library_items(
-            text,
-            BinaryFormat::Elf,
-            &typedefs,
-            &Index::default(),
-            "f",
-            &BTreeMap::new(),
-        );
-        cir::print_items(&items, &mut out);
-        assert_eq!(
-            out,
-            "#define code_t int\n#define z_streamp z_stream *\n#define z_stream struct z_stream_s\n#define uLong unsigned long\n"
-        );
-    }
-
-    /// A Linux text's read through `fs` declares the thread block's
-    /// address `fs` stands for; a PE's has no such convention.
-    ///
-    /// # Panics
-    ///
-    /// When the block is left undeclared or declared for a PE.
-    #[test]
-    fn the_thread_block_is_declared_on_linux() {
-        let text = "// signature: uint64_t f(void)\n\
-                    \n\
-                    return *(uint64_t*)(fs + 0x28);\n";
-        let mut out = String::new();
-        let items = library_items(
-            text,
-            BinaryFormat::Elf,
-            &BTreeMap::new(),
-            &Index::default(),
-            "f",
-            &BTreeMap::new(),
-        );
-        cir::print_items(&items, &mut out);
-        assert_eq!(out, "#define fs (*(uint64_t __seg_fs *)0)\n");
-        assert!(
-            library_items(
-                text,
-                BinaryFormat::Pe,
-                &BTreeMap::new(),
-                &Index::default(),
-                "f",
-                &BTreeMap::new()
-            )
-            .is_empty()
-        );
-    }
-
-    /// A call's arguments are counted at its own depth.
-    ///
-    /// # Panics
-    ///
-    /// When a count is wrong.
-    #[test]
-    fn a_call_counts_its_arguments() {
-        let text = "x = f(g(a, b), c) + f() + p->f(a);\n";
-        assert_eq!(call_arities(text, "f"), [2, 0]);
-    }
-
-    /// A callee is declared by its own signature, and every way the text
-    /// contradicts it is told.
-    ///
-    /// A variable list takes any further arguments, a type the text cannot
-    /// spell declares nothing, and a C library type name is defined first.
-    /// A POSIX function the text calls is declared as the type library
-    /// states it.
-    ///
-    /// # Panics
-    ///
-    /// When a declaration is written, left out or noted otherwise.
-    #[test]
-    fn callees_are_declared_by_their_own_signatures() {
-        let text = "x = sub_1(a1, a2);\nsub_1(x, 0);\nreturn dcgettext(NULL, \"a\", 5);\n";
-        let decl = |text: &str, sig: &str| {
-            own_prototype(&Caller::of(text), "sub_1", sig, BinaryFormat::Elf)
-        };
-        let plain = |d: &str| Some((format!("{d}\n"), Vec::new()));
-        let noted = |d: &str, n: &'static str| Some((format!("{d}\n"), vec![n]));
-        assert_eq!(
-            decl(text, "uint32_t sub_1(uint32_t a1, char *a2)"),
-            plain("extern uint32_t sub_1(uint32_t a1, char *a2);")
-        );
-        assert_eq!(
-            decl(text, "uint32_t sub_1(uint32_t a1)"),
-            noted(
-                "extern uint32_t sub_1(uint32_t a1);",
-                "a call passes another argument count than its signature takes"
-            )
-        );
-        assert_eq!(
-            decl(text, "uint32_t sub_1(uint32_t a1, ...)"),
-            plain("extern uint32_t sub_1(uint32_t a1, ...);")
-        );
-        assert_eq!(
-            decl(text, "uint32_t sub_1(uint32_t a1, char *a2, int a3, ...)").map(|d| d.1),
-            Some(vec![
-                "a call passes another argument count than its signature takes"
-            ])
-        );
-        assert_eq!(
-            decl(text, "void sub_1(uint32_t a1, char *a2)"),
-            noted(
-                "extern void sub_1(uint32_t a1, char *a2);",
-                "the text reads a result its signature does not return"
-            )
-        );
-        assert_eq!(
-            decl("sub_1(a1, 0);\n", "void sub_1(uint32_t a1, char *a2)"),
-            plain("extern void sub_1(uint32_t a1, char *a2);")
-        );
-        let declared = "extern void sub_2(void);\nextern void *sub_3(uint64_t a1);\nsub_2();\nx = sub_3(a1);\n";
-        let elf = BinaryFormat::Elf;
-        let declared = Caller::of(declared);
-        assert!(own_prototype(&declared, "sub_2", "void sub_2(void)", elf).is_some());
-        assert!(own_prototype(&declared, "sub_3", "void *sub_3(uint64_t a1)", elf).is_some());
-        assert_eq!(decl(text, "code_t sub_1(uint32_t a1, char *a2)"), None);
-        let typed = "#define code_t int\nx = sub_1(a1, a2);\n";
-        assert!(decl(typed, "code_t sub_1(uint32_t a1, char *a2)").is_some());
-        assert!(decl(text, "uint32_t sub_1(struct node *a1, char *a2)").is_some());
-        assert_eq!(
-            decl(text, "uint32_t sub_1(FILE *a1, FILE *a2)"),
-            plain("#define FILE struct _IO_FILE\nextern uint32_t sub_1(FILE *a1, FILE *a2);")
-        );
-        let pe = own_prototype(
-            &Caller::of(text),
-            "sub_1",
-            "uint32_t sub_1(FILE *a1, char *a2)",
-            BinaryFormat::Pe,
-        );
-        assert_eq!(pe, None);
-        assert_eq!(
-            decl(
-                text,
-                "uint64_t sub_1(uint64_t a1, uint64_t (*a2)(uint64_t))"
-            ),
-            plain("extern uint64_t sub_1(uint64_t a1, uint64_t (*a2)(uint64_t));")
-        );
-        let passed = "// signature: uint64_t f(uint64_t a1)\nreturn sub_1(a1, 0);\n";
-        assert_eq!(
-            decl(passed, "uint32_t sub_1(uint64_t a1, char *a2)").map(|d| d.1),
-            Some(vec!["the text returns its result as another type"])
-        );
-        assert_eq!(
-            decl(passed, "uint64_t sub_1(uint64_t a1, char *a2)").map(|d| d.1),
-            Some(Vec::new())
-        );
-        assert_eq!(
-            decl("x = sub_1(a1);\n", "void sub_1(uint32_t a1, char *a2)").map(|d| d.1),
-            Some(vec![
-                "a call passes another argument count than its signature takes",
-                "the text reads a result its signature does not return",
-            ])
-        );
-        assert_eq!(
-            platform_declarations(text, BinaryFormat::Elf),
-            ["extern char *dcgettext(const char *domainname, const char *msgid, int category);"]
-        );
-        assert!(platform_declarations(text, BinaryFormat::Pe).is_empty());
-    }
-
-    /// A warning claims only what the text shows.
-    ///
-    /// A call returned with more after it is no result returned as
-    /// another type, and a call
-    /// whose value is cast away, dropped by a comma or used as an operand
-    /// is not counted as a read.
-    ///
-    /// # Panics
-    ///
-    /// When a warning is given.
-    #[test]
-    fn a_warning_claims_only_what_the_text_shows() {
-        let decl = |text: &str, sig: &str| {
-            own_prototype(&Caller::of(text), "sub_1", sig, BinaryFormat::Elf).map(|d| d.1)
-        };
-        assert_eq!(
-            decl(
-                "// signature: uint64_t f(uint64_t a1)\nreturn sub_1(a1, 0) + 1;\n",
-                "uint32_t sub_1(uint64_t a1, char *a2)"
-            ),
-            Some(Vec::new())
-        );
-        for discarded in [
-            "(void)sub_1(a1, 0);\n",
-            "x = (sub_1(a1, 0), 1);\n",
-            "y = z + sub_1(a1, 0);\n",
-        ] {
-            assert_eq!(
-                decl(discarded, "void sub_1(uint32_t a1, char *a2)"),
-                Some(Vec::new()),
-                "{discarded}"
-            );
-        }
-    }
-}
+mod tests;
