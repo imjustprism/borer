@@ -308,11 +308,12 @@ fn each_malformed_row_is_refused_by_its_cause() {
         "proto fake.dll!F int __fastcall F(int a)",
         &long,
         "proto fake.dll!Foo int Foo(int a)",
+        "proto fake.dll!G",
     ]);
     let p = image(Arch::X86_64, &FOO_CALLER, "fake.dll!Foo");
     let a = Analysis::compute_with(&p, Arc::new(packs(&[&text])));
     let why = refused(&a);
-    assert_eq!(why.len(), 8, "{why:?}");
+    assert_eq!(why.len(), 9, "{why:?}");
     assert_eq!(why[0], (3, Refusal::NoModule));
     assert_eq!(why[1], (4, Refusal::ModuleForm));
     assert_eq!(why[2], (5, Refusal::NameForm));
@@ -324,6 +325,7 @@ fn each_malformed_row_is_refused_by_its_cause() {
     assert_eq!(why[5], (8, Refusal::Convention(CallConv::Thiscall)));
     assert_eq!(why[6], (9, Refusal::Convention(CallConv::Fastcall)));
     assert_eq!(why[7], (10, Refusal::LineTooLong));
+    assert_eq!(why[8], (12, Refusal::NoPrototype));
     assert_eq!(calls(&p, &a, "Foo"), ["Foo(1)"]);
 }
 

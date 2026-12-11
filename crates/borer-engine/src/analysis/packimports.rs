@@ -130,6 +130,8 @@ pub enum Refusal {
     PastRowCap,
     /// The line names no `<module>!<name>` before its prototype.
     NoModule,
+    /// The line names an import and no prototype after it.
+    NoPrototype,
     /// The module is empty or holds a character a module name does not.
     ModuleForm,
     /// The name is no C identifier.
@@ -157,6 +159,7 @@ impl fmt::Display for Refusal {
             Self::LineTooLong => write!(f, "longer than {LINE_MAX} bytes"),
             Self::PastRowCap => write!(f, "past the {ROWS_MAX} rows read"),
             Self::NoModule => f.write_str("no <module>!<name> before the prototype"),
+            Self::NoPrototype => f.write_str("no prototype after the import"),
             Self::ModuleForm => f.write_str("the module is empty or not a module name"),
             Self::NameForm => f.write_str("the name is no C identifier"),
             Self::NameTooLong => write!(
@@ -341,12 +344,15 @@ fn rows<'p>(packs: &'p Packs, key: &str) -> Vec<(usize, &'p Entry, Result<(), Re
 /// The [`Refusal`] for an import or a prototype that does not read, or a
 /// convention that passes in registers.
 fn proto_row(value: &str) -> Result<(ImportKey, Proto), Refusal> {
-    let (import, text) = value
-        .split_once(char::is_whitespace)
-        .filter(|(import, _)| import.contains('!'))
-        .ok_or(Refusal::NoModule)?;
+    let (import, text) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
+    if !import.contains('!') {
+        return Err(Refusal::NoModule);
+    }
     let (module, name) = split_module(import).ok_or(Refusal::ModuleForm)?;
     let key = ImportKey::new(module, ImportItem::Name(name.into()))?;
+    if text.trim().is_empty() {
+        return Err(Refusal::NoPrototype);
+    }
     let proto = Proto::parse(text).map_err(|e| Refusal::Prototype {
         why: format!("{e:#}"),
     })?;
@@ -396,6 +402,7 @@ pub fn pack_imports_tsv(imports: &PackImports, program: &Program, packs: &Packs)
             Refusal::LineTooLong
             | Refusal::PastRowCap
             | Refusal::NoModule
+            | Refusal::NoPrototype
             | Refusal::ModuleForm
             | Refusal::NameForm
             | Refusal::NameTooLong
