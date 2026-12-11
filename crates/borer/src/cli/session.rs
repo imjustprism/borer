@@ -626,7 +626,8 @@ const SYMBOLS_UNCHECKED: &str =
 /// the tool shows 300 under a `// showing N of M` line saying how to read
 /// the rest. It also wrote a header of its own, the check and the warning
 /// without the `// next:` lines, so a line number `grep` gave named another
-/// line here. `grep` counts the index's lines ([`decompile::shown`]), which
+/// line here. `grep` counts the index's lines
+/// ([`decompile::decompile_shown_all`]), which
 /// are these only where nothing the index leaves out shows: a comment, name
 /// or type the project gave, the repair search's note and rendering, or the
 /// notes on the signature strings the function references.

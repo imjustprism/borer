@@ -9,8 +9,8 @@
 
 use borer_engine::analysis::decompile::replay::{BlockCheck, Claim, Disagreement, TextCheck};
 use borer_engine::analysis::decompile::{
-    Detail, Site, answer, answer_header, checked_header, decompile_named, shown, skeleton,
-    text_check, with_header,
+    Detail, Site, answer, answer_header, checked_header, decompile_named, decompile_shown_all,
+    skeleton, with_header,
 };
 use borer_engine::analysis::render::{Budget, Counterexample, Repair};
 use borer_engine::analysis::{Analysis, Overlay};
@@ -121,8 +121,9 @@ fn an_answer_puts_its_header_under_the_text_at_either_detail() {
 /// A flagged function's `// warn:` line ends with the repair search's note
 /// only when the search leaves a value that differs.
 ///
-/// A function only the replay disagrees with gets no note, and the index's
-/// form, made without the search, carries none either way.
+/// A function only the replay disagrees with gets no note. The index's
+/// form, made without the search and checked from its own decompilation,
+/// carries neither the note nor the planted disagreement.
 #[test]
 fn a_flagged_answer_carries_the_note_only_for_a_value_that_differs() {
     let p = compare();
@@ -138,10 +139,11 @@ fn a_flagged_answer_carries_the_note_only_for_a_value_that_differs() {
     };
     let flagged = |a: &Analysis| {
         let text = answer(&p, a, &o, 0x1000, Detail::Full).expect("an answer");
-        let body = decompile_named(&p, a, &o, 0x1000).expect("a body");
-        let check = text_check(&p, a, &o, 0x1000);
-        let indexed =
-            shown(&p, a, &o, 0x1000, Some(&body), check.as_ref().as_ref()).expect("an index form");
+        let indexed = decompile_shown_all(&p, a, &o, &[0x1000])
+            .into_iter()
+            .flatten()
+            .next()
+            .expect("an index form");
         assert!(
             text.lines()
                 .nth(1)
@@ -149,7 +151,7 @@ fn a_flagged_answer_carries_the_note_only_for_a_value_that_differs() {
             "{text}"
         );
         assert!(
-            indexed.contains("disagree at 0x1000") && !indexed.contains("differs on"),
+            !indexed.contains("disagree") && !indexed.contains("differs on"),
             "{indexed}"
         );
         text
@@ -216,13 +218,13 @@ fn only_a_flagged_answer_shows_the_rendering_the_search_kept() {
     );
 }
 
-/// The index's form of an answer is `None` without a body, and otherwise
-/// the body with the check line, then the warning, under its first line.
+/// The index's form of an answer is `None` where no function starts, and
+/// otherwise the named text with the check line, then the warning, under
+/// its first line.
 ///
 /// 0x1000 calls `_callee` at 0x1010, which the text gives no prototype,
-/// so the warning names it. The warning and the next lines read the body
-/// they are given, the check line the check they are handed: a body that
-/// calls nothing gets the same check line and no warning.
+/// so the warning names it; `_callee` calls nothing and gets its check
+/// line and no warning.
 #[test]
 fn the_index_form_puts_the_check_and_the_warning_under_the_first_line() {
     let mut code = vec![
@@ -243,24 +245,22 @@ fn the_index_form_puts_the_check_and_the_warning_under_the_first_line() {
     }];
     let a = Analysis::compute(&p);
     let o = Overlay::default();
-    let checked = text_check(&p, &a, &o, 0x1000);
-    let checked = checked.as_ref().as_ref();
-    assert_eq!(shown(&p, &a, &o, 0x1000, None, checked), None);
-    assert_eq!(shown(&p, &a, &o, 0x1000, Some(""), checked), None);
-    let check = checked_header(&p, &a, &o, 0x1000).expect("a check line");
+    let check = |entry: u64| checked_header(&p, &a, &o, entry).expect("a check line");
     assert!(
-        check.starts_with("// checked vs binary: statements as emitted, "),
-        "{check}"
+        check(0x1000).starts_with("// checked vs binary: statements as emitted, "),
+        "{}",
+        check(0x1000)
     );
     let warn =
         "// warn: callee _callee: no prototype in the text, so arguments and result are guesses";
-    let body = decompile_named(&p, &a, &o, 0x1000).expect("a body");
+    let body = |entry: u64| decompile_named(&p, &a, &o, entry).expect("a body");
+    let warned = format!("{}\n{warn}", check(0x1000));
     assert_eq!(
-        shown(&p, &a, &o, 0x1000, Some(&body), checked),
-        Some(with_header(&body, Some(&format!("{check}\n{warn}"))))
-    );
-    assert_eq!(
-        shown(&p, &a, &o, 0x1000, Some("// f\nreturn;\n"), checked),
-        Some(format!("// f\n{check}\nreturn;\n"))
+        decompile_shown_all(&p, &a, &o, &[0x1000, 0x1001, 0x1010]),
+        [
+            Some(with_header(&body(0x1000), Some(&warned))),
+            None,
+            Some(with_header(&body(0x1010), Some(&check(0x1010)))),
+        ]
     );
 }

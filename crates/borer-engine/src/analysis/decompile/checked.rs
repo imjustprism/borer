@@ -1,19 +1,26 @@
-//! Checked answers: each function's text replayed against the machine,
-//! kept in [`Analysis::derived`] beside the text, and the header line a
-//! `decompile` answer prints from it.
+//! Checked answers: each function's text replayed against the machine.
+//!
+//! A `decompile` answer prints its check line from the check
+//! [`Analysis::derived`] keeps; the index's form carries the check its own
+//! sweep made, and keeps none.
 
-use super::{decompile_witnessed, finished, name_fields, render_all, replay, shown, unless_cut};
+use super::answer::{HeaderFrom, header_lines};
+use super::{
+    Decompiled, decompile_witnessed, finished, name_fields, render_all, replay, unless_cut,
+    with_header,
+};
 use crate::analysis::{Analysis, Overlay};
 use crate::program::Program;
 
-/// Returns each function's index form ([`shown`]): the text
+/// Returns each function's index form: the text
 /// [`decompile_named_all`](super::decompile_named_all) renders, with its
 /// check, warning and next lines under its first line.
 ///
-/// Each worker checks a function from the decompilation it just made and
-/// renders the lines from the check and the text it holds, so no function
-/// is decompiled or replayed twice whatever the memo keeps. Neither the
-/// check nor the next lines enter the memo: nothing reads a sweep's back.
+/// Each worker replays a function once, from the decompilation it just
+/// made, and renders the lines from that check and the text it holds: no
+/// check is rebuilt from the memo, whatever the memo keeps. Neither the
+/// check nor the next lines enter the memo, since nothing reads a sweep's
+/// back.
 ///
 /// # Arguments
 ///
@@ -125,21 +132,48 @@ fn decompile_shown_afresh(
     entry: u64,
 ) -> Option<String> {
     let d = decompile_witnessed(program, analysis, overlay, entry)?;
-    unless_cut(entry, || {
-        let check = d.take_witness().and_then(|w| {
-            crate::timing::timed(crate::timing::Step::Replay, || {
-                replay::check_decompiled(program, analysis, overlay, entry, (&d, &w))
-            })
-        });
-        let text = name_fields(program, analysis, overlay, entry, &d.text)
-            .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown));
-        shown(
-            program,
-            analysis,
-            overlay,
-            entry,
-            text.as_deref(),
-            check.as_ref(),
-        )
-    })
+    unless_cut(entry, || shown(program, analysis, overlay, entry, &d))
+}
+
+/// Returns the form the index stores of a function: its named text with
+/// the answer's lines under its first line, made without the repair search.
+///
+/// The check is the replay of `d` itself and the text is made from `d`, so
+/// the check line never claims a replay of another text. With no repair
+/// search, a function the check flags gets no note and keeps the text the
+/// decompiler wrote ([`crate::analysis::render::answered_flagged`]).
+///
+/// # Arguments
+///
+/// * `program` - The loaded image.
+/// * `analysis` - Discovery results the function comes from.
+/// * `overlay` - User names and comments.
+/// * `entry` - The function's entry address.
+/// * `d` - Its decompilation, with the lifter's witness kept.
+///
+/// # Returns
+///
+/// The text with its check, warning and next lines under the first line,
+/// or `None` when naming its fields fails or leaves no text.
+fn shown(
+    program: &Program,
+    analysis: &Analysis,
+    overlay: &Overlay,
+    entry: u64,
+    d: &Decompiled,
+) -> Option<String> {
+    let check = d.take_witness().and_then(|w| {
+        crate::timing::timed(crate::timing::Step::Replay, || {
+            replay::check_decompiled(program, analysis, overlay, entry, (d, &w))
+        })
+    });
+    let text = name_fields(program, analysis, overlay, entry, &d.text)
+        .map(|out| finished(&out, program, analysis, overlay, entry, &d.shown))
+        .filter(|text| !text.is_empty())?;
+    let from = HeaderFrom::Held {
+        check: check.as_ref(),
+        text: &text,
+    };
+    let header = header_lines(program, analysis, overlay, entry, from);
+    Some(with_header(&text, header.as_deref()))
 }

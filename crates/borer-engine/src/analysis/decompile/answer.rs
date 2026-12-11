@@ -3,7 +3,8 @@
 //! is known wrong in it and what to read next.
 //!
 //! The tool, the `borer://decompile` resource and the command line answer
-//! with [`answer`]; the index stores the form [`shown`] makes, without the
+//! with [`answer`]; the index stores the form
+//! [`decompile_shown_all`](super::decompile_shown_all) makes, without the
 //! repair search, and the batch counts the lines of [`answer_header`].
 
 use std::collections::BTreeSet;
@@ -183,7 +184,8 @@ fn answered(
 /// it did ([`render::INCOMPLETE_NOTE`]), the `// warn:` line naming what is
 /// known wrong in the text ([`warnings`]), then a `// next:` line per
 /// resource the function's facts point at ([`render::next_steps`]). The
-/// index stores the answer without the signature notes ([`shown`]).
+/// index stores the answer without the signature notes
+/// ([`decompile_shown_all`](super::decompile_shown_all)).
 ///
 /// # Arguments
 ///
@@ -213,16 +215,32 @@ pub fn answer_header(
             analysis,
             overlay,
             entry,
-            checked_header(program, analysis, overlay, entry),
-            differs,
-            None,
+            HeaderFrom::Answer(differs),
         ))
         .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// Returns [`answer_header`]'s lines but the signature notes, read from
-/// `body` when the caller already rendered it.
+/// What the lines under an answer's first line are read from: the two forms
+/// a function's header takes.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum HeaderFrom<'a> {
+    /// A `decompile` answer: the memoized check and text under the names in
+    /// force, and the repair search's note ([`answer_header`] takes it).
+    Answer(Option<&'a str>),
+    /// The index's form: the check and the text the caller holds, both from
+    /// one decompilation, without the repair search.
+    Held {
+        /// The check of the decompilation, `None` when nothing was checked.
+        check: Option<&'a TextCheck>,
+        /// The text made from that decompilation.
+        text: &'a str,
+    },
+}
+
+/// Returns [`answer_header`]'s lines but the signature notes: the check
+/// line, the note that the analysis ran out of budget, the warning and the
+/// next steps.
 ///
 /// # Arguments
 ///
@@ -230,49 +248,47 @@ pub fn answer_header(
 /// * `analysis` - Its analysis.
 /// * `overlay` - Names in force.
 /// * `entry` - The function's entry.
-/// * `check` - The check line ([`TextCheck::header`]), or `None` when
-///   nothing was checked.
-/// * `differs` - The repair search's note, as [`answer_header`] takes it.
-/// * `body` - The rendered text, or `None` to decompile it.
+/// * `from` - What the lines are read from.
 ///
 /// # Returns
 ///
 /// The lines without a final newline, or `None` when there are none.
-fn header_lines(
+pub(super) fn header_lines(
     program: &Program,
     analysis: &Analysis,
     overlay: &Overlay,
     entry: u64,
-    check: Option<String>,
-    differs: Option<&str>,
-    body: Option<&str>,
+    from: HeaderFrom<'_>,
 ) -> Option<String> {
-    let mut lines: Vec<String> = check
-        .into_iter()
-        .chain(
-            analysis
-                .incomplete
-                .then(|| format!("//{}", render::INCOMPLETE_NOTE.trim_start_matches('#'))),
-        )
-        .collect();
-    lines.extend(header_warnings(
-        program, analysis, overlay, entry, differs, body,
-    ));
     let next = |step: &String| format!("// next: {step}");
-    match body {
-        Some(text) => {
-            lines.extend(
-                render::next_steps_for(program, analysis, overlay, entry, text)
-                    .iter()
-                    .map(next),
-            );
-        }
-        None => lines.extend(
+    let (check, warn, steps): (_, _, Vec<String>) = match from {
+        HeaderFrom::Answer(differs) => (
+            checked_header(program, analysis, overlay, entry),
+            decompile_named(program, analysis, overlay, entry)
+                .and_then(|text| warnings(program, analysis, overlay, entry, &text, differs)),
             render::next_steps(program, analysis, overlay, entry)
                 .iter()
-                .map(next),
+                .map(next)
+                .collect(),
         ),
-    }
+        HeaderFrom::Held { check, text } => (
+            check.map(TextCheck::header),
+            warnings(program, analysis, overlay, entry, text, None),
+            render::next_steps_for(program, analysis, overlay, entry, text)
+                .iter()
+                .map(next)
+                .collect(),
+        ),
+    };
+    let incomplete = analysis
+        .incomplete
+        .then(|| format!("//{}", render::INCOMPLETE_NOTE.trim_start_matches('#')));
+    let lines: Vec<String> = check
+        .into_iter()
+        .chain(incomplete)
+        .chain(warn)
+        .chain(steps)
+        .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
@@ -332,77 +348,6 @@ fn signature_notes(
                 .map(|s| format!("// signatures referenced: {s}")),
         )
         .collect()
-}
-
-/// Returns the `// warn:` line for `body`, decompiling when the caller has
-/// no text.
-///
-/// # Arguments
-///
-/// * `program` - The loaded image.
-/// * `analysis` - Its analysis.
-/// * `overlay` - Names in force.
-/// * `entry` - The function's entry.
-/// * `differs` - The repair search's note, as [`answer_header`] takes it.
-/// * `body` - The rendered text, or `None` to decompile it.
-///
-/// # Returns
-///
-/// The line, or `None` when nothing is known wrong.
-fn header_warnings(
-    program: &Program,
-    analysis: &Analysis,
-    overlay: &Overlay,
-    entry: u64,
-    differs: Option<&str>,
-    body: Option<&str>,
-) -> Option<String> {
-    match body {
-        Some(text) => warnings(program, analysis, overlay, entry, text, differs),
-        None => decompile_named(program, analysis, overlay, entry)
-            .and_then(|text| warnings(program, analysis, overlay, entry, &text, differs)),
-    }
-}
-
-/// Returns the form the index stores of an answer: a body the caller
-/// already rendered with the answer's lines under its first line, made
-/// without the repair search.
-///
-/// Every line reads what the caller holds, so this decompiles nothing: the
-/// warning and the next lines read `text`, the check line `check`, which
-/// must be the check of the decompilation `text` was made from, as
-/// [`decompile_shown_all`](super::decompile_shown_all) holds it; over any
-/// other text the line would claim a replay nobody ran. With no repair
-/// search, a function the text check flags gets no note and keeps the text
-/// the decompiler wrote ([`render::answered_flagged`]).
-///
-/// # Arguments
-///
-/// * `program` - The loaded image.
-/// * `analysis` - Its analysis.
-/// * `overlay` - Names in force.
-/// * `entry` - The function's entry.
-/// * `text` - The function's text under `overlay`, or `None` when
-///   decompilation produced nothing.
-/// * `check` - The check of that text, or `None` when nothing was checked.
-///
-/// # Returns
-///
-/// The body with its check, warning and next lines under the first line,
-/// or `None` when there is no body or it is empty.
-#[must_use]
-pub fn shown(
-    program: &Program,
-    analysis: &Analysis,
-    overlay: &Overlay,
-    entry: u64,
-    text: Option<&str>,
-    check: Option<&TextCheck>,
-) -> Option<String> {
-    let text = text.filter(|body| !body.is_empty())?;
-    let check = check.map(TextCheck::header);
-    let header = header_lines(program, analysis, overlay, entry, check, None, Some(text));
-    Some(with_header(text, header.as_deref()))
 }
 
 /// Returns a text with the lines of [`answer_header`] put under its first

@@ -379,12 +379,15 @@ pub fn disassemble_function(
 /// The answer is the engine's ([`decompile::answer()`]), paged
 /// ([`decompile::window`]). Its second line says what of it was checked
 /// against the binary ([`decompile::checked_header`]). The index stores
-/// another form of it ([`decompile::shown`]), made without the repair
-/// search and under the empty overlay: none of the session's names,
-/// comments, types, prototypes or fields, and no name tables. Its lines can
-/// differ from these: each comment is a line of its own, so the lines after
-/// one are numbered otherwise there; a function the check flags has no note
-/// and no repaired rendering there; the notes on the signature strings a
+/// another form of it ([`decompile::decompile_shown_all`]), made without
+/// the repair search and under the empty overlay: none of the session's
+/// names, comments, types, prototypes or fields, and no name tables. Its
+/// lines can differ from these: each comment is a line of its own, so the
+/// lines after one are numbered otherwise there; a function the check
+/// flags has no note and no repaired rendering there; its next steps read
+/// the text with its fields named where these read the plain text, so a
+/// step that reads the text (the layout step) can differ; the notes on the
+/// signature strings a
 /// function references (where a name and types taken from one came from)
 /// are left out there, so the lines after them are numbered lower; and what
 /// the session named or typed, or a constant a name table spells, reads as
