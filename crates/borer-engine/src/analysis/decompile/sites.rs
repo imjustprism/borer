@@ -286,7 +286,7 @@ fn spell_guids(
         return;
     };
     let word = u8::try_from(bitness).unwrap_or(64);
-    let passes = decl.passes(&overlay.types, word, program.format);
+    let passes = decl.passes(overlay, word, program.format);
     let types = decl.param_types();
     for (at, i) in param_positions(&passes, program.arch, program.format) {
         if let Some(arg) = args.get_mut(at)

@@ -96,23 +96,28 @@ pub(crate) enum Declared<'a> {
 impl<'a> Declared<'a> {
     /// Returns how each fixed parameter passes, in order.
     ///
+    /// Only a stated prototype reads the overlay's user types, so a
+    /// library row's caller is not let go of by an edit of a type.
+    ///
     /// # Arguments
     ///
-    /// * `types` - The overlay's user types, which a stated type may name.
+    /// * `overlay` - The overlay, whose user types a stated type may name.
     /// * `word` - The machine word in bits.
     /// * `format` - The calling binary's format.
     pub(crate) fn passes(
         &self,
-        types: &BTreeMap<String, UserType>,
+        overlay: &crate::analysis::Overlay,
         word: u8,
         format: BinaryFormat,
     ) -> Vec<Option<Pass>> {
         match self {
-            Self::Stated(p) => p
-                .params
-                .iter()
-                .map(|q| q.ty.pass(types, word, format))
-                .collect(),
+            Self::Stated(p) => {
+                let types: &BTreeMap<String, UserType> = &overlay.types;
+                p.params
+                    .iter()
+                    .map(|q| q.ty.pass(types, word, format))
+                    .collect()
+            }
             Self::Library(d) => d
                 .params
                 .iter()
@@ -125,12 +130,13 @@ impl<'a> Declared<'a> {
     ///
     /// # Arguments
     ///
-    /// * `types` - The overlay's user types, which a stated type may name.
+    /// * `overlay` - The overlay, whose user types a stated type may name;
+    ///   read only for a stated prototype ([`Declared::passes`]).
     /// * `word` - The machine word in bits.
     /// * `format` - The calling binary's format.
     pub(crate) fn ret_pass(
         &self,
-        types: &BTreeMap<String, UserType>,
+        overlay: &crate::analysis::Overlay,
         word: u8,
         format: BinaryFormat,
     ) -> Option<Pass> {
@@ -138,7 +144,7 @@ impl<'a> Declared<'a> {
             Self::Stated(p) => p
                 .ret
                 .as_ref()
-                .map_or(Some(Pass::Void), |t| t.pass(types, word, format)),
+                .map_or(Some(Pass::Void), |t| t.pass(&overlay.types, word, format)),
             Self::Library(d) => typelib::pass_of(d.ret, word, format),
         }
     }
@@ -580,12 +586,7 @@ pub(in crate::analysis::decompile) fn stated_returns(
         }));
     }
     callee_declared(ctx, reached)
-        .map(|d| {
-            Returns::of(
-                d.ret_pass(&ctx.overlay.types, word, ctx.program.format),
-                word,
-            )
-        })
+        .map(|d| Returns::of(d.ret_pass(ctx.overlay, word, ctx.program.format), word))
         .or_else(|| {
             let h = runtime_helper(ctx, reached?)?;
             let (bits, float) = crate::analysis::runtime::returns(
@@ -750,7 +751,7 @@ impl Exec<'_, '_> {
             .map(Declared::Stated)
             .or_else(|| callee_declared(self.ctx, reached))
             .map(|d| {
-                let pass = d.ret_pass(&self.ctx.overlay.types, word, format);
+                let pass = d.ret_pass(self.ctx.overlay, word, format);
                 let typed =
                     pass.is_some_and(|p| p.bits(word) == word && !matches!(p, Pass::Float(_)));
                 (
@@ -804,7 +805,7 @@ impl Exec<'_, '_> {
         };
         let word = u8::try_from(self.ctx.bitness).unwrap_or(64);
         let format = self.ctx.program.format;
-        let passes = decl.passes(&self.ctx.overlay.types, word, format);
+        let passes = decl.passes(self.ctx.overlay, word, format);
         let types = decl.param_types();
         for (at, i) in param_positions(&passes, self.ctx.program.arch, format) {
             let Some(arg) = args.get_mut(at) else {
@@ -937,18 +938,18 @@ mod tests {
         assert_eq!(Returns::Float(64).filter(true, false), (false, false, true));
     }
 
-    /// An import's declaration reads the prototype stated at its slot by
-    /// key, so an edit of that prototype lets go of exactly the results
-    /// that read it.
-    #[test]
-    fn a_stated_import_prototype_is_read_by_key() {
-        use crate::analysis::protos::Proto;
-        use crate::analysis::reads::{Field, recording};
-        use crate::analysis::{Analysis, Overlay};
+    /// Returns an x86-64 PE image of `bytes`, its code at 0x401000 and its
+    /// data page at `slot`, importing `import` at `slot`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The image: 0x1000 bytes of code, then the data page.
+    /// * `slot` - The data page's address and the import's slot.
+    /// * `import` - The import's symbol name, `<module>!<name>`.
+    fn importing(bytes: Vec<u8>, slot: u64, import: &str) -> crate::program::Program {
         use crate::program::{Program, Section, Symbol, SymbolKind};
-        let slot = 0x40_2000;
         let mut p = Program::raw(
-            vec![0xc3; 0x2000],
+            bytes,
             Arch::X86_64,
             0x40_0000,
             Some(0x40_1000),
@@ -959,10 +960,23 @@ mod tests {
         );
         p.format = BinaryFormat::Pe;
         p.symbols = vec![Symbol {
-            name: "fake.dll!Foo".to_owned(),
+            name: import.to_owned(),
             addr: slot,
             kind: SymbolKind::Import,
         }];
+        p
+    }
+
+    /// An import's declaration reads the prototype stated at its slot by
+    /// key, so an edit of that prototype lets go of exactly the results
+    /// that read it.
+    #[test]
+    fn a_stated_import_prototype_is_read_by_key() {
+        use crate::analysis::protos::Proto;
+        use crate::analysis::reads::{Field, recording};
+        use crate::analysis::{Analysis, Overlay};
+        let slot = 0x40_2000;
+        let p = importing(vec![0xc3; 0x2000], slot, "fake.dll!Foo");
         let a = Analysis::compute(&p);
         let names = super::import_tables(&p, &a);
         let mut o = Overlay::default();
@@ -977,5 +991,32 @@ mod tests {
         assert!(stated);
         assert_eq!(read.keys().collect::<Vec<_>>(), [(Field::Prototypes, slot)]);
         assert!(!read.whole(Field::Prototypes));
+    }
+
+    /// A call to an import the type library declares, with nothing stated,
+    /// reads none of the user types: an edit of a type lets go of no text
+    /// that only calls the SDK.
+    #[test]
+    fn a_library_call_reads_no_user_types() {
+        use crate::analysis::reads::{Field, recording};
+        use crate::analysis::{Analysis, Overlay};
+        let slot = 0x40_2000;
+        let mut bytes = vec![0u8; 0x2000];
+        let code = [
+            0x48, 0x83, 0xec, 0x28, // ASM: sub rsp,0x28
+            0xb9, 0x64, 0x00, 0x00, 0x00, // ASM: mov ecx,100
+            0xff, 0x15, 0xf1, 0x0f, 0x00, 0x00, // ASM: call [rip+0xff1]
+            0x48, 0x83, 0xc4, 0x28, // ASM: add rsp,0x28
+            0xc3, // ASM: ret
+        ];
+        bytes[..code.len()].copy_from_slice(&code);
+        let p = importing(bytes, slot, "KERNEL32.dll!Sleep");
+        let a = Analysis::compute(&p);
+        let o = Overlay::default();
+        let (text, read) = recording(|| {
+            crate::analysis::decompile::decompile(&p, &a, &o, 0x40_1000).expect("decompiles")
+        });
+        assert!(text.contains("Sleep(100);"), "{text}");
+        assert!(!read.whole(Field::Types), "{text}");
     }
 }
