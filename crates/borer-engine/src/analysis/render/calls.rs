@@ -2,6 +2,7 @@
 //! decompiler resolves at each.
 
 use super::*;
+use crate::analysis::decompile::lift::stated::ImportsStated;
 use crate::analysis::decompile::lift::{ImportNames, import_tables, prototype_at};
 use crate::analysis::decompile::{CallArg, CallSite, call_sites};
 
@@ -412,17 +413,18 @@ fn number(s: &str) -> Option<u64> {
 /// * `p` - The loaded image.
 /// * `a` - The analysis.
 /// * `o` - The overlay, for a prototype stated at the import.
-/// * `imports` - The import name tables ([`import_tables`]).
+/// * `imports` - The import name tables ([`import_tables`]) and what the
+///   project states, by slot, as this listing found it.
 /// * `reached` - The thunk or slot the call reaches.
-fn declared_params(
+fn declared_params<'o>(
     p: &Program,
-    a: &Analysis,
-    o: &Overlay,
-    imports: &ImportNames,
+    a: &'o Analysis,
+    o: &'o Overlay,
+    (imports, memo): &(Arc<ImportNames>, ImportsStated<'o>),
     reached: u64,
 ) -> Option<usize> {
     let bitness = p.arch.bitness()?;
-    let proto = prototype_at(p, a, o, imports, bitness, reached)?;
+    let proto = prototype_at(p, a, o, imports, memo, bitness, reached)?;
     let params = if bitness == 32 {
         proto.stack_params()
     } else {
@@ -514,7 +516,7 @@ pub fn calls_tsv(p: &Program, a: &Analysis, o: &Overlay, spec: &str) -> Result<S
     let va = crate::analysis::resolve_suggesting(p, a, o, &name)?;
     let reach = reach_of(p, a, o, va)?;
     let gathered = gather(p, a, o, &reach, CALLERS_MAX);
-    let imports = import_tables(p, a);
+    let imports = (import_tables(p, a), ImportsStated::default());
     let slot = reach.import.as_ref().and(reach.slots.first().copied());
     let declared =
         |s: &CallSite| slot.and_then(|t| declared_params(p, a, o, &imports, s.target.unwrap_or(t)));

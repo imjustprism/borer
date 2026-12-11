@@ -33,7 +33,7 @@ mod record;
 mod shared;
 mod shifts;
 mod state;
-mod stated;
+pub(crate) mod stated;
 mod step;
 mod strings;
 mod switch;

@@ -147,6 +147,7 @@ pub(crate) struct ImportNames {
 /// * `ctx` - The program and its analysis, whose memo holds the tables.
 pub(super) fn import_names<'c>(ctx: &'c Ctx<'_>) -> &'c ImportNames {
     ctx.imports
+        .0
         .get_or_init(|| import_tables(ctx.program, ctx.analysis))
 }
 
@@ -180,6 +181,9 @@ pub(crate) fn import_tables(
                 thunks.entry(slot).or_default().push(f.entry);
             }
         }
+        for entries in thunks.values_mut() {
+            entries.sort_unstable();
+        }
         ImportNames {
             by_addr,
             by_name,
@@ -205,6 +209,7 @@ pub(in crate::analysis::decompile) fn import_prototype(
         ctx.analysis,
         ctx.overlay,
         import_names(ctx),
+        &ctx.imports.1,
         ctx.bitness,
         target?,
     )
@@ -228,6 +233,7 @@ pub(in crate::analysis::decompile) fn import_prototype(
 /// * `analysis` - Its analysis, for a thunk's name.
 /// * `overlay` - The overlay, for stated prototypes and names.
 /// * `names` - The import name tables ([`import_tables`]).
+/// * `memo` - What the project states, by slot, as this reader found it.
 /// * `bitness` - 32 or 64.
 /// * `reached` - The callee's entry when the call is direct, or the import
 ///   slot it calls through.
@@ -236,11 +242,12 @@ pub(in crate::analysis::decompile) fn import_prototype(
 ///
 /// The prototype, or `None` when `reached` is neither an import with one
 /// nor a compiler runtime helper ([`helper_at`]).
-pub(crate) fn prototype_at(
+pub(crate) fn prototype_at<'a>(
     program: &Program,
-    analysis: &crate::analysis::Analysis,
-    overlay: &crate::analysis::Overlay,
+    analysis: &'a crate::analysis::Analysis,
+    overlay: &'a crate::analysis::Overlay,
     names: &ImportNames,
+    memo: &ImportsStated<'a>,
     bitness: u32,
     reached: u64,
 ) -> Option<crate::analysis::prototypes::Prototype> {
@@ -255,7 +262,7 @@ pub(crate) fn prototype_at(
                     .map(|d| library_prototype(d, bitness, format))
             })
     });
-    match raw.and_then(|r| stated_import(program, analysis, overlay, names, r, reached)) {
+    match raw.and_then(|r| stated_import(program, analysis, overlay, names, memo, r, reached)) {
         Some(p) => stated_prototype(p, &overlay.types, bitness, format, base),
         None => base,
     }

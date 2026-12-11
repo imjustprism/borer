@@ -388,8 +388,9 @@ struct Ctx<'a> {
     /// ([`Function::returns_value`](super::Function::returns_value)).
     returns_value: Option<bool>,
     /// The program's import name tables, taken from the memo the first time
-    /// the lift reads them ([`lift::ImportNames`]).
-    imports: std::sync::OnceLock<std::sync::Arc<lift::ImportNames>>,
+    /// the lift reads them ([`lift::ImportNames`]), and what the project
+    /// states for each import slot the lift asked about.
+    imports: lift::LiftImports<'a>,
     /// The float parameters by position ([`header::Params::floats`]).
     float_params: std::sync::Arc<BTreeMap<u8, Ty>>,
 }
@@ -869,7 +870,7 @@ fn new_ctx<'a>(
         frame: frame::Frame::default(),
         sites: BTreeSet::new(),
         returns_value: f.returns_value,
-        imports: std::sync::OnceLock::new(),
+        imports: Default::default(),
         float_params: std::sync::Arc::default(),
     }
 }

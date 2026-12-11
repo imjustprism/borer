@@ -698,11 +698,12 @@ fn declaration(
         return None;
     }
     let names = import_tables(program, analysis);
+    let memo = lift::ImportsStated::default();
     let stated_at = [function, slot.copied().flatten()]
         .into_iter()
         .flatten()
         .find_map(
-            |r| match declared_at(program, analysis, overlay, &names, r) {
+            |r| match declared_at(program, analysis, overlay, &names, &memo, r) {
                 Some(Stated(p)) => Some(p),
                 Some(lift::Declared::Library(_)) | None => None,
             },

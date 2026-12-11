@@ -11,8 +11,8 @@ use std::sync::Arc;
 use super::abi::{self, Conv};
 use super::expr::{Expr, Key, Names, negative_magnitude};
 use super::lift::{
-    ArgAt, Call, Callee, Declared, EffectKind, Shown, arg_value, declared_at, import_tables,
-    param_positions,
+    ArgAt, Call, Callee, Declared, EffectKind, ImportsStated, Shown, arg_value, declared_at,
+    import_tables, param_positions,
 };
 use super::literal::spelled_guid;
 use super::{Analysis, Overlay, decompiled_cached, name_of};
@@ -152,6 +152,7 @@ pub(crate) fn call_sites(
     let conv = abi::conv(program, bitness);
     let names = standalone_names(program, analysis, overlay, caller);
     let imports = import_tables(program, analysis);
+    let stated = ImportsStated::default();
     let mut out = Vec::new();
     for (i, b) in f.blocks.iter().enumerate() {
         for e in d.effects.block(i, b.start).unwrap_or_default() {
@@ -169,7 +170,8 @@ pub(crate) fn call_sites(
                 Callee::Builtin(..) => continue,
             };
             let mut args = positioned(&c, conv, bitness, &names);
-            let decl = target.and_then(|t| declared_at(program, analysis, overlay, &imports, t));
+            let decl =
+                target.and_then(|t| declared_at(program, analysis, overlay, &imports, &stated, t));
             spell_guids(program, analysis, overlay, (decl, bitness), &mut args);
             out.push(CallSite {
                 at: e.at,

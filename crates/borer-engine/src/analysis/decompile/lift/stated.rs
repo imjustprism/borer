@@ -220,6 +220,7 @@ impl<'a> Declared<'a> {
 ///   [`crate::analysis::reads::Tracked::get`], so an edit of one lets go of
 ///   the texts that read it.
 /// * `names` - The import name tables ([`import_tables`]).
+/// * `memo` - What the project states, by slot, as this reader found it.
 /// * `reached` - The callee's entry or the import slot the call goes
 ///   through.
 ///
@@ -232,17 +233,42 @@ pub(crate) fn declared_at<'a>(
     analysis: &'a crate::analysis::Analysis,
     overlay: &'a crate::analysis::Overlay,
     names: &ImportNames,
+    memo: &ImportsStated<'a>,
     reached: u64,
 ) -> Option<Declared<'a>> {
     let raw = import_raw(analysis, names, reached)?;
-    match stated_import(program, analysis, overlay, names, raw, reached) {
+    match stated_import(program, analysis, overlay, names, memo, raw, reached) {
         Some(p) => Some(Declared::Stated(p)),
         None => typelib::declared(crate::analysis::bare_name(raw), program.format)
             .map(Declared::Library),
     }
 }
 
+/// Most thunks of one slot whose prototypes [`slot_stated`] reads by key.
+///
+/// Past it the prototypes are read whole, once, so neither the work nor a
+/// text's read-set grows with the thunks a file holds.
+const THUNKS_KEYED: usize = 16;
+
+/// What the project states for each import slot one reader has asked
+/// about ([`project_stated`]).
+///
+/// A reader is one text's lift, its call sites or its unit. Every later
+/// ask at the slot is one lookup, so the many questions a lift asks at
+/// each call do not each walk the slot's thunks.
+#[derive(Default, Clone)]
+pub(crate) struct ImportsStated<'a>(std::cell::RefCell<BTreeMap<u64, Project<'a>>>);
+
+/// What one lift knows of the imports: the name tables, taken from the
+/// memo the first time it reads them, and what the project states for
+/// each slot it asked about.
+pub(crate) type LiftImports<'a> = (
+    std::sync::OnceLock<std::sync::Arc<ImportNames>>,
+    ImportsStated<'a>,
+);
+
 /// What the project states for one import ([`project_stated`]).
+#[derive(Clone, Copy)]
 enum Project<'a> {
     /// One prototype, at the slot or at every thunk of it that has one.
     Stated(&'a Proto),
@@ -259,18 +285,20 @@ enum Project<'a> {
 /// The prototype at the slot wins; else the one the slot's thunks agree
 /// on. A prototype at the entry of a function of the program's own is
 /// that function's, not an import's, so such a function reaches no slot.
-/// Each prototype is read by key: the slot's, then each thunk's.
+/// The answer for a slot is worked out once per `memo` ([`slot_stated`]).
 ///
 /// # Arguments
 ///
 /// * `analysis` - The analysis, for the function at `reached`.
 /// * `overlay` - The overlay holding the prototypes.
 /// * `names` - The import name tables, with each slot's thunks.
+/// * `memo` - The answers this reader has had, by slot.
 /// * `reached` - The thunk's entry or the slot.
 fn project_stated<'a>(
     analysis: &crate::analysis::Analysis,
     overlay: &'a crate::analysis::Overlay,
     names: &ImportNames,
+    memo: &ImportsStated<'a>,
     reached: u64,
 ) -> Project<'a> {
     let slot = match analysis.function(reached).map(|f| f.thunk) {
@@ -278,15 +306,65 @@ fn project_stated<'a>(
         Some(None) => return Project::Unstated,
         None => reached,
     };
+    if let Some(&p) = memo.0.borrow().get(&slot) {
+        return p;
+    }
+    let p = slot_stated(overlay, names, slot);
+    memo.0.borrow_mut().insert(slot, p);
+    p
+}
+
+/// Returns what the project states for the import at `slot`.
+///
+/// The slot's own prototype is read by key. Of up to [`THUNKS_KEYED`]
+/// thunks each prototype is read by key too, so an edit elsewhere lets go
+/// of no text that reads these; past it the prototypes are read whole and
+/// the smaller of them and the thunks is walked, each looked up in the
+/// other, so the work is the smaller count times a logarithm.
+///
+/// # Arguments
+///
+/// * `overlay` - The overlay holding the prototypes.
+/// * `names` - The import name tables, with each slot's thunks in address
+///   order.
+/// * `slot` - The import's address-table slot.
+fn slot_stated<'a>(
+    overlay: &'a crate::analysis::Overlay,
+    names: &ImportNames,
+    slot: u64,
+) -> Project<'a> {
     if let Some(p) = overlay.prototypes.get(&slot) {
         return Project::Stated(p);
     }
-    let mut found: Option<&Proto> = None;
-    for t in names.thunks.get(&slot).into_iter().flatten() {
-        match (overlay.prototypes.get(t), found) {
-            (Some(p), Some(q)) if p != q => return Project::Ambiguous,
-            (Some(p), _) => found = Some(p),
-            (None, _) => {}
+    let thunks = names.thunks.get(&slot).map_or(&[][..], Vec::as_slice);
+    if thunks.len() <= THUNKS_KEYED {
+        return agreed(thunks.iter().filter_map(|t| overlay.prototypes.get(t)));
+    }
+    let all: &BTreeMap<u64, Proto> = &overlay.prototypes;
+    if all.len() < thunks.len() {
+        agreed(
+            all.iter()
+                .filter(|(at, _)| thunks.binary_search(at).is_ok())
+                .map(|(_, p)| p),
+        )
+    } else {
+        agreed(thunks.iter().filter_map(|t| all.get(t)))
+    }
+}
+
+/// Returns what prototypes stated at a slot's thunks, in address order,
+/// state together: the first when all agree, nothing when two differ.
+///
+/// # Arguments
+///
+/// * `stated` - The prototypes, by their thunks' addresses.
+fn agreed<'a>(stated: impl Iterator<Item = &'a Proto>) -> Project<'a> {
+    let mut found = None;
+    for p in stated {
+        match found {
+            Some(q) if p != q => return Project::Ambiguous,
+            Some(_) => {}
+            None => found = Some(p),
         }
     }
     found.map_or(Project::Unstated, Project::Stated)
@@ -303,6 +381,7 @@ fn project_stated<'a>(
 ///   packs' rows.
 /// * `overlay` - The overlay holding the prototypes and user types.
 /// * `names` - The import name tables ([`import_tables`]).
+/// * `memo` - What the project states, by slot, as this reader found it.
 /// * `raw` - The import's symbol name ([`import_raw`]).
 /// * `reached` - The thunk's entry or the slot.
 ///
@@ -315,10 +394,11 @@ pub(in crate::analysis::decompile) fn stated_import<'a>(
     analysis: &'a crate::analysis::Analysis,
     overlay: &'a crate::analysis::Overlay,
     names: &ImportNames,
+    memo: &ImportsStated<'a>,
     raw: &str,
     reached: u64,
 ) -> Option<&'a Proto> {
-    let p = match project_stated(analysis, overlay, names, reached) {
+    let p = match project_stated(analysis, overlay, names, memo, reached) {
         Project::Stated(p) => p,
         Project::Ambiguous => return None,
         Project::Unstated => analysis.pack_imports.proto(raw)?,
@@ -369,6 +449,7 @@ pub(in crate::analysis::decompile) fn callee_declared<'c>(
         ctx.analysis,
         ctx.overlay,
         import_names(ctx),
+        &ctx.imports.1,
         reached?,
     )
 }
@@ -853,6 +934,13 @@ impl Exec<'_, '_> {
     clippy::missing_panics_doc,
     reason = "assertions are the point of a test"
 )]
+mod many_thunks;
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_panics_doc,
+    reason = "assertions are the point of a test"
+)]
 mod tests {
     use super::{Returns, arg_value, negative, param_positions};
     use crate::analysis::typelib::{self, Pass};
@@ -1000,7 +1088,7 @@ mod tests {
             .insert(slot, Proto::parse("int Foo(int a)").expect("a prototype"));
         let (stated, read) = recording(|| {
             matches!(
-                super::declared_at(&p, &a, &o, &names, slot),
+                super::declared_at(&p, &a, &o, &names, &super::ImportsStated::default(), slot),
                 Some(super::Declared::Stated(_))
             )
         });
