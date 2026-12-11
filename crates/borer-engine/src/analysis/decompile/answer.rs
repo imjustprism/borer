@@ -627,3 +627,44 @@ pub fn window(text: &str, filter: Option<&str>, offset: Option<u32>, limit: Opti
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{HeaderFrom, header_lines};
+    use crate::analysis::decompile::decompile_named;
+    use crate::analysis::decompile::replay::TextCheck;
+    use crate::analysis::decompile::replay::tests::{disagreeing, graded};
+    use crate::analysis::{Analysis, Overlay};
+    use crate::program::{Arch, Program, Section};
+
+    /// The index's lines carry the check they are handed: a check that
+    /// disagrees at a block gives a check line saying so, and with no
+    /// repair search no `differs on` note.
+    ///
+    /// # Panics
+    ///
+    /// When the function does not decompile, or the lines miss the
+    /// disagreement or carry a note.
+    #[test]
+    fn the_index_lines_carry_a_disagreeing_check_without_a_note() {
+        let code = vec![
+            0x81, 0xf9, 0xcd, 0xab, 0x37, 0x13, // ASM: cmp ecx, 0x1337abcd
+            0x0f, 0x94, 0xc0, // ASM: sete al
+            0x0f, 0xb6, 0xc0, // ASM: movzx eax, al
+            0xc3, // ASM: ret
+        ];
+        let text = Section::mapped(".text", 0x1000, 0, 13, false, true);
+        let p = Program::raw(code, Arch::X86_64, 0, Some(0x1000), vec![text]);
+        let (a, o) = (Analysis::compute(&p), Overlay::default());
+        let check = TextCheck::new(disagreeing(graded(0, 1, &[]), &[0x1000]));
+        let body = decompile_named(&p, &a, &o, 0x1000).expect("decompiles");
+        let from = HeaderFrom::Held {
+            check: Some(&check),
+            text: &body,
+        };
+        let lines = header_lines(&p, &a, &o, 0x1000, from).expect("header lines");
+        let first = lines.lines().next().unwrap_or_default();
+        assert!(first.contains("disagree at 0x1000"), "{lines}");
+        assert!(!lines.contains("differs on"), "{lines}");
+    }
+}

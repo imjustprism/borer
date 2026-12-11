@@ -25,7 +25,11 @@ pub(super) fn claims(r: &Replayed) -> Vec<Claim> {
 /// * `proved` - Blocks proved.
 /// * `tested` - Blocks tested.
 /// * `unchecked` - Why each block not checked was not.
-pub(super) fn graded(proved: usize, tested: usize, unchecked: &[&'static str]) -> Vec<BlockCheck> {
+pub(in crate::analysis::decompile) fn graded(
+    proved: usize,
+    tested: usize,
+    unchecked: &[&'static str],
+) -> Vec<BlockCheck> {
     let grades = std::iter::repeat_n((Grade::Proved, None), proved)
         .chain(std::iter::repeat_n((Grade::Tested, None), tested))
         .chain(unchecked.iter().map(|&why| (Grade::Unchecked, Some(why))));
@@ -48,7 +52,10 @@ pub(super) fn graded(proved: usize, tested: usize, unchecked: &[&'static str]) -
 ///
 /// * `blocks` - The records, at least one compared and not proved.
 /// * `ats` - The instructions that disagree.
-fn disagreeing(mut blocks: Vec<BlockCheck>, ats: &[u64]) -> Vec<BlockCheck> {
+pub(in crate::analysis::decompile) fn disagreeing(
+    mut blocks: Vec<BlockCheck>,
+    ats: &[u64],
+) -> Vec<BlockCheck> {
     let found = ats
         .iter()
         .map(|&at| Disagreement {

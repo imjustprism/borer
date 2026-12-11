@@ -4012,4 +4012,4 @@ impl<'p, L: Replay> Function<'_, 'p, L> {
     clippy::missing_panics_doc,
     reason = "assertions are the point of a test"
 )]
-mod tests;
+pub(super) mod tests;
