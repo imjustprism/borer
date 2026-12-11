@@ -1340,6 +1340,6 @@ fn listings_and_packs_mark_a_signature_name() {
         .into_iter()
         .flatten()
         .next()
-        .unwrap_or_default();
+        .expect("an index form");
     assert!(!indexed.contains(HEDGE), "{indexed}");
 }
